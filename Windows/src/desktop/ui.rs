@@ -6,7 +6,7 @@ use super::{
     wide,
 };
 use crate::recognition::{LANGUAGES, suffix};
-use std::ptr::null_mut;
+use std::{ptr::null_mut, sync::OnceLock};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -23,6 +23,10 @@ use windows_sys::{
 pub const ACTION: u32 = WM_APP + 1;
 pub const RESET: u32 = WM_APP + 2;
 pub const TRAY: u32 = WM_APP + 3;
+pub const RESTORE_TRAY: u32 = WM_APP + 4;
+pub const RESTYLE: u32 = WM_APP + 5;
+const TRAY_CALLBACK: u32 = WM_APP + 6;
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 pub const LANG: i32 = 106;
 pub const KEY: i32 = 108;
 pub const MIC: i32 = 110;
@@ -45,6 +49,18 @@ const WHITE: u32 = 0xffffff;
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     unsafe {
         match msg {
+            TRAY_CALLBACK => {
+                PostMessageW(hwnd, TRAY, w, l);
+                1
+            }
+            WM_DPICHANGED => {
+                PostMessageW(hwnd, RESTYLE, 0, 0);
+                0 // let the dialog manager scale and move native controls first
+            }
+            event if event != 0 && TASKBAR_CREATED.get() == Some(&event) => {
+                PostMessageW(hwnd, RESTORE_TRAY, 0, 0);
+                1
+            }
             WM_COMMAND => {
                 PostMessageW(hwnd, ACTION, w, l);
                 1
@@ -106,9 +122,9 @@ unsafe extern "system" fn banner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 );
                 GetStockObject(DC_BRUSH) as isize
             }
-            WM_DRAWITEM if w == 201 => {
+            WM_DRAWITEM if w == 201 && l != 0 => {
                 let draw = &*(l as *const DRAWITEMSTRUCT);
-                let level = GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) as i32;
+                let level = GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA).clamp(0, 100) as i32;
                 let brush = GetStockObject(DC_BRUSH);
                 SetDCBrushColor(draw.hDC, SURFACE);
                 FillRect(draw.hDC, &draw.rcItem, brush);
@@ -155,7 +171,6 @@ fn icon(size: i32) -> HICON {
 pub struct Ui {
     pub main: HWND,
     pub overlay: HWND,
-    pub taskbar_created: u32,
     pub devices: Vec<audio::Device>,
     fonts: [HFONT; 2],
 }
@@ -167,14 +182,18 @@ impl Ui {
             let main = CreateDialogParamW(app, 100 as _, null_mut(), Some(dialog), 0);
             let overlay = CreateDialogParamW(app, 200 as _, null_mut(), Some(banner), 0);
             if main.is_null() || overlay.is_null() {
+                for window in [main, overlay] {
+                    if !window.is_null() {
+                        DestroyWindow(window);
+                    }
+                }
                 return None;
             }
-            let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
             WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
             let mut ui = Self {
                 main,
                 overlay,
-                taskbar_created,
                 devices: vec![],
                 fonts: [null_mut(); 2],
             };
@@ -269,6 +288,10 @@ impl Ui {
                 SW_SHOWNORMAL,
             );
         }
+    }
+
+    pub fn clear_test(&self) {
+        label(self.main, TEST, "");
     }
 
     pub fn status(&self, text: &str) {
@@ -427,7 +450,7 @@ impl Ui {
             hWnd: self.main,
             uID: 1,
             uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
-            uCallbackMessage: TRAY,
+            uCallbackMessage: TRAY_CALLBACK,
             hIcon: icon(32),
             ..Default::default()
         };

@@ -76,7 +76,7 @@ try {
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText("$zip.sha256", "$hash  $name" + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText("$zip.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
     Write-Host "$zip  $hash"
 } finally {
     Pop-Location

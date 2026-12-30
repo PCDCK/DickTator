@@ -16,26 +16,19 @@ pub enum Event {
     Listening,
     Level(u8),
     Draft(String),
+    Released(Duration),
     Finished(String),
     Error(&'static str),
 }
 
 pub struct Recording {
     pub events: Receiver<Event>,
-    stop: Sender<()>,
     cancelled: Arc<AtomicBool>,
-}
-
-impl Recording {
-    pub fn finish(&self) {
-        let _ = self.stop.send(());
-    }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        // Disconnecting stop wakes the capture thread.
     }
 }
 
@@ -87,9 +80,14 @@ impl Engine {
         Self { ready, jobs }
     }
 
-    pub fn start(&self, language: &'static str, device: String) -> Option<Recording> {
+    pub fn start(
+        &self,
+        language: &'static str,
+        device: String,
+        held: impl Fn() -> bool + Send + 'static,
+    ) -> Option<Recording> {
+        let started = Instant::now();
         let (reports, events) = mpsc::channel();
-        let (stop, control) = mpsc::channel();
         // At most 80 batches of ~50 ms. Abort instead of dropping words on overload.
         let (tx, samples) = mpsc::sync_channel(80);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -103,11 +101,10 @@ impl Engine {
             .ok()?;
         let recording = Recording {
             events,
-            stop,
             cancelled: cancelled.clone(),
         };
         thread::spawn(move || {
-            if let Err(reason) = record(&device, control, &tx, &reports) {
+            if let Err(reason) = record(&device, started, held, &cancelled, &tx, &reports) {
                 cancelled.store(true, Ordering::Release);
                 let _ = reports.send(Event::Error(reason));
             }
@@ -120,23 +117,31 @@ impl Engine {
 
 fn record(
     device: &str,
-    control: Receiver<()>,
+    started: Instant,
+    held: impl Fn() -> bool,
+    cancelled: &AtomicBool,
     samples: &SyncSender<Vec<f32>>,
     ui: &Sender<Event>,
 ) -> Result<(), &'static str> {
     const DEVICE: &str = "Проверь микрофон и разрешения в Windows";
     const BUSY: &str = "Не удалось обработать звук вовремя";
+    if cancelled.load(Ordering::Acquire) || !held() {
+        let _ = ui.send(Event::Released(Duration::ZERO));
+        return Ok(());
+    }
     let mut capture = Capture::open(device).map_err(|_| DEVICE)?;
     let _ = ui.send(Event::Listening);
     let mut last = Instant::now();
     let mut pcm = Vec::with_capacity(960);
     loop {
-        let finish = match control.recv_timeout(Duration::from_millis(10)) {
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
-            Ok(()) => true,
-        };
+        // A native move/resize loop or a slow accessibility provider must
+        // never keep the mic open after key-up. No UI timer is needed here.
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let finish = !held();
         if finish {
+            let _ = ui.send(Event::Released(started.elapsed()));
             capture.stop().map_err(|_| DEVICE)?;
         }
         capture.read(&mut pcm).map_err(|_| DEVICE)?;
@@ -154,12 +159,48 @@ fn record(
         if finish {
             return Ok(());
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_up_before_capture_does_not_open_the_device() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let (reports, events) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        record(
+            "nonexistent",
+            Instant::now(),
+            || false,
+            &cancelled,
+            &tx,
+            &reports,
+        )
+        .unwrap();
+        assert!(matches!(
+            events.recv().unwrap(),
+            Event::Released(Duration::ZERO)
+        ));
+    }
+
+    #[test]
+    fn dropping_a_recording_cancels_only_its_session() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (old_tx, events) = mpsc::channel();
+        let old = Recording {
+            events,
+            cancelled: cancelled.clone(),
+        };
+        let (_new_tx, other) = mpsc::channel::<Event>();
+        drop(old);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(old_tx.send(Event::Finished("late".into())).is_err());
+        assert!(matches!(other.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
 
     #[test]
     #[ignore = "feed a synthetic phrase to a virtual microphone"]
@@ -172,22 +213,23 @@ mod tests {
             "en" => ("en", "hello"),
             _ => panic!("set DICKTATOR_TEST_LANG to ru or en"),
         };
-        let rec = engine.start(lang, String::new()).unwrap();
+        let now = Instant::now();
+        let rec = engine
+            .start(lang, String::new(), move || {
+                now.elapsed() < Duration::from_secs(6)
+            })
+            .unwrap();
         assert!(matches!(rec.events.recv().unwrap(), Event::Listening));
         println!("listening");
-        let now = Instant::now();
         let mut draft = false;
         let mut signal = false;
         let mut released = false;
         loop {
-            if !released && now.elapsed() > Duration::from_secs(6) {
-                rec.finish();
-                released = true;
-            }
             match rec.events.recv_timeout(Duration::from_secs(4)).unwrap() {
                 Event::Error(e) => panic!("{e}"),
                 Event::Draft(text) => draft |= !text.is_empty(),
                 Event::Level(level) => signal |= level > 0,
+                Event::Released(_) => released = true,
                 Event::Finished(text) => {
                     assert!(released && signal && draft);
                     assert!(text.to_lowercase().contains(expected), "{text}");

@@ -2,7 +2,37 @@
 
 **Русский** · [English](#english)
 
-## Сборка
+## Windows x64
+
+Для сборки на Windows x64 установи PowerShell 7, Rust через rustup и Visual Studio Build Tools с компонентами «Разработка классических приложений на C++» и Windows SDK. Команды ниже выполняются в PowerShell из корня проекта. Для первой сборки нужен интернет. Версии библиотек зафиксированы в [Cargo.lock](Windows/Cargo.lock), ревизия и SHA-256 моделей в [Models.lock](Resources/Models.lock).
+
+On Windows x64, install PowerShell 7, rustup and Visual Studio Build Tools with Desktop development with C++ and a Windows SDK. Run these commands at the repository root. Only the initial dependency and model downloads require internet access.
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = "1.101.0-x86_64-pc-windows-msvc"
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy
+./Windows/Build.ps1
+cargo fmt --manifest-path Windows/Cargo.toml --check
+cargo clippy --manifest-path Windows/Cargo.toml --release --locked --all-targets --no-deps -- -D warnings
+```
+
+`./Windows/Build.ps1 -PrepareOnly` только загружает и проверяет модели. Полная сборка запускает тесты, проверяет обе модели на тишине и кладёт ZIP с контрольной суммой в `.build/windows`. Для скачанного архива укажи путь к нему в `$zip` и положи файл `.sha256` рядом.
+
+Use `-PrepareOnly` to prepare the models. The full build runs release tests, checks both languages on silence and produces the ZIP and checksum. To verify a download, point `$zip` at the archive and keep the checksum file alongside it.
+
+```powershell
+$zip = ".build/windows/DickTator-windows-x64.zip"
+$expected = (Get-Content "$zip.sha256").Split(" ")[0]
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "ZIP checksum mismatch" }
+$dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+Expand-Archive $zip -DestinationPath $dir
+$test = Start-Process "$dir/DickTator.exe" -ArgumentList "--self-test" -Wait -PassThru
+if ($test.ExitCode -ne 0) { throw "Self-test failed" }
+```
+
+[Проверки Windows](TESTING.md#windows-x64) · [Windows quick start](Windows/README.txt)
+
+## Сборка на Mac
 
 Нужны macOS 14 или новее на Apple silicon, Xcode с инструментами командной строки, Swift 5.10+ и Rust с поддержкой edition 2024 и цели `aarch64-apple-darwin`. Работай в нативном терминале. Проверь, что доступны `swift` и `cargo`.
 
@@ -24,11 +54,15 @@ open ./DickTator.app
 
 ## Выпуск
 
+Следующие инструкции относятся к стабильным версиям для macOS.
+
 Для каждого стабильного выпуска увеличивай CFBundleShortVersionString и CFBundleVersion в Resources/Info.plist. Обновляй NOTICE и обе инструкции. Тег должен совпадать с короткой версией с префиксом v, например v0.3 или v0.3.1. Сначала загрузи оба файла в черновик, затем опубликуй его как последний стабильный релиз. Проверь digest SHA-256 и размер DMG в GitHub API и выполни [проверку обновления](TESTING.md#проверка-обновлений). Для проверки в приложении нужен новый номер версии и полноценный релиз. Переиздание того же тега и отдельный коммит в main не подходят.
 
 Команды в конце страницы собирают DMG в `.build/release-package` без замены рабочей копии. Для упаковки нужен Python 3 с venv. Скрипт проверяет образ, подпись, содержимое и ссылку на «Программы». После слияния собери релиз из чистого состояния `main`, привяжи тег версии к проверенному коммиту и прикрепи `DickTator.dmg` и `DickTator.dmg.sha256` к GitHub Release. Сохрани эти имена для постоянных ссылок. Скачай опубликованный образ и сверь SHA-256.
 
 ## English
+
+See [Windows x64](#windows-x64) above for the Windows build and verification steps.
 
 Use a native Apple silicon shell on macOS 14 or newer with Xcode, its command-line tools, Swift 5.10+ and Rust supporting edition 2024 and the `aarch64-apple-darwin` target. The build commands at the top download and verify pinned models, cache them in `Vendor/Models` and create a locally signed app. Quit the app before replacing it. For Xcode, run `./Scripts/prepare.sh` before opening [Package.swift](Package.swift).
 
@@ -36,7 +70,7 @@ Start a branch from current `main`, using a fork for external contributions. Sub
 
 Use synthetic data and blank test documents. Exclude recordings, messages, personal paths, signing credentials and logs. Check the author and committer addresses before pushing. Use GitHub noreply for privacy.
 
-For a release, use a clean checkout of the merged commit on `main` and Python 3 with venv. The script builds a separate copy, verifies the image, signature, contents and Applications link, then writes both assets to `.build/release-package`. Tag the tested commit, upload `DickTator.dmg` and `DickTator.dmg.sha256` to GitHub Releases and verify a fresh download. Keep both names stable for the README links.
+For a macOS release, use a clean checkout of the merged commit on `main` and Python 3 with venv. The script builds a separate copy, verifies the image, signature, contents and Applications link, then writes both assets to `.build/release-package`. Tag the tested commit, upload `DickTator.dmg` and `DickTator.dmg.sha256` to GitHub Releases and verify a fresh download. Keep both names stable for the README links.
 
 Increment CFBundleShortVersionString and CFBundleVersion for every stable release. Use the short version with a v prefix as the Git tag, for example v0.3.1. Upload both assets before publishing the latest stable release. Check GitHub’s SHA-256 digest and size against the DMG and run the [update test](TESTING.md#проверка-обновлений). Commits and reusing a tag do not trigger updates.
 

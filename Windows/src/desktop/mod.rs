@@ -58,7 +58,6 @@ fn down(key: u16) -> bool {
 }
 
 struct Gesture {
-    start: Instant,
     released: bool,
     recording: Recording,
     target: Option<Target>,
@@ -186,11 +185,13 @@ impl App {
         {
             return;
         }
-        let start = Instant::now();
+        let key = KEYS[self.prefs.key].1;
         let language = self.prefs.language;
-        let Some(recording) = self
-            .engine
-            .start(LANGUAGES[language], self.prefs.device.clone())
+        let Some(recording) =
+            self.engine
+                .start(LANGUAGES[language], self.prefs.device.clone(), move || {
+                    down(key)
+                })
         else {
             self.phase = Phase::Failed;
             self.reset();
@@ -203,7 +204,6 @@ impl App {
             None
         };
         self.phase = Phase::Active(Gesture {
-            start,
             released: false,
             recording,
             target,
@@ -245,16 +245,6 @@ impl App {
                 if gesture.target.as_ref().is_some_and(|t| !t.current()) {
                     gesture.target = None;
                 }
-                if !gesture.released && !down(KEYS[self.prefs.key].1) {
-                    if gesture.start.elapsed() < MIN_HOLD {
-                        self.reset();
-                        return;
-                    }
-                    gesture.released = true;
-                    gesture.recording.finish();
-                    self.ui.heading("Распознаю…");
-                    self.ui.level(0);
-                }
                 loop {
                     let event = match gesture.recording.events.try_recv() {
                         Ok(event) => event,
@@ -268,6 +258,15 @@ impl App {
                         Event::Error(error) => {
                             self.notice("Не удалось записать речь", error, None);
                             return;
+                        }
+                        Event::Released(duration) => {
+                            if duration < MIN_HOLD {
+                                self.reset();
+                                return;
+                            }
+                            gesture.released = true;
+                            self.ui.heading("Распознаю…");
+                            self.ui.level(0);
                         }
                         Event::Finished(text) if gesture.released => {
                             let target = gesture.target.take();
@@ -391,7 +390,7 @@ impl App {
             ACTION => self.action((msg.wParam & 0xffff) as i32, (msg.wParam >> 16) as u32),
             RESET => {
                 self.reset();
-                label_test_empty(self.ui.main);
+                self.ui.clear_test();
             }
             WM_HOTKEY if msg.wParam == TALK as usize => self.begin(),
             WM_HOTKEY if msg.wParam == CANCEL as usize => self.reset(),
@@ -401,19 +400,14 @@ impl App {
                 WM_RBUTTONUP => self.action(self.ui.menu(self.prefs.language), 0),
                 _ => {}
             },
-            message if message == self.ui.taskbar_created && message != 0 => {
+            RESTYLE => self.ui.style(),
+            RESTORE_TRAY if msg.hwnd == self.ui.main => {
                 self.tray = false;
                 self.update_tray();
             }
             _ => return false,
         }
         true
-    }
-}
-
-fn label_test_empty(main: HWND) {
-    unsafe {
-        SetDlgItemTextW(main, TEST, w!(""));
     }
 }
 

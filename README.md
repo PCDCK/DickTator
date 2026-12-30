@@ -6,7 +6,7 @@
 
 <h1 align="center">DickTator</h1>
 
-<p align="center">Быстрая диктовка на русском и английском прямо на Mac</p>
+<p align="center">Диктовка на русском и английском без интернета</p>
 
 <p align="center">
   <strong><a href="https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg">Скачать DickTator.dmg</a></strong> ·
@@ -15,6 +15,20 @@
 </p>
 
 <p align="center">macOS 14+ · Apple silicon (M1 и новее) · 37 MiB</p>
+
+## Windows x64
+
+Для Windows 10 и 11 есть [предварительная версия на Rust](Windows/README.txt). В ней уже есть обе модели. Интерфейс на русском. Автоматической проверки обновлений нет.
+
+1. Распакуй `DickTator-windows-x64.zip` и открой **DickTator.exe**. Дождись надписи «Можно диктовать».
+2. Поставь курсор в поле проверки, зажми **F8** и после появления «Слушаю» скажи «Привет, как дела?». Отпусти F8 для вставки. **Esc** отменяет запись.
+3. Выбери язык и микрофон, нажми **«В трей»** и попробуй диктовку в пустом документе. Клик по значку вернёт настройки.
+
+Если видишь **«Текст готов»**, нажми **«Скопировать»** в течение 30 секунд. При сообщении **«Проверь вставку»** сначала посмотри в редактор, чтобы избежать дубля. Только ручное копирование меняет буфер обмена.
+
+[Сборка ZIP и проверка SHA-256](CONTRIBUTING.md#windows-x64) · [Тесты Windows](TESTING.md#windows-x64)
+
+## macOS
 
 Поставь курсор в поле ввода, зажми **правый ⌥ Option** и говори. Пока говоришь, видишь черновик. Отпусти клавишу, и DickTator вставит текст на место курсора. Чтобы отменить диктовку, нажми **Esc** во время записи.
 
@@ -74,10 +88,10 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 
 ## Исходники и лицензия
 
-Я сделал DickTator на базе [TinyASR от Telegram Messenger](https://huggingface.co/TelegramMessenger/TinyASR). Для распознавания использовал [исходный репозиторий dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) и его библиотеку на Rust. DickTator — независимое приложение для macOS.
+Я сделал DickTator на базе [TinyASR от Telegram Messenger](https://huggingface.co/TelegramMessenger/TinyASR). Для распознавания использовал [исходный репозиторий dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) и его библиотеку на Rust. DickTator — независимый проект для macOS и Windows.
 
 DickTator и TinyASR распространяются по [Apache License 2.0](LICENSE). Для определения голосовой активности используется [Silero VAD](https://github.com/snakers4/silero-vad) под [лицензией MIT](Resources/Licenses/Silero-MIT.txt). [Версии компонентов и авторство](Resources/Licenses/NOTICE.txt).
 
-Для сборки нужны Xcode и Rust. Выполни `./Build.command` в корне проекта. Обновления попадают в `main` через pull request.
+Для сборки на Mac нужны Xcode и Rust. Выполни `./Build.command` в корне проекта. Обновления попадают в `main` через pull request.
 
 [Сборка и участие](CONTRIBUTING.md) · [Архитектура](ARCHITECTURE.md) · [Проверки](TESTING.md) · [Планы](ROADMAP.md)
