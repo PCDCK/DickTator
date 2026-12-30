@@ -109,11 +109,21 @@ import SwiftUI
     let status = WelcomeStatus()
     let settings = SettingsStore()
     let controller = MenuBarController(settings, status: status)
+    var checks = 0
+    controller.checkUpdates = { checks += 1 }
     let menu = NSMenu()
     menu.autoenablesItems = false
     for phase in [PulseStatus.ready, .listening, .processing, .manual] {
       status.phase = phase
       controller.menuNeedsUpdate(menu)
+      guard let updates = menu.item(withTitle: "Проверить обновления…") else {
+        fatalError("Missing update action")
+      }
+      precondition(updates.isEnabled == !phase.busy)
+      if phase == .ready {
+        menu.performActionForItem(at: menu.index(of: updates))
+        precondition(checks == 1)
+      }
       let choices = menu.items.filter { $0.submenu != nil }
       precondition(choices.count == 3 && choices.allSatisfy { $0.isEnabled == !phase.busy })
       precondition(choices[0].submenu?.items.map(\.title) == ["Русский", "Английский"])
@@ -125,6 +135,23 @@ import SwiftUI
       }
     }
     print("menu selections and availability OK")
+  }
+
+  static func checkUpdates(_ theme: String) throws {
+    let status = WelcomeStatus()
+    status.phase = .ready
+    let model = UpdateController(status: status, current: "0.3")
+    let update = GitHubUpdate(
+      version: "0.4", asset: GitHubUpdate.releases, size: 38_812_160, sha256: "")
+    let states: [(String, UpdateState)] = [
+      ("checking", .checking), ("current", .current), ("available", .available(update)),
+      ("downloading", .downloading(42)), ("verified", .ready(update, .downloadsDirectory)),
+      ("failure", .failed(.integrity))
+    ]
+    for (name, state) in states {
+      model.state = state
+      try render(UpdateView(model: model, status: status), theme + "-update-" + name, 466, 298)
+    }
   }
 
   static func comparison() throws {
@@ -248,6 +275,7 @@ import SwiftUI
     let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
     for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
       a.appearance = NSAppearance(named: appearance)
+      try checkUpdates(name)
       try contrast(name == "light" ? .light : .dark, name)
       func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
       let t = now()

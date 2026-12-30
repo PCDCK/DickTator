@@ -33,6 +33,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private let status: WelcomeStatus
   private var lastStatus: PulseStatus?
   var showSetup: () -> Void = {}
+  var checkUpdates: () -> Void = {}
   var changed: () -> Void = {}
 
   init(_ settings: SettingsStore, status: WelcomeStatus) {
@@ -115,11 +116,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       #selector(login), checked: state == .enabled, symbol: "power")
     menu.addItem(.separator())
     action(menu, "Проверить диктовку…", #selector(setup), symbol: "waveform")
+    action(menu, "Проверить обновления…", #selector(checkRelease), symbol: "arrow.down.circle")
+    menu.items.last?.isEnabled = !status.phase.busy
     action(menu, "О приложении", #selector(about), symbol: "info.circle")
     action(menu, "Завершить DickTator", #selector(quit), symbol: "xmark.circle")
     menu.items.last?.keyEquivalent = "q"
   }
   @objc private func setup() { showSetup() }
+  @objc private func checkRelease() { checkUpdates() }
   @objc private func language(_ item: NSMenuItem) {
     if let value = item.representedObject as? String, let option = Language(rawValue: value) {
       settings.language = option
