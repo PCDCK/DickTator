@@ -3,29 +3,19 @@ import XCTest
 @testable import Core
 
 final class RecognitionTests: XCTestCase {
-  func testEvents() throws {
-    var t = Transcript()
-    try t.apply(Data(#"[{"type":"partial","open":[{"text":"На"}],"tail":[{"text":"днях"}]}]"#.utf8))
-    XCTAssertEqual(t.preview, "На днях")
-    try t.apply(
-      Data(
-        #"[{"type":"commit","words":[{"text":"На"},{"text":"днях","start":1,"end":2}]},{"type":"eou","p":0.95},{"type":"partial","open":[],"tail":[{"text":"да"}]}]"#
-          .utf8))
-    XCTAssertEqual(t.preview, "На днях да")
-    XCTAssertEqual(t.final, "На днях")
-    XCTAssertEqual(t.endProbability, 0.95)
-    try t.apply(
-      Data(
-        #"[{"type":"commit","words":[{"text":"днях","start":1,"end":2},{"text":"да"},{"text":"да"},{"text":"!"}]}]"#
-          .utf8))
-    XCTAssertEqual(t.final, "На днях да да!")
-    try t.apply(
-      Data(
-        #"[{"type":"replace","words":[{"text":" На  днях "},{"text":"."},{"text":"Mac"},{"text":"Book","join":true}]}]"#
-          .utf8))
-    XCTAssertEqual(t.final, "На днях. MacBook")
-    XCTAssertThrowsError(try t.apply(Data("broken".utf8)))
+  // Event formatting and boundary cases are tested in Shared/src/lib.rs.
+  func testSessionRetainsModelAndHandlesEmptyInput() throws {
+    let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/Models")
+    for language in Language.allCases {
+      let session = try TinyASREngine(directory: path).makeSession(language: language, prime: false)
+      XCTAssertNil(try session.push([]))
+      XCTAssertEqual(try session.finish(), "")
+      XCTAssertThrowsError(try session.push([]))
+      XCTAssertThrowsError(try session.finish())
+    }
   }
+
   func testDisabledOrDamagedModel() throws {
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)

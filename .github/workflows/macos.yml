@@ -21,11 +21,22 @@ jobs:
   macos-arm64:
     runs-on: macos-26
     timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy
+      - name: Check the shared Rust core and the macOS bridge
+        run: |
+          cargo fmt --manifest-path Shared/Cargo.toml --check
+          cargo test --manifest-path Shared/Cargo.toml --all-features --release --locked --offline
+          cargo clippy --manifest-path Shared/Cargo.toml --all-targets --all-features --locked --offline --no-deps -- -D warnings
       - name: Build the Apple silicon app with verified models
         run: ./Build.command --release
       - name: Run XCTest in release mode
         run: swift test -c release
+      - name: Check the UI in light and dark mode
+        run: ./Scripts/check-ui.sh

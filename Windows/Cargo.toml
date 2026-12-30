@@ -10,7 +10,7 @@ name = "DickTator"
 path = "src/main.rs"
 
 [dependencies]
-tinyasr = { path = "../Vendor/tinyasr" }
+dicktator-core = { path = "../Shared" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

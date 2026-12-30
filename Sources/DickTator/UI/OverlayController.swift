@@ -180,6 +180,11 @@ final class OverlayController {
     meter.dismiss = dismiss
     layout()
   }
+  func noSpeech() {
+    reset()
+    meter.phase = .noSpeech
+    layout()
+  }
   func microphoneError() {
     reset()
     meter.phase = .microphoneError

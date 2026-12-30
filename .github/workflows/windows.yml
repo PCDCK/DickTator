@@ -5,6 +5,7 @@ on:
     branches: [main, 'windows/**']
     paths:
       - 'Windows/**'
+      - 'Shared/**'
       - 'Vendor/tinyasr/**'
       - 'Resources/Models.lock'
       - 'Resources/Licenses/**'
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - 'Windows/**'
+      - 'Shared/**'
       - 'Vendor/tinyasr/**'
       - 'Resources/Models.lock'
       - 'Resources/Licenses/**'

@@ -30,6 +30,8 @@ If you see **Текст готов** (Text ready), click **Скопироват�
 
 ## macOS
 
+In builds from this branch, **Проверить диктовку…** (Test dictation) lets you select RU or EN, a shortcut and a microphone. Turn off **Вставлять автоматически** (Insert automatically) to copy each phrase manually. The options available in the published DMG depend on the release.
+
 Click in a text field, hold **right ⌥ Option** and speak. A live preview appears as you talk. Release the key to insert the text at your cursor. Press **Esc** while holding the key to cancel.
 
 ![DickTator setup and live dictation in light and dark mode](Design/Interface.png)

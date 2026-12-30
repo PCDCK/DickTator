@@ -34,7 +34,7 @@ if ($test.ExitCode -ne 0) { throw "Self-test failed" }
 
 ## Сборка на Mac
 
-Нужны macOS 14 или новее на Apple silicon, Xcode с инструментами командной строки, Swift 5.10+ и Rust с поддержкой edition 2024 и цели `aarch64-apple-darwin`. Работай в нативном терминале. Проверь, что доступны `swift` и `cargo`.
+Нужны macOS 14 или новее на Apple silicon, Xcode с инструментами командной строки, Swift 5.10+ и Rust 1.101.0 с поддержкой edition 2024 и цели `aarch64-apple-darwin`. Работай в нативном терминале. Проверь, что доступны `swift` и `cargo`.
 
 ```sh
 git clone https://github.com/elaylama/DickTator.git
@@ -43,7 +43,7 @@ cd DickTator
 open ./DickTator.app
 ```
 
-Скрипт загрузит две модели из закреплённой ревизии Telegram Messenger, проверит SHA-256 и соберёт локально подписанный пакет. Архивы кешируются в `Vendor/Models`. Чтобы открыть проект в Xcode, сначала выполни `./Scripts/prepare.sh`, затем открой [Package.swift](Package.swift). Перед заменой локальной копии заверши приложение через меню.
+Скрипт соберёт общее ядро из `Shared`, загрузит две модели из закреплённой ревизии Telegram Messenger, проверит SHA-256 и соберёт локально подписанный пакет. Архивы кешируются в `Vendor/Models`. Чтобы открыть проект в Xcode, сначала выполни `./Scripts/prepare.sh`, затем открой [Package.swift](Package.swift). Перед заменой локальной копии заверши приложение через меню.
 
 ## Изменения
 
@@ -64,7 +64,7 @@ open ./DickTator.app
 
 See [Windows x64](#windows-x64) above for the Windows build and verification steps.
 
-Use a native Apple silicon shell on macOS 14 or newer with Xcode, its command-line tools, Swift 5.10+ and Rust supporting edition 2024 and the `aarch64-apple-darwin` target. The build commands at the top download and verify pinned models, cache them in `Vendor/Models` and create a locally signed app. Quit the app before replacing it. For Xcode, run `./Scripts/prepare.sh` before opening [Package.swift](Package.swift).
+Use a native Apple silicon shell on macOS 14 or newer with Xcode, its command-line tools, Swift 5.10+ and Rust 1.101.0 supporting edition 2024 and the `aarch64-apple-darwin` target. The build commands at the top download and verify pinned models, cache them in `Vendor/Models` and create a locally signed app. Quit the app before replacing it. For Xcode, run `./Scripts/prepare.sh` before opening [Package.swift](Package.swift).
 
 Start a branch from current `main`, using a fork for external contributions. Submit changes by pull request. Describe the behavior, include reproduction steps and run `swift test -c release` after preparing the dependencies. For UI changes run `./Scripts/check-ui.sh`. For performance changes include comparable before and after results. Update both READMEs and relevant technical documentation. Keep message sending manual and prevent duplicate insertion.
 

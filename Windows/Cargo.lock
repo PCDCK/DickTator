@@ -47,12 +47,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dicktator-core"
+version = "0.3.0-preview.1"
+dependencies = [
+ "tinyasr",
+]
+
+[[package]]
 name = "dicktator-windows"
 version = "0.3.0-preview.1"
 dependencies = [
+ "dicktator-core",
  "embed-resource",
  "sha2",
- "tinyasr",
  "windows",
  "windows-sys",
 ]

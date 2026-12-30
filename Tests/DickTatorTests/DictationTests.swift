@@ -15,10 +15,12 @@ private final class Fixture: DictationAudio, DictationDisplay {
   var manualText = [String]()
   var lastDismiss: (() -> Void)?
   var visible = false
+  var focusChecks = 0
+  var settings = SettingsStore()
   func makeController() -> DictationController {
     let c = DictationController(
-      SettingsStore(), audio: self, overlay: self,
-      permissionsReady: { self.allowed }, captureTarget: { nil },
+      settings, audio: self, overlay: self,
+      permissionsReady: { self.allowed }, captureTarget: { self.focusChecks += 1; return nil },
       now: { self.seconds })
     c.update = { [weak self] in self?.status.append($0) }
     c.load { XCTAssertEqual($0, self.modelAvailable) }
@@ -41,6 +43,7 @@ private final class Fixture: DictationAudio, DictationDisplay {
     lastDismiss = dismiss
   }
   func microphoneError() {}
+  func noSpeech() {}
   func hide(immediate: Bool) { visible = false }
   func release(_ controller: DictationController, after duration: TimeInterval = 1.0) {
     controller.handle(.start)
@@ -50,6 +53,41 @@ private final class Fixture: DictationAudio, DictationDisplay {
 }
 
 final class DictationTests: XCTestCase {
+  func testManualModeNeverProbesFocusAndRemembersTheChoice() throws {
+    let name = "DickTator.test." + UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let f = Fixture()
+    f.settings = SettingsStore(prefs)
+    XCTAssertTrue(f.settings.automaticInsertion)
+    f.settings.automaticInsertion = false
+    XCTAssertFalse(SettingsStore(prefs).automaticInsertion)
+    let c = f.makeController()
+    defer { c.shutdown() }
+    f.release(c)
+    let send = try XCTUnwrap(f.sessions.first?.1)
+    send(.final("Привет!"))
+    XCTAssertEqual(f.focusChecks, 0)
+    XCTAssertEqual(f.manualText, ["Привет!"])
+    XCTAssertEqual(f.status.last, .manual)
+  }
+
+  func testSilenceCanBeRetriedAndDoesNotInsert() throws {
+    let f = Fixture()
+    let c = f.makeController()
+    defer { c.shutdown() }
+    f.release(c)
+    let first = try XCTUnwrap(f.sessions.first?.1)
+    first(.final(" "))
+    XCTAssertEqual(f.status.last, .noSpeech)
+    XCTAssertTrue(f.manualText.isEmpty)
+    f.release(c)
+    first(.final("Старая фраза"))
+    let next = try XCTUnwrap(f.sessions.last?.1)
+    next(.final("Новая фраза"))
+    XCTAssertEqual(f.manualText, ["Новая фраза"])
+  }
+
   func testInterruptedSecondShortcutCannotCancelPendingResult() throws {
     let f = Fixture()
     let c = f.makeController()

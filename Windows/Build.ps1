@@ -54,6 +54,8 @@ if ($PrepareOnly) { return }
 Push-Location $PSScriptRoot
 try {
     $options = @('--release', '--locked', '--target', $Target, '--target-dir', 'target')
+    & cargo test @options --manifest-path ../Shared/Cargo.toml
+    if ($LASTEXITCODE -ne 0) { throw 'Shared speech tests failed' }
     & cargo test @options
     if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
     & cargo run @options -- --self-test

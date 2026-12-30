@@ -23,8 +23,8 @@ model() {
         model "$name" "$archive_sha" "$model_sha"
     done
 } < Resources/Models.lock
-cargo build --manifest-path Vendor/tinyasr/Cargo.toml --release --locked --offline --features c-api --target aarch64-apple-darwin
-library="Vendor/tinyasr/target/aarch64-apple-darwin/release/libtinyasr.a"
-if ! cmp -s "$library" Vendor/lib/libtinyasr.a; then
+cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --features c-api --target aarch64-apple-darwin
+library="Shared/target/aarch64-apple-darwin/release/libdicktator_core.a"
+if ! cmp -s "$library" Vendor/lib/libdicktator_core.a; then
     cp "$library" Vendor/lib/
 fi

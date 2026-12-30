@@ -78,8 +78,8 @@ impl Capture {
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 1,
-                nSamplesPerSec: tinyasr::SAMPLE_RATE,
-                nAvgBytesPerSec: tinyasr::SAMPLE_RATE * 2,
+                nSamplesPerSec: dicktator_core::SAMPLE_RATE,
+                nAvgBytesPerSec: dicktator_core::SAMPLE_RATE * 2,
                 nBlockAlign: 2,
                 wBitsPerSample: 16,
                 cbSize: 0,

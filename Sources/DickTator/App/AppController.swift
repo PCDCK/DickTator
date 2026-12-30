@@ -7,7 +7,7 @@ final class AppController: NSObject, NSApplicationDelegate {
   @MainActor private lazy var updates = UpdateController(status: welcome.status)
   private lazy var dictation = DictationController(settings)
   private lazy var keys = HotkeyManager(settings)
-  private let welcome = WelcomeController()
+  private lazy var welcome = WelcomeController(settings)
   private var permissionCheck: Timer?
   private var monitoring = false
 
@@ -15,9 +15,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     NSApp.setActivationPolicy(.accessory)
     menu.showSetup = { [weak self] in self?.showWelcome() }
     menu.checkUpdates = { [weak self] in self?.updates.show() }
-    menu.changed = { [weak self] in
+    settings.shortcutChanged = { [weak self] in
       guard let self else { return }
-      self.welcome.status.key = self.settings.shortcut.title.lowercased()
       if self.monitoring { self.keys.install() }
     }
     welcome.status.finish = { [weak self] in
@@ -60,7 +59,7 @@ final class AppController: NSObject, NSApplicationDelegate {
       name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
     scheduleChecks()
   }
-  private func showWelcome() { welcome.show(settings.shortcut.title.lowercased()) }
+  private func showWelcome() { welcome.show() }
   private func scheduleChecks() {
     permissionCheck?.invalidate()
     let timer = Timer(timeInterval: monitoring ? 5 : 1, repeats: true) { [weak self] _ in
@@ -72,7 +71,7 @@ final class AppController: NSObject, NSApplicationDelegate {
   }
   private var suspended = false
   private func checkPermissions() {
-    welcome.status.refresh()
+    welcome.refresh()
     menu.refreshStatus()
     let shouldMonitor = !suspended && PermissionManager.ready && dictation.loaded
     guard shouldMonitor != monitoring else { return }
@@ -89,6 +88,7 @@ final class AppController: NSObject, NSApplicationDelegate {
   @objc private func focusChanged(_ note: Notification) { dictation.invalidateTarget() }
   @objc private func suspend(_ note: Notification) {
     suspended = true
+    welcome.clearTest()
     checkPermissions()
     dictation.cancel()
   }

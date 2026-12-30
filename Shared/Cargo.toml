@@ -1,0 +1,20 @@
+[package]
+name = "dicktator-core"
+version = "0.3.0-preview.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+c-api = ["tinyasr/c-api"]
+
+[dependencies]
+tinyasr = { path = "../Vendor/tinyasr" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
