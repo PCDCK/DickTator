@@ -19,6 +19,7 @@ protocol DictationDisplay: AnyObject {
   func processing()
   func manual(
     _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void)
+  func noSpeech()
   func microphoneError()
   func hide(immediate: Bool)
 }
@@ -83,6 +84,9 @@ final class DictationController {
       }
       overlay.begin(settings.language.rawValue)
       update(.listening)
+      clearTarget()
+      // Manual mode never inspects the foreground field or changes its content.
+      guard settings.automaticInsertion else { return true }
       if NSApp?.isActive == true, let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
         editor.isEditable, !(editor.delegate is NSSecureTextField)
       {
@@ -128,14 +132,18 @@ final class DictationController {
     case .final(let value):
       let text = InsertionPolicy.safeText(value)
       guard state.phase == .processing else { return }
-      guard state.claim(token, hasText: !text.isEmpty) else {
-        reset()
-        return
-      }
       guard permissionsReady() else {
         cancel()
         return
       }
+      guard state.claim(token, hasText: !text.isEmpty) else {
+        clearTarget()
+        update(.noSpeech)
+        overlay.noSpeech()
+        expire(in: 3)
+        return
+      }
+      if !settings.automaticInsertion { clearTarget() }
       if let editor = localEditor, NSApp.isActive, NSApp.keyWindow?.firstResponder === editor,
         editor.selectedRange() == localSelection, editor.isEditable
       {

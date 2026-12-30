@@ -58,7 +58,7 @@ struct PulsePalette {
 }
 
 enum PulseStatus {
-  case loading, permissions, ready, listening, processing, manual, verify, microphoneError,
+  case loading, permissions, ready, listening, processing, manual, verify, noSpeech, microphoneError,
     modelError
 
   var busy: Bool { self == .listening || self == .processing }
@@ -71,13 +71,14 @@ enum PulseStatus {
     case .processing: return "Обрабатываю…"
     case .manual: return "Текст готов"
     case .verify: return "Проверь вставку"
+    case .noSpeech: return "Не слышу речи"
     case .microphoneError: return "Проверь микрофон"
     case .modelError: return "Не удалось загрузить модель"
     }
   }
   func color(_ palette: PulsePalette) -> Color {
     switch self {
-    case .permissions, .verify, .microphoneError, .modelError: return palette.warning
+    case .permissions, .verify, .noSpeech, .microphoneError, .modelError: return palette.warning
     case .ready, .manual: return palette.mint
     case .listening, .processing: return palette.accent
     case .loading: return palette.secondary

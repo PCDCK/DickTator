@@ -18,3 +18,5 @@ xcuserdata/
 .env.*
 __pycache__/
 *.xcuserstate
+/Windows/target/
+/Shared/target/

@@ -1,22 +1,38 @@
+import Combine
 import Core
 import Foundation
 
-final class SettingsStore {
-  private let prefs = UserDefaults.standard
-  var shortcut: Shortcut {
-    get { Shortcut(rawValue: prefs.string(forKey: "shortcut") ?? "") ?? .rightOption }
-    set { prefs.set(newValue.rawValue, forKey: "shortcut") }
+/// The menu and the setup window edit the same live preferences.
+final class SettingsStore: ObservableObject {
+  private let prefs: UserDefaults
+  var shortcutChanged: () -> Void = {}
+
+  @Published var shortcut: Shortcut {
+    didSet {
+      guard shortcut != oldValue else { return }
+      prefs.set(shortcut.rawValue, forKey: "shortcut")
+      shortcutChanged()
+    }
   }
-  var language: Language {
-    get { Language(rawValue: prefs.string(forKey: "language") ?? "") ?? .russian }
-    set { prefs.set(newValue.rawValue, forKey: "language") }
+  @Published var language: Language {
+    didSet { prefs.set(language.rawValue, forKey: "language") }
   }
-  var device: String {
-    get { prefs.string(forKey: "device") ?? "" }
-    set { prefs.set(newValue, forKey: "device") }
+  @Published var device: String {
+    didSet { prefs.set(device, forKey: "device") }
+  }
+  @Published var automaticInsertion: Bool {
+    didSet { prefs.set(!automaticInsertion, forKey: "manualCopy") }
   }
   var configured: Bool {
     get { prefs.bool(forKey: "configured") }
     set { prefs.set(newValue, forKey: "configured") }
+  }
+
+  init(_ prefs: UserDefaults = .standard) {
+    self.prefs = prefs
+    shortcut = Shortcut(rawValue: prefs.string(forKey: "shortcut") ?? "") ?? .rightOption
+    language = Language(rawValue: prefs.string(forKey: "language") ?? "") ?? .russian
+    device = prefs.string(forKey: "device") ?? ""
+    automaticInsertion = !prefs.bool(forKey: "manualCopy")
   }
 }

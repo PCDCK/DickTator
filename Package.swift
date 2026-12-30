@@ -14,7 +14,7 @@ let package = Package(
       name: "Core", dependencies: ["CTinyASR"],
       linkerSettings: [
         .unsafeFlags(["-L", root.appendingPathComponent("Vendor/lib").path]),
-        .linkedLibrary("tinyasr"),
+        .linkedLibrary("dicktator_core"),
       ]),
     .executableTarget(name: "DickTator", dependencies: ["Core", "AudioFIFO"]),
     .executableTarget(name: "Measure", dependencies: ["Core"]),

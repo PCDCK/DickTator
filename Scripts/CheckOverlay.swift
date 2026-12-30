@@ -107,7 +107,10 @@ import SwiftUI
 
   static func checkMenu() {
     let status = WelcomeStatus()
-    let settings = SettingsStore()
+    let name = "DickTator.UI." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let settings = SettingsStore(defaults)
     let controller = MenuBarController(settings, status: status)
     var checks = 0
     controller.checkUpdates = { checks += 1 }
@@ -123,6 +126,13 @@ import SwiftUI
       if phase == .ready {
         menu.performActionForItem(at: menu.index(of: updates))
         precondition(checks == 1)
+      }
+      let insertion = menu.item(withTitle: "Вставлять автоматически")!
+      precondition(insertion.isEnabled == !phase.busy)
+      precondition((insertion.state == .on) == settings.automaticInsertion)
+      if phase == .ready {
+        menu.performActionForItem(at: menu.index(of: insertion))
+        precondition(!settings.automaticInsertion && !SettingsStore(defaults).automaticInsertion)
       }
       let choices = menu.items.filter { $0.submenu != nil }
       precondition(choices.count == 3 && choices.allSatisfy { $0.isEnabled == !phase.busy })
@@ -163,7 +173,7 @@ import SwiftUI
     let preview = HStack(spacing: 28) {
       ForEach(["light", "dark"], id: \.self) { theme in
         VStack(spacing: 24) {
-          snapshot(theme == "light" ? "light-setup" : "dark-ready", 468)
+          snapshot(theme + "-ready", WelcomeView.width)
             .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
             .shadow(color: .black.opacity(0.16), radius: 11, y: 6)
           snapshot(theme + "-listening", 420)
@@ -173,7 +183,7 @@ import SwiftUI
     }
     .padding(32)
     .background(Color(red: 0.87, green: 0.86, blue: 0.92))
-    try render(preview, "Preview", 1028)
+    try render(preview, "Preview", 2 * WelcomeView.width + 92)
   }
 
   /// Main-thread work through the actual SwiftUI panel. Excludes speech, GPU and compositor time.
@@ -308,6 +318,8 @@ import SwiftUI
       try check("manual")
       overlay.manual("Давай обсудим это завтра.", uncertain: true, copy: {}, dismiss: {})
       try check("verify")
+      overlay.noSpeech()
+      try check("silence")
       overlay.microphoneError()
       precondition(panel.ignoresMouseEvents)
       try check("error")
@@ -320,14 +332,34 @@ import SwiftUI
       status.mic = false
       status.ax = false
       status.phase = .ready
-      status.key = "правый ⌥"
+      let suite = "DickTator.Preview." + UUID().uuidString
+      let defaults = UserDefaults(suiteName: suite)!
+      defer { defaults.removePersistentDomain(forName: suite) }
+      let settings = SettingsStore(defaults)
+      let width = WelcomeView.width
+      let view = WelcomeView(status: status, settings: settings)
       precondition(status.display == .permissions && !status.canFinish)
-      let setup = try render(WelcomeView(status: status), name + "-setup", 468)
+      let setup = try render(view, name + "-setup", width)
       status.mic = true
-      try render(WelcomeView(status: status), name + "-partial", 468)
+      try render(view, name + "-partial", width)
       status.ax = true
       precondition(status.canFinish)
-      try render(WelcomeView(status: status), name + "-ready", 468)
+      let ready = try render(view, name + "-ready", width)
+      precondition(setup.size.height > ready.size.height && setup.size.height <= 650)
+      settings.language = .english
+      settings.automaticInsertion = false
+      settings.device = "synthetic-unavailable"
+      settings.shortcut = .commandShift
+      try render(view, name + "-manual-settings", width)
+      status.inputs = [Microphone(
+        uid: "long", name: "Внешний USB-микрофон с очень длинным названием для проверки", id: 0)]
+      settings.device = "long"
+      try render(view, name + "-long-device", width)
+      status.inputs = []
+      settings.language = .russian
+      settings.automaticInsertion = true
+      settings.device = ""
+      settings.shortcut = .rightOption
       try render(
         PulseMenuHeader(status: status).background(Color(nsColor: .windowBackgroundColor)),
         name + "-header", 270, 54)
@@ -337,20 +369,20 @@ import SwiftUI
         name + "-template", 32, 24)
       status.phase = .listening
       precondition(status.phase.busy && !status.canFinish)
-      let held = try render(WelcomeView(status: status), name + "-held", 468)
+      let held = try render(view, name + "-held", width)
       let focused = try render(
-        WelcomeView(status: status).environment(\.controlActiveState, .key),
-        name + "-focused", 468, focusInput: true)
+        view.environment(\.controlActiveState, .key),
+        name + "-focused", width, focusInput: true)
       // The left edge of the editor should change even if the shortcut is already highlighted.
-      let x = 28 * held.pixelsWide / 468
-      let y = 3 * held.pixelsHigh / 4
+      let x = 26 * held.pixelsWide / Int(width)
+      let y = held.pixelsHigh - 110 * held.pixelsWide / Int(width)
       precondition(held.colorAt(x: x, y: y) != focused.colorAt(x: x, y: y))
       status.phase = .modelError
       precondition(!status.canFinish)
-      let failure = try render(WelcomeView(status: status), name + "-model", 468)
-      precondition(failure.size.height >= setup.size.height + 35)
+      let failure = try render(view, name + "-model", width)
+      precondition(failure.size.height >= ready.size.height + 30)
       status.phase = .loading
-      try render(WelcomeView(status: status), name + "-loading", 468)
+      try render(view, name + "-loading", width)
     }
     try comparison()
   }

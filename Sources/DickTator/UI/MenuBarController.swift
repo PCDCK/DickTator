@@ -34,7 +34,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var lastStatus: PulseStatus?
   var showSetup: () -> Void = {}
   var checkUpdates: () -> Void = {}
-  var changed: () -> Void = {}
 
   init(_ settings: SettingsStore, status: WelcomeStatus) {
     self.settings = settings
@@ -110,6 +109,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     let inputs = [("", "Системный")] + Microphone.available().map { ($0.uid, $0.name) }
     let mic = inputs.first { $0.0 == settings.device }?.1 ?? "Недоступен"
     choices(menu, "Микрофон", "mic", mic, inputs, settings.device, #selector(microphone))
+    action(
+      menu, "Вставлять автоматически", #selector(insertion),
+      checked: settings.automaticInsertion, symbol: "text.cursor")
+    menu.items.last?.isEnabled = !status.phase.busy
     let state = SMAppService.mainApp.status
     action(
       menu, state == .requiresApproval ? "Разрешить запуск при входе…" : "Запускать при входе",
@@ -127,17 +130,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   @objc private func language(_ item: NSMenuItem) {
     if let value = item.representedObject as? String, let option = Language(rawValue: value) {
       settings.language = option
-      changed()
     }
   }
   @objc private func key(_ item: NSMenuItem) {
     if let value = item.representedObject as? String, let option = Shortcut(rawValue: value) {
       settings.shortcut = option
-      changed()
     }
   }
   @objc private func microphone(_ item: NSMenuItem) {
     if let value = item.representedObject as? String { settings.device = value }
+  }
+  @objc private func insertion() {
+    if !status.phase.busy { settings.automaticInsertion.toggle() }
   }
   @objc private func login() {
     let service = SMAppService.mainApp

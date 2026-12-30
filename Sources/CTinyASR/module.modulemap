@@ -1,4 +1,4 @@
 module CTinyASR [system] {
-    header "../../Vendor/tinyasr/include/tinyasr.h"
+    header "dictation.h"
     export *
 }

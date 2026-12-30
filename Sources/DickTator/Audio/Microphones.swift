@@ -1,7 +1,7 @@
 import CoreAudio
 import Foundation
 
-struct Microphone {
+struct Microphone: Equatable {
   let uid: String
   let name: String
   let id: AudioDeviceID
