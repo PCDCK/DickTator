@@ -1,0 +1,31 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, 'windows/**']
+    paths-ignore:
+      - 'Windows/**'
+      - '**.md'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths-ignore:
+      - 'Windows/**'
+      - '**.md'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Apple silicon app with verified models
+        run: ./Build.command --release
+      - name: Run XCTest in release mode
+        run: swift test -c release
