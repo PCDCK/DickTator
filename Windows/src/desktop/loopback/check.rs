@@ -184,7 +184,15 @@ fn process_capture() {
         println!("Isolated two playing process trees");
     } else {
         for buffer in &buffers {
-            assert!(buffer.iter().all(|v| v.abs() < 1e-5));
+            let peak = buffer.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+            println!(
+                "Silent client · {} stereo frames, peak {peak:.9}",
+                buffer.len() / 2
+            );
+            assert!(
+                buffer.iter().all(|v| v.abs() < 1e-5),
+                "Silent process peak {peak:.9}"
+            );
         }
         println!("Two silent process clients activated. No render endpoint for the signal test.");
     }

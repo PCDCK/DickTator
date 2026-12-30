@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Foundation::E_FAIL,
-        Media::Audio::*,
+        Media::{Audio::*, Multimedia::WAVE_FORMAT_IEEE_FLOAT},
         System::Com::{
             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
             StructuredStorage::PropVariantToStringAlloc,
@@ -132,13 +132,20 @@ impl Capture {
             } else {
                 48000
             };
+            // Keep the floating-point output mix in f32 through software
+            // gain, resampling and the meters. Quantize only at the WAV writer.
+            let bytes = if loopback { 4 } else { 2 };
             let format = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM as u16,
+                wFormatTag: if loopback {
+                    WAVE_FORMAT_IEEE_FLOAT
+                } else {
+                    WAVE_FORMAT_PCM
+                } as u16,
                 nChannels: channels as u16,
                 nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * (channels as u32 * 2),
-                nBlockAlign: (channels * 2) as u16,
-                wBitsPerSample: 16,
+                nAvgBytesPerSec: rate * (channels * bytes) as u32,
+                nBlockAlign: (channels * bytes) as u16,
+                wBitsPerSample: (bytes * 8) as u16,
                 cbSize: 0,
             };
             let mut flags =
@@ -222,6 +229,15 @@ impl Capture {
                 }
                 if silent {
                     buffer.resize(buffer.len() + samples, 0.0);
+                } else if self.loopback {
+                    let bytes = slice::from_raw_parts(data, samples * 4);
+                    buffer.extend(
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|v| f32::from_le_bytes(*v)),
+                    );
                 } else {
                     // Exactly one little-endian i16 per channel per frame.
                     let bytes = slice::from_raw_parts(data, samples * 2);
