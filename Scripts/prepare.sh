@@ -4,7 +4,6 @@ cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 mkdir -p Vendor/{lib,Models} .build/Models
-revision=0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
 model() {
     local file="Vendor/Models/$1.gz"
     if [[ ! -f "$file" ]]; then
@@ -14,10 +13,16 @@ model() {
         mv "$file.part" "$file"
     fi
     echo "$2  $file" | shasum -a 256 -c -
-    gzip -dc "$file" > ".build/Models/$1"
+    gzip -dc "$file" > ".build/Models/$1.part"
+    echo "$3  .build/Models/$1.part" | shasum -a 256 -c -
+    mv ".build/Models/$1.part" ".build/Models/$1"
 }
-model en-ru-uk.tzf 5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53
-model silero_vad.onnx 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13
+{
+    read -r revision
+    while read -r name archive_sha model_sha; do
+        model "$name" "$archive_sha" "$model_sha"
+    done
+} < Resources/Models.lock
 cargo build --manifest-path Vendor/tinyasr/Cargo.toml --release --locked --offline --features c-api --target aarch64-apple-darwin
 library="Vendor/tinyasr/target/aarch64-apple-darwin/release/libtinyasr.a"
 if ! cmp -s "$library" Vendor/lib/libtinyasr.a; then
