@@ -43,12 +43,12 @@ final class StudioPipe: @unchecked Sendable {
       _ = session.feed(index, rate: rate, channels: channels, pcm: samples, count: 0)
     }
   }
-  func push(_ audio: UnsafePointer<AudioBufferList>, frames: UInt32) {
-    fifo_push(ring, audio, frames)
+  func push(_ audio: UnsafePointer<AudioBufferList>, frames: UInt32, hostTime: UInt64 = 0) {
+    fifo_push_at(ring, audio, frames, hostTime)
     signal.add(data: 1)
   }
-  func pushTap(_ audio: UnsafePointer<AudioBufferList>) {
-    fifo_push_tap(ring, audio)
+  func pushTap(_ audio: UnsafePointer<AudioBufferList>, hostTime: UInt64 = 0) {
+    fifo_push_tap(ring, audio, hostTime)
     signal.add(data: 1)
   }
   func finish() {
@@ -61,9 +61,14 @@ final class StudioPipe: @unchecked Sendable {
   private func drain() {
     guard let session else { return }
     while !fifo_failed(ring) {
-      let frames = Int(fifo_read_pcm(ring, &samples, 8192))
+      var first: UInt64 = 0
+      let frames = Int(fifo_read_pcm(ring, &samples, 8192, &first))
       if frames == 0 { break }
-      guard session.feed(index, rate: rate, channels: channels, pcm: samples, count: frames * channels)
+      let now = mach_absolute_time()
+      let delay = first > 0 && now > first ? AVAudioTime.seconds(forHostTime: now - first) : 0
+      let age = delay > 0 && delay <= 30 ? UInt64(delay * 1_000_000_000) : 0
+      guard session.feed(index, rate: rate, channels: channels, pcm: samples,
+                         count: frames * channels, age: age)
       else { return }
     }
     if fifo_failed(ring) {
@@ -106,8 +111,9 @@ private final class StudioMicrophone: StudioInput {
 
   func start(_ session: StudioSession) throws {
     pipe.attach(session)
-    device.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [pipe] buffer, _ in
-      pipe.push(buffer.audioBufferList, frames: buffer.frameLength)
+    device.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [pipe] buffer, time in
+      pipe.push(buffer.audioBufferList, frames: buffer.frameLength,
+                hostTime: time.isHostTimeValid ? time.hostTime : 0)
     }
     installed = true
     device.prepare()
@@ -181,8 +187,9 @@ private final class StudioTap: StudioInput {
       let pipe = try StudioPipe(
         index: index, rate: format.mSampleRate, channels: format.mChannelsPerFrame)
       self.pipe = pipe
-      let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, data, _, _, _ in
-        pipe.pushTap(data)
+      let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, data, time, _, _ in
+        let first = time.pointee
+        pipe.pushTap(data, hostTime: first.mFlags.contains(.hostTimeValid) ? first.mHostTime : 0)
       }
       guard status == noErr, proc != nil else { throw noTap }
     } catch {

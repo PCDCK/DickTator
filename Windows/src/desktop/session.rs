@@ -155,10 +155,10 @@ fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result
         }
         for (i, client) in clients.iter_mut().enumerate() {
             pcm.clear();
-            client.read(&mut pcm).map_err(|_| LOST)?;
+            let age = client.read_timed(&mut pcm).map_err(|_| LOST)?;
             if !pcm.is_empty() {
                 last[i] = Instant::now();
-                if !studio.feed(i, client.rate, client.channels, &pcm) {
+                if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
                     return Ok(());
                 }
             } else if client.channels == 1 && last[i].elapsed() > Duration::from_secs(3) {

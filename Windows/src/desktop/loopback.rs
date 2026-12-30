@@ -12,11 +12,11 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, S_OK},
+        Foundation::{E_FAIL, E_OUTOFMEMORY, S_OK},
         Media::Audio::*,
         System::{
             Com::{
-                BLOB, CLSCTX_ALL,
+                BLOB, CLSCTX_ALL, CoTaskMemAlloc,
                 StructuredStorage::{
                     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
                 },
@@ -236,27 +236,36 @@ fn parameters(pid: u32) -> AUDIOCLIENT_ACTIVATION_PARAMS {
     }
 }
 
-fn activate(pid: u32) -> Result<IAudioClient> {
-    if pid == 0 || !supported() {
-        return Err(E_FAIL.into());
+fn activation_blob(pid: u32) -> Result<PROPVARIANT> {
+    // windows-rs drops PROPVARIANT via PropVariantClear, which frees a VT_BLOB
+    // with the COM task allocator. Give it ownership even on activation errors.
+    let size = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    let request = unsafe { CoTaskMemAlloc(size) }.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    if request.is_null() {
+        return Err(E_OUTOFMEMORY.into());
     }
-    let mut request = parameters(pid);
-    // VT_BLOB borrows the activation struct for the call. It is not a COM
-    // allocation, so it must not be released by PropVariantClear.
-    let variant = PROPVARIANT {
+    unsafe { request.write(parameters(pid)) };
+    Ok(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
                 Anonymous: PROPVARIANT_0_0_0 {
                     blob: BLOB {
-                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: (&raw mut request).cast(),
+                        cbSize: size as u32,
+                        pBlobData: request.cast(),
                     },
                 },
                 ..Default::default()
             }),
         },
-    };
+    })
+}
+
+fn activate(pid: u32) -> Result<IAudioClient> {
+    if pid == 0 || !supported() {
+        return Err(E_FAIL.into());
+    }
+    let variant = activation_blob(pid)?;
     let (notify, pending) = mpsc::sync_channel(1);
     let done: IActivateAudioInterfaceCompletionHandler = Completion(notify).into();
     unsafe {
@@ -280,6 +289,26 @@ fn activate(pid: u32) -> Result<IAudioClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_parameters_survive_repeated_variant_cleanup() {
+        let _com = super::super::Com::worker().unwrap();
+        for pid in 1..=128 {
+            let value = activation_blob(pid).unwrap();
+            let variant = unsafe { &*value.Anonymous.Anonymous };
+            assert_eq!(variant.vt, VT_BLOB);
+            let blob = unsafe { variant.Anonymous.blob };
+            assert_eq!(
+                blob.cbSize as usize,
+                size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>()
+            );
+            assert!(!blob.pBlobData.is_null());
+            let request = unsafe { &*blob.pBlobData.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>() };
+            let options = unsafe { request.Anonymous.ProcessLoopbackParams };
+            assert_eq!(options.TargetProcessId, pid);
+            drop(value);
+        }
+    }
 
     #[test]
     fn loopback_only_includes_the_requested_process() {

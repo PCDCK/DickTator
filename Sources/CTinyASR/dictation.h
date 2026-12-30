@@ -17,7 +17,7 @@ void dictation_free(dictation_session *session);
 typedef struct studio_handle studio_handle;
 studio_handle *studio_start(const char *config, const char *resources, char **error);
 bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,
-                 const float *pcm, size_t count);
+                 const float *pcm, size_t count, uint64_t first_age_ns);
 char *studio_snapshot(const studio_handle *);
 char *studio_cues(const studio_handle *, const char *query);
 char *studio_text(const studio_handle *, bool translated);

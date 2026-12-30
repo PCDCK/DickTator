@@ -7,6 +7,7 @@ final class WelcomeStatus: ObservableObject {
   @Published var ax = PermissionManager.accessibility
   @Published var inputs: [Microphone] = []
   @Published var testID = UUID()
+  @Published var studioWorking = false
   @Published var phase: PulseStatus = .loading
   var finish: () -> Void = {}
 

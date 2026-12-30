@@ -56,6 +56,7 @@ unsafe extern "C" fn studio_feed(
     channels: usize,
     pcm: *const f32,
     count: usize,
+    first_age_ns: u64,
 ) -> bool {
     // SAFETY: Swift's buffer is valid for count floats. feed copies it before returning.
     let Some(studio) = (unsafe { handle.as_ref() }) else {
@@ -67,9 +68,14 @@ unsafe extern "C" fn studio_feed(
     if pcm.is_null() || count > 65536 {
         return false;
     }
-    studio.feed(track, rate, channels, unsafe {
-        slice::from_raw_parts(pcm, count)
-    })
+    let age = (first_age_ns != 0).then(|| std::time::Duration::from_nanos(first_age_ns));
+    studio.feed_timed(
+        track,
+        rate,
+        channels,
+        unsafe { slice::from_raw_parts(pcm, count) },
+        age,
+    )
 }
 
 #[unsafe(no_mangle)]

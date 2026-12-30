@@ -98,8 +98,9 @@ final class StudioSession: @unchecked Sendable {
   }
   deinit { studio_free(handle) }
 
-  func feed(_ index: Int, rate: UInt32, channels: Int, pcm: UnsafePointer<Float>, count: Int) -> Bool {
-    studio_feed(handle, index, rate, channels, pcm, count)
+  func feed(_ index: Int, rate: UInt32, channels: Int, pcm: UnsafePointer<Float>, count: Int,
+            age: UInt64 = 0) -> Bool {
+    studio_feed(handle, index, rate, channels, pcm, count, age)
   }
 
   func snapshot() throws -> StudioSnapshot {

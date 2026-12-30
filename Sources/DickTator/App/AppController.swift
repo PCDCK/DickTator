@@ -21,7 +21,6 @@ import Core
     menu.pauseStudio = { [weak self] in self?.studio.recording?.pause() }
     menu.stopStudio = { [weak self] in self?.studio.current?.stop() }
     menu.checkUpdates = { [weak self] in self?.updates.show() }
-    studio.onCheckUpdates = menu.checkUpdates
     studio.changed = { [weak self] in
       guard let self else { return }
       let active = self.studio.current

@@ -228,6 +228,28 @@ impl Clock {
         self.before = self.duration();
         self.start = (!paused).then(Instant::now);
     }
+
+    // The device timestamp belongs to the first frame, not to the callback.
+    // Reject buffered frames from before the current start/resume boundary.
+    fn placement(
+        &self,
+        elapsed: Duration,
+        age: Option<Duration>,
+        rate: u32,
+        frames: usize,
+    ) -> (usize, Duration, bool) {
+        let now = self.before + elapsed;
+        let span = Duration::from_secs_f64(frames as f64 / f64::from(rate));
+        let Some(age) = age.filter(|age| {
+            *age <= Duration::from_secs(30) && *age + Duration::from_millis(20) >= span
+        }) else {
+            return (0, now, false);
+        };
+        let skip = (age.saturating_sub(elapsed).as_nanos() * u128::from(rate))
+            .div_ceil(1_000_000_000)
+            .min(frames as u128) as usize;
+        (skip, (now + span).saturating_sub(age), true)
+    }
 }
 
 struct Control {
@@ -365,6 +387,19 @@ impl Studio {
     /// Input is normalized interleaved float PCM. Never block the platform
     /// capture queue on inference or file writes. Dropped audio is an error.
     pub fn feed(&self, track: usize, rate: u32, channels: usize, samples: &[f32]) -> bool {
+        self.feed_timed(track, rate, channels, samples, None)
+    }
+
+    /// Age of the first frame on the device's monotonic clock. When an
+    /// endpoint has no trustworthy timestamp, retain the arrival-time path.
+    pub fn feed_timed(
+        &self,
+        track: usize,
+        rate: u32,
+        channels: usize,
+        samples: &[f32],
+        age: Option<Duration>,
+    ) -> bool {
         if self.stopping() {
             return false;
         }
@@ -378,15 +413,24 @@ impl Studio {
             return false;
         }
         let clock = self.control.time();
-        if clock.start.is_none() {
+        let Some(start) = clock.start else {
+            return !self.stopping();
+        };
+        let frames = samples.len() / channels;
+        let (skip, end, timed) = clock.placement(start.elapsed(), age, rate, frames);
+        if frames > 0 && skip == frames {
             return !self.stopping();
         }
         let packet = record::Packet {
             track,
             rate,
             channels,
-            end: clock.duration(),
-            samples: mixed(samples, self.gain[track].load(Ordering::Acquire)),
+            end,
+            timed,
+            samples: mixed(
+                &samples[skip * channels..],
+                self.gain[track].load(Ordering::Acquire),
+            ),
         };
         let ok = self.tx.try_send(packet).is_ok();
         drop(clock);
@@ -512,5 +556,29 @@ mod tests {
         assert_eq!(mixed(&stereo, 100), stereo);
         assert_eq!(mixed(&stereo, 200), [1., -1., 0.25, -0.5]);
         assert_eq!(mixed(&[f32::NAN, f32::INFINITY], 200), [0., 0.]);
+    }
+
+    #[test]
+    fn resume_cuts_pre_boundary_samples_out_of_a_delayed_device_buffer() {
+        let paused = Clock {
+            start: None,
+            before: Duration::from_secs(8),
+        };
+        let elapsed = Duration::from_millis(50);
+        let (skip, end, timed) =
+            paused.placement(elapsed, Some(Duration::from_millis(75)), 48000, 2400);
+        assert!(timed);
+        assert_eq!(skip, 1200);
+        assert_eq!(end, Duration::from_millis(8025));
+        assert_eq!(
+            paused
+                .placement(elapsed, Some(Duration::from_millis(110)), 48000, 2400)
+                .0,
+            2400
+        );
+        assert_eq!(
+            paused.placement(elapsed, None, 48000, 2400),
+            (0, Duration::from_millis(8050), false)
+        );
     }
 }

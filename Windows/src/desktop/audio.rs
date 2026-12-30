@@ -1,6 +1,6 @@
 //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
 use super::Com;
-use std::{ptr, slice};
+use std::{ptr, slice, sync::OnceLock, time::Duration};
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
@@ -8,15 +8,36 @@ use windows::{
         Media::Audio::*,
         System::Com::{
             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
-            StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+            StructuredStorage::PropVariantToStringAlloc,
         },
     },
     core::{HSTRING, PWSTR, Result},
 };
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub struct Device {
     pub id: String,
     pub name: String,
+}
+
+// GetBuffer reports the first frame in 100 ns units, unlike the raw ticks
+// returned by QueryPerformanceCounter. Do the scaling in integer arithmetic.
+fn packet_age(first: u64) -> Option<Duration> {
+    static FREQUENCY: OnceLock<u64> = OnceLock::new();
+    let hz = *FREQUENCY.get_or_init(|| {
+        let mut hz = 0;
+        unsafe {
+            QueryPerformanceFrequency(&mut hz);
+        }
+        hz.max(0) as u64
+    });
+    let mut now = 0;
+    if first == 0 || hz == 0 || unsafe { QueryPerformanceCounter(&mut now) } == 0 {
+        return None;
+    }
+    let now = u128::from(u64::try_from(now).ok()?) * 10_000_000 / u128::from(hz);
+    let delay = u64::try_from(now).ok()?.checked_sub(first)?;
+    Some(Duration::from_nanos(delay.checked_mul(100)?))
 }
 
 pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
@@ -36,12 +57,11 @@ fn describe(device: IMMDevice) -> Result<Device> {
     unsafe {
         let id = take_string(device.GetId()?);
         let store = device.OpenPropertyStore(STGM_READ)?;
-        let mut prop = store.GetValue(&PKEY_Device_FriendlyName)?;
-        let name = PropVariantToStringAlloc(&prop);
-        let _ = PropVariantClear(&mut prop);
+        let prop = store.GetValue(&PKEY_Device_FriendlyName)?;
+        let name = PropVariantToStringAlloc(&prop)?;
         Ok(Device {
             id,
-            name: take_string(name?),
+            name: take_string(name),
         })
     }
 }
@@ -164,19 +184,32 @@ impl Capture {
     }
 
     pub fn read(&mut self, buffer: &mut Vec<f32>) -> Result<()> {
+        self.read_timed(buffer).map(|_| ())
+    }
+
+    pub fn read_timed(&mut self, buffer: &mut Vec<f32>) -> Result<Option<Duration>> {
+        let mut first = None;
         if self.process.as_ref().is_some_and(|p| !p.alive()) {
             return Err(E_FAIL.into());
         }
         unsafe {
             while self.reader.GetNextPacketSize()? != 0 {
                 let mut data = ptr::null_mut();
-                let (mut frames, mut flags) = (0, 0);
-                self.reader
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let (mut frames, mut flags, mut timestamp) = (0, 0, 0);
+                self.reader.GetBuffer(
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    None,
+                    Some(&mut timestamp),
+                )?;
                 if frames == 0 {
                     break;
                 }
                 let samples = frames as usize * self.channels;
+                if buffer.is_empty() && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 {
+                    first = Some(timestamp);
+                }
                 // Loopback may have no packets while the selected app is
                 // silent. The writer aligns these intervals to the same clock.
                 let gap = !self.loopback
@@ -206,7 +239,7 @@ impl Capture {
                     break;
                 }
             }
-            Ok(())
+            Ok(first.and_then(packet_age))
         }
     }
 }

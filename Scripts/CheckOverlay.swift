@@ -274,6 +274,15 @@ import SwiftUI
     status.ax = true
     status.phase = .ready
     let workspace = StudioWorkspace(settings: SettingsStore(defaults), status: status, preferences: defaults)
+    status.phase = .ready
+    precondition(!status.holdsInstallation)
+    let check = workspace.jobs[.file]!
+    check.saving = true
+    check.stateChanged()
+    precondition(status.holdsInstallation)
+    check.saving = false
+    check.stateChanged()
+    precondition(!status.holdsInstallation)
     let view = StudioView(studio: workspace)
     let ideal = StudioView.ideal
     let small = StudioView.minimum

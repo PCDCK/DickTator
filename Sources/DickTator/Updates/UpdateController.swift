@@ -12,8 +12,7 @@ final class UpdateController: NSObject, NSWindowDelegate, ObservableObject {
 
   init(
     status: WelcomeStatus,
-    current: String = Bundle.main.object(
-      forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    current: String = GitHubUpdate.installed
   ) {
     self.status = status
     self.current = current
@@ -62,7 +61,7 @@ final class UpdateController: NSObject, NSWindowDelegate, ObservableObject {
   }
 
   func install() {
-    guard case .ready(let update, let file) = state, !status.phase.holdsDictation else { return }
+    guard case .ready(let update, let file) = state, !status.holdsInstallation else { return }
     // A file in Downloads may have changed since we last checked it.
     state = .verifying
     let id = requestID
@@ -75,7 +74,7 @@ final class UpdateController: NSObject, NSWindowDelegate, ObservableObject {
         state = .failed(.integrity)
         return
       }
-      guard !status.phase.holdsDictation else {
+      guard !status.holdsInstallation else {
         state = .ready(update, file)
         return
       }
@@ -99,6 +98,10 @@ final class UpdateController: NSObject, NSWindowDelegate, ObservableObject {
     task?.cancel()
     task = nil
   }
+}
+
+extension WelcomeStatus {
+  var holdsInstallation: Bool { studioWorking || phase.holdsDictation }
 }
 
 extension PulseStatus {
@@ -192,8 +195,8 @@ struct UpdateView: View {
     case .ready(let update, _):
       info(
         "Версия \(update.version) готова к установке",
-        status.phase.holdsDictation
-          ? "Сначала закончи диктовку и сохрани текст. Проверенный образ уже в «Загрузках»."
+        status.holdsInstallation
+          ? "Сначала заверши обработку и сохрани результат. Проверенный образ уже в «Загрузках»."
           : "DickTator закроется. Перетащи значок в «Программы», подтверди замену и снова запусти приложение.",
         color: palette.mint)
     case .failed(let error):
@@ -214,7 +217,7 @@ struct UpdateView: View {
     case .ready:
       Button("Позже", action: model.dismiss).buttonStyle(PulseButton(compact: true))
       Button("Открыть DMG и выйти", action: model.install)
-        .buttonStyle(PulseButton(primary: true)).fixedSize().disabled(status.phase.holdsDictation)
+        .buttonStyle(PulseButton(primary: true)).fixedSize().disabled(status.holdsInstallation)
     case .failed:
       Button("Закрыть", action: model.dismiss).buttonStyle(PulseButton(compact: true))
       Button("Повторить", action: model.check).buttonStyle(PulseButton(primary: true))

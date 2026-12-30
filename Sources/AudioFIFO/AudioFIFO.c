@@ -8,6 +8,7 @@ struct AudioFIFO {
     atomic_uint write, read;
     atomic_bool failed, cancelled;
     unsigned channels, length[capacity];
+    uint64_t host_time[capacity];
     float samples[];
 };
 
@@ -29,7 +30,7 @@ void fifo_cancel(AudioFIFO *q) { atomic_store(&q->cancelled, true); }
 bool fifo_cancelled(AudioFIFO *q) { return atomic_load(&q->cancelled); }
 unsigned fifo_count(AudioFIFO *q) { return atomic_load(&q->write); }
 
-void fifo_push_tap(AudioFIFO *q, const AudioBufferList *source) {
+void fifo_push_tap(AudioFIFO *q, const AudioBufferList *source, uint64_t host_time) {
     if (!source || !source->mNumberBuffers) return;
     const AudioBuffer *first = &source->mBuffers[0];
     if (!first->mData || !first->mDataByteSize) return;
@@ -41,10 +42,14 @@ void fifo_push_tap(AudioFIFO *q, const AudioBufferList *source) {
         atomic_store(&q->failed, true);
         return;
     }
-    fifo_push(q, source, first->mDataByteSize / (channels * sizeof(float)));
+    fifo_push_at(q, source, first->mDataByteSize / (channels * sizeof(float)), host_time);
 }
 
 void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames) {
+    fifo_push_at(q, source, frames, 0);
+}
+
+void fifo_push_at(AudioFIFO *q, const AudioBufferList *source, unsigned frames, uint64_t host_time) {
     if (!frames || fifo_cancelled(q) || fifo_failed(q)) return;
     unsigned w = atomic_load_explicit(&q->write, memory_order_relaxed);
     unsigned slot = w % capacity;
@@ -70,11 +75,12 @@ void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames) {
         }
     }
     q->length[slot] = frames;
+    q->host_time[slot] = host_time;
     atomic_store_explicit(&q->write, w + 1, memory_order_release);
 }
 // The studio accepts interleaved mono or stereo. Use the first pair of a
 // multi-input interface. This function only runs on the consumer queue.
-unsigned fifo_read_pcm(AudioFIFO *q, float *out, unsigned capacityFrames) {
+unsigned fifo_read_pcm(AudioFIFO *q, float *out, unsigned capacityFrames, uint64_t *host_time) {
     unsigned r = atomic_load_explicit(&q->read, memory_order_relaxed);
     if (atomic_load_explicit(&q->write, memory_order_acquire) == r) return 0;
     unsigned slot = r % capacity, frames = q->length[slot];
@@ -82,6 +88,7 @@ unsigned fifo_read_pcm(AudioFIFO *q, float *out, unsigned capacityFrames) {
         atomic_store(&q->failed, true);
         return 0;
     }
+    if (host_time) *host_time = q->host_time[slot];
     const float *left = q->samples + slot * q->channels * limit;
     if (q->channels == 1) {
         memcpy(out, left, frames * sizeof(float));

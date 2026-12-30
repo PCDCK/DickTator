@@ -15,6 +15,7 @@ pub(super) struct Packet {
     pub channels: usize,
     pub samples: Vec<f32>,
     pub end: Duration,
+    pub timed: bool,
 }
 pub(super) struct Block {
     pub track: usize,
@@ -98,7 +99,7 @@ impl Source {
 
     fn accept(
         &mut self,
-        packet: Packet,
+        mut packet: Packet,
         speech: &SyncSender<Block>,
         behind: &mut bool,
     ) -> Result<()> {
@@ -106,15 +107,62 @@ impl Source {
             return Err("Формат источника изменился. Запусти запись заново.");
         }
         let frames = packet.samples.len() / packet.channels;
+        if frames == 0 {
+            return Ok(());
+        }
         let start = packet
             .end
             .saturating_sub(Duration::from_secs_f64(frames as f64 / packet.rate as f64));
         // WASAPI loopback can deliver no packets at all while an app is idle.
         // Align the first packet and real gaps. Ignore ordinary scheduler jitter.
-        if self.frames == 0 || start > self.duration() + Duration::from_millis(120) {
+        let gap = if packet.timed { 8 } else { 120 };
+        if self.frames == 0 || start > self.duration() + Duration::from_millis(gap) {
             self.pad(start, speech, behind)?;
+        } else if packet.timed && start.abs_diff(self.duration()) > Duration::from_millis(3) {
+            // Independent input and render clocks can differ by tens of ppm.
+            // Slew by at most one frame per packet at a low-energy transition.
+            // Never drop an entire delayed packet to catch up with another lane.
+            nudge(
+                &mut packet.samples,
+                packet.channels,
+                start > self.duration(),
+            );
         }
         self.write(&packet.samples, false, speech, behind)
+    }
+}
+
+fn nudge(samples: &mut Vec<f32>, channels: usize, lengthen: bool) {
+    let frames = samples.len() / channels;
+    if frames < 16 {
+        return;
+    }
+    let mut best = channels;
+    let mut cost = f32::MAX;
+    for frame in 1..frames - 1 {
+        let i = frame * channels;
+        let mut delta = 0.;
+        for j in i..i + channels {
+            delta += (samples[j - channels] - samples[j]).abs()
+                + (samples[j + channels] - samples[j]).abs();
+        }
+        if delta < cost {
+            best = i;
+            cost = delta;
+            if cost == 0. {
+                break;
+            }
+        }
+    }
+    if lengthen {
+        let old = samples.len();
+        samples.resize(old + channels, 0.);
+        samples.copy_within(best..old, best + channels);
+        for i in best..best + channels {
+            samples[i] = (samples[i - channels] + samples[i + channels]) * 0.5;
+        }
+    } else {
+        samples.drain(best..best + channels);
     }
 }
 
@@ -207,6 +255,7 @@ mod tests {
                 rate: 48000,
                 samples: vec![0.5; 9600],
                 end: Duration::from_millis(350),
+                timed: false,
             },
             &tx,
             &mut behind,
@@ -220,5 +269,53 @@ mod tests {
         assert!(data[..3950].iter().all(|v| *v == 0.));
         assert!((data[4100] - 0.5).abs() < 0.001);
         assert!(data[5700..].iter().all(|v| *v == 0.));
+    }
+
+    #[test]
+    fn device_times_preserve_small_gaps_and_limit_clock_drift() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        // Simulate the file writer without speech so no inference or device
+        // speed affects the two clocks. One packet per 100 ms.
+        let mut behind = true;
+        for skew in [-12_i64, 12] {
+            let mut lane = Source::new(0, 16000, 1, None).unwrap();
+            for n in 1..=3600 {
+                let end = Duration::from_micros((n * (100000 + skew)) as u64);
+                lane.accept(
+                    Packet {
+                        track: 0,
+                        rate: 16000,
+                        channels: 1,
+                        samples: vec![0.2; 1600],
+                        end,
+                        timed: true,
+                    },
+                    &tx,
+                    &mut behind,
+                )
+                .unwrap();
+                assert!(end.abs_diff(lane.duration()) < Duration::from_millis(4));
+            }
+            let end = lane.duration() + Duration::from_millis(145);
+            lane.accept(
+                Packet {
+                    track: 0,
+                    rate: 16000,
+                    channels: 1,
+                    samples: vec![0.2; 1600],
+                    end,
+                    timed: true,
+                },
+                &tx,
+                &mut behind,
+            )
+            .unwrap();
+            assert_eq!(lane.duration(), end);
+        }
+        let mut stereo = [0.1, -0.2].repeat(64);
+        nudge(&mut stereo, 2, true);
+        assert_eq!(stereo, [0.1, -0.2].repeat(65));
+        nudge(&mut stereo, 2, false);
+        assert_eq!(stereo, [0.1, -0.2].repeat(64));
     }
 }

@@ -12,7 +12,6 @@ private final class StudioWindow: NSWindow {
   let status: WelcomeStatus
   let jobs: [StudioPage: StudioJob]
   var changed: () -> Void = {}
-  var onCheckUpdates: () -> Void = {}
   private var window: NSWindow?
   private var captions: NSPanel?
   private var terminating = false
@@ -96,6 +95,7 @@ private final class StudioWindow: NSWindow {
     return false
   }
   private func sync() {
+    if status.studioWorking != working { status.studioWorking = working }
     objectWillChange.send()
     changed()
     if let job = recording, job.floating && job.capturing && !suspended {

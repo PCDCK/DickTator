@@ -67,14 +67,55 @@ import Foundation
       let ring = fifo_create(2)!
       defer { fifo_destroy(ring) }
       var samples = [Float](repeating: 0, count: 128)
-      fifo_push_tap(ring, buffer.audioBufferList)
-      precondition(!fifo_failed(ring) && fifo_read_pcm(ring, &samples, 64) == 64)
+      fifo_push_tap(ring, buffer.audioBufferList, 17_000_000_001)
+      var time: UInt64 = 0
+      precondition(!fifo_failed(ring) && fifo_read_pcm(ring, &samples, 64, &time) == 64)
+      precondition(time == 17_000_000_001)
       precondition(samples == (0..<64).flatMap { [Float($0), -Float($0)] })
     }
   }
 
   // Read PCM back from disk. The same packet must be attenuated on the first
   // lane and untouched on the second, including while one lane is muted.
+  // Exercise the real AVAudioPlayerNode and mixer without ever opening the
+  // host's sound output or changing its volume.
+  static func checkOfflineRender(_ mix: AVAudioPCMBuffer, _ solo: AVAudioPCMBuffer) throws {
+    let engine = AVAudioEngine()
+    let format = mix.format
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+    let player = AVAudioPlayerNode()
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    engine.prepare()
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+    player.scheduleBuffer(mix)
+    player.scheduleBuffer(solo)
+    player.play()
+    let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+    let total = Int(mix.frameLength + solo.frameLength)
+    var position = 0
+    for _ in 0..<100 where position < total {
+      let length = min(512, AVAudioFrameCount(total - position))
+      let status = try engine.renderOffline(length, to: out)
+      if status == .cannotDoInCurrentContext { continue }
+      precondition(status == .success && out.frameLength == length)
+      for i in 0..<Int(length) {
+        let index = position + i
+        let first = index < Int(mix.frameLength)
+        let source = first ? mix : solo
+        let offset = first ? index : index - Int(mix.frameLength)
+        for channel in 0..<2 {
+          let value = out.floatChannelData![channel][i]
+          precondition(abs(value - source.floatChannelData![channel][offset]) < 0.00001)
+        }
+      }
+      position += Int(length)
+    }
+    precondition(position == total)
+    print("AVAudioEngine offline render OK · \(position) stereo frames")
+  }
+
   static func checkMix(_ assets: URL, _ out: URL, _ tracks: [StudioTrack]) throws {
     let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: out.path)
     let session = try StudioSession(config, resources: assets)
@@ -115,6 +156,7 @@ import Foundation
     let solo = try session.playback(at: 250, track: 0)
     let separate = try StudioPlayback.next(solo, format, pcm: &output)!
     precondition(separate.floatChannelData![0][100] == 0.5)
+    try checkOfflineRender(buffer, separate)
     precondition((try? session.playback(at: 100, track: 2)) == nil)
     print("Stereo review OK · seek, solo and mix through the native player buffers")
     print("Mixer OK · 50%, mute and 200%, second track unchanged")
