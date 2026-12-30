@@ -51,6 +51,11 @@ pub const SWAP: i32 = 465;
 pub const TYPED: i32 = 466;
 pub const CLEAR_TYPED: i32 = 467;
 pub const PROGRESS: i32 = 468;
+pub const GAIN: i32 = 469;
+pub const LAST_GAIN: i32 = 471;
+pub const MUTE: i32 = 472;
+pub const LAST_MUTE: i32 = 474;
+pub const MIX_INFO: i32 = 475;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
 pub const CAP_PAUSE: i32 = 503;
@@ -221,6 +226,8 @@ impl Geometry {
             METER..=LAST_METER => id - METER,
             FIRST_LANG..=LAST_LANG => (id - FIRST_LANG) / 2,
             REMOVE..=LAST_REMOVE => id - REMOVE,
+            GAIN..=LAST_GAIN => id - GAIN,
+            MUTE..=LAST_MUTE => id - MUTE,
             _ => 0,
         };
         let lane = stream && group < self.rows();
@@ -241,7 +248,7 @@ impl Geometry {
             SUBTITLE if t.page != DICTATION => {
                 (x, 55, w - if t.page == RECORD { 148 } else { 0 }, 22)
             }
-            104 if t.page == DICTATION => (x, 54, w, 22),
+            104 if t.page == DICTATION => (x, 55, w, 22),
             302 | 303 if t.page == DICTATION => (r - 91 + 46 * (id - 302), 24, 43, 29),
             107 | 109 if t.page == DICTATION => (x + 49, 104 + 54 * ((id - 107) / 2), 160, 35),
             108 | 110 if t.page == DICTATION => {
@@ -255,7 +262,7 @@ impl Geometry {
             116 if t.page == DICTATION => (x, h - 75, 200, 33),
             _ if t.page == DICTATION => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
-            ACTIVITY if stream => (x + 36, 108, 165, 20),
+            ACTIVITY if stream => (x + 36, 108, 150, 19),
             CLOCK if stream => (x + 21, 127, 161, 46),
             WAVE if stream => (x + 188, 108, w - 392, 66),
             START if stream => (
@@ -266,11 +273,20 @@ impl Geometry {
             ),
             PAUSE if stream && t.running => (r - 174, 121, 41, 41),
             SOURCES if stream => (x, 203, 166, 29),
-            REFRESH if stream => (r - if t.three { 109 } else { 265 }, 203, 109, 29),
-            ADD if stream && !t.three => (r - 154, 203, 154, 29),
+            REFRESH if stream && !t.running => (r - if t.three { 109 } else { 265 }, 203, 109, 29),
+            ADD if stream && !t.three && !t.running => (r - 154, 203, 154, 29),
+            MIX_INFO if stream && t.running => (r - 135, 203, 135, 29),
+            INPUT..=SECOND_APP if lane && t.running => (x + 41, row(group), w - 390, 235),
             INPUT..=SECOND_APP if lane => (x + 41, row(group), w - 346, 235),
+            METER..=LAST_METER if lane && t.running => (r - 333, row(group) + 4, 118, 23),
             METER..=LAST_METER if lane => (r - 287, row(group) + 4, 118, 23),
-            FIRST_LANG..=LAST_LANG if lane && t.lanes[group as usize] => {
+            GAIN..=LAST_GAIN if lane && t.running && t.lanes[group as usize] => {
+                (r - 199, row(group), 101, 29)
+            }
+            MUTE..=LAST_MUTE if lane && t.running && t.lanes[group as usize] => {
+                (r - 90, row(group), 77, 29)
+            }
+            FIRST_LANG..=LAST_LANG if lane && !t.running && t.lanes[group as usize] => {
                 (r - 149 + (id % 2) * 43, row(group), 41, 29)
             }
             REMOVE..=LAST_REMOVE if lane && !t.running && (group != 1 || t.lanes[1]) => {
@@ -285,10 +301,10 @@ impl Geometry {
             }
             TRANSLATE if t.page == FILE => (x + 190, offset, 124, 34),
             SWAP if t.page == TEXT => (x, offset, 240, 34),
-            CLEAR_TYPED if t.page == TEXT => (r - 238, offset, 90, 34),
+            CLEAR_TYPED if t.page == TEXT && !t.running => (r - 238, offset, 90, 34),
             TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),
-            PROGRESS if !stream => (r - 293, offset, 146, 34),
+            PROGRESS if !stream && t.running => (r - 293, offset, 146, 34),
             MESSAGE if t.message => (x, result - 31, w, 24),
             HEADER => (x + 16, result + 6, 155, 34),
             COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 384, result + 8, 91, 30),
@@ -354,42 +370,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn controls_fit_at_minimum_size() {
-        for page in RECORD..=DICTATION {
-            for busy in [false, true] {
-                let g = Geometry {
-                    width: MIN_WIDTH,
-                    height: MIN_HEIGHT,
-                    dpi: 96,
-                    screen: Screen {
-                        page,
-                        three: true,
-                        message: true,
-                        running: busy,
-                        lanes: [true; 3],
-                        result: true,
-                        copy: true,
-                        translation: true,
-                        export: !busy,
-                        clear: !busy,
-                    },
-                };
-                for id in 1..=468 {
-                    if let Some((x, y, w, h)) = g.position(id) {
-                        let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP) {
-                            30
-                        } else {
-                            h
+    fn visible_controls_fit_without_overlapping() {
+        for (width, height) in [(MIN_WIDTH, MIN_HEIGHT), (990, 704), (1366, 768)] {
+            for three in [false, true] {
+                for page in RECORD..=DICTATION {
+                    for busy in [false, true] {
+                        let g = Geometry {
+                            width,
+                            height,
+                            dpi: 96,
+                            screen: Screen {
+                                page,
+                                three,
+                                message: true,
+                                running: busy,
+                                lanes: [true; 3],
+                                result: true,
+                                copy: true,
+                                translation: true,
+                                export: !busy,
+                                clear: !busy,
+                            },
                         };
-                        assert!(
-                            w > 0
-                                && h > 0
-                                && x >= 0
-                                && y >= 0
-                                && x + w <= g.width
-                                && y + h <= g.height,
-                            "page={page} id={id} rect={x} {y} {w} {h}"
-                        );
+                        let mut rects = Vec::new();
+                        for id in 1..=MIX_INFO {
+                            if let Some((x, y, w, h)) = g.position(id) {
+                                let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP) {
+                                    30
+                                } else {
+                                    h
+                                };
+                                assert!(
+                                    w > 0
+                                        && h > 0
+                                        && x >= 0
+                                        && y >= 0
+                                        && x + w <= g.width
+                                        && y + h <= g.height,
+                                    "page={page} id={id} rect={x} {y} {w} {h}"
+                                );
+                                for &(other, left, top, right, bottom) in &rects {
+                                    assert!(
+                                        x >= right || x + w <= left || y >= bottom || y + h <= top,
+                                        "page={page} busy={busy} controls {other} and {id} overlap"
+                                    );
+                                }
+                                rects.push((id, x, y, x + w, y + h));
+                            }
+                        }
                     }
                 }
             }

@@ -64,6 +64,9 @@ impl Workspace {
     pub fn streaming(&self) -> bool {
         self.jobs[..2].iter().any(|p| p.running)
     }
+    pub fn can_pause(&self) -> bool {
+        self.jobs[..2].iter().any(Project::capturing)
+    }
     fn active(&self) -> Option<usize> {
         self.jobs.iter().position(|p| p.running)
     }
@@ -98,7 +101,10 @@ impl Workspace {
             return;
         }
         self.page = page;
-        self.rendered.text.clear();
+        if !self.rendered.text.is_empty() {
+            ui.title(RESULT, "");
+            self.rendered.text.clear();
+        }
         if matches!(page, RECORD | LIVE) && !self.jobs[self.index()].running {
             self.refresh(ui);
         } else {
@@ -228,6 +234,16 @@ impl Workspace {
         match id {
             START | PROCESS if job.running => job.stop(),
             PAUSE => job.pause(),
+            GAIN..=LAST_GAIN if job.capturing() => {
+                let lane = (id - GAIN) as usize;
+                if let Some(percent) = ui.gain(id, job.gain[lane]) {
+                    job.mix(lane, percent, job.muted[lane]);
+                }
+            }
+            MUTE..=LAST_MUTE if job.capturing() => {
+                let lane = (id - MUTE) as usize;
+                job.mix(lane, job.gain[lane], ui.checked(id));
+            }
             FLOAT => job.floating = ui.checked(FLOAT),
             COPY_ORIGINAL | COPY_TRANSLATED => {
                 let translated = id == COPY_TRANSLATED;
@@ -325,7 +341,7 @@ impl Workspace {
                 job.languages[0] ^= 1;
                 job.clear();
                 if let Some(text) = translation {
-                    ui.title(TYPED, text.trim_end());
+                    ui.title(TYPED, &text);
                 }
             }
             CLEAR_TYPED => {
@@ -361,8 +377,12 @@ impl Workspace {
         for (index, job) in self.jobs.iter_mut().enumerate() {
             if job.busy() {
                 let before = job.screen(self.page);
+                let capturing = job.capturing();
                 job.tick();
-                if !job.busy() || (index == i && before != job.screen(self.page)) {
+                if !job.busy()
+                    || (index == i
+                        && (before != job.screen(self.page) || capturing != job.capturing()))
+                {
                     changed = true;
                 }
                 if index == i || job.mode.streams() {
@@ -380,7 +400,7 @@ impl Workspace {
         if stream.is_none() {
             super::CAPTURE_STOP.replace(None);
         }
-        let caption = stream.filter(|j| j.floating && !j.stopping).map(|j| {
+        let caption = stream.filter(|j| j.floating && j.capturing()).map(|j| {
             let (a, b) = j.captions();
             (a, b, j.state.paused)
         });
@@ -392,6 +412,11 @@ impl Workspace {
             }
             self.rendered.caption = caption;
         }
+    }
+
+    pub fn restyle(&mut self, ui: &Ui) {
+        self.rendered.text.clear();
+        self.render(ui, true);
     }
 
     fn render(&mut self, ui: &Ui, full: bool) {
@@ -451,13 +476,13 @@ impl Workspace {
                 cache.progress = progress;
             }
         }
-        if full || job.result != cache.text {
-            if !job.result.is_empty() {
+        if job.result.plain != cache.text {
+            if !job.result.plain.is_empty() {
                 ui.result(&job.result, job.running);
             } else if !cache.text.is_empty() {
                 ui.title(RESULT, "");
             }
-            cache.text.clone_from(&job.result);
+            cache.text.clone_from(&job.result.plain);
         }
         let screen = job.screen(self.page);
         layout::apply(ui.main, screen, false);
@@ -496,6 +521,23 @@ fn controls(ui: &Ui, job: &Project) {
                 ui.enable(id, idle && job.source[index].is_some());
             }
             ui.enable(REMOVE + n, idle && (n != 1 || job.source[index].is_some()));
+            let lang = if job.languages[index] == 0 {
+                "RU"
+            } else {
+                "EN"
+            };
+            ui.title(GAIN + n, &format!("{lang}  ·  {}%", job.gain[index]));
+            ui.enable(GAIN + n, job.capturing());
+            ui.title(
+                MUTE + n,
+                if job.muted[index] {
+                    "Включить"
+                } else {
+                    "Заглушить"
+                },
+            );
+            ui.enable(MUTE + n, job.capturing());
+            ui.check(MUTE + n, job.muted[index]);
         }
         ui.title(
             REMOVE,
@@ -531,7 +573,7 @@ fn controls(ui: &Ui, job: &Project) {
                 "Пауза"
             },
         );
-        ui.enable(PAUSE, !job.stopping);
+        ui.enable(PAUSE, job.capturing());
         ui.enable(REFRESH, idle);
         ui.enable(
             ADD,

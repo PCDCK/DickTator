@@ -3,6 +3,7 @@
 mod audio;
 #[cfg(feature = "c-api")]
 mod bridge;
+mod document;
 mod export;
 mod record;
 mod speech;
@@ -16,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -135,7 +136,7 @@ pub struct Assets {
     pub translations: PathBuf,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Eq, PartialEq)]
 pub struct Cue {
     pub track: usize,
     pub start: u64,
@@ -228,6 +229,18 @@ pub struct Studio {
     tx: SyncSender<record::Packet>,
     mode: Mode,
     tracks: Vec<Track>,
+    gain: Vec<AtomicU16>,
+}
+
+fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
+    match percent {
+        0 => vec![0.; samples.len()],
+        100 => samples.to_vec(),
+        _ => {
+            let scale = f32::from(percent) / 100.;
+            samples.iter().map(|&v| audio::sample(v * scale)).collect()
+        }
+    }
 }
 
 impl Studio {
@@ -291,8 +304,23 @@ impl Studio {
             control,
             tx,
             mode,
+            gain: tracks.iter().map(|_| AtomicU16::new(100)).collect(),
             tracks,
         })
+    }
+
+    /// Software gain for a single source, applied to both the recording and
+    /// recognition. A mute keeps the timebase and queues only silence. We
+    /// never change the microphone, speaker or other application's volume.
+    pub fn set_gain(&self, track: usize, percent: u16) -> bool {
+        if !self.mode.streams() || self.stopping() || percent > 200 {
+            return false;
+        }
+        let Some(gain) = self.gain.get(track) else {
+            return false;
+        };
+        gain.store(percent, Ordering::Release);
+        true
     }
 
     /// Input is normalized interleaved float PCM. Never block the platform
@@ -319,7 +347,7 @@ impl Studio {
             rate,
             channels,
             end: clock.duration(),
-            samples: samples.to_vec(),
+            samples: mixed(samples, self.gain[track].load(Ordering::Acquire)),
         };
         let ok = self.tx.try_send(packet).is_ok();
         drop(clock);
@@ -363,7 +391,17 @@ impl Studio {
     }
 
     pub fn text(&self, translated: bool) -> String {
-        export::text(&self.control.lock().cues, &self.tracks, translated, false)
+        let state = self.control.lock();
+        if self.mode == Mode::Text {
+            document::text(&state.cues, translated)
+        } else {
+            let language = if translated {
+                export::Language::Translation
+            } else {
+                export::Language::Original
+            };
+            export::text(&state.cues, &self.tracks, language, false)
+        }
     }
     pub fn cues(&self) -> Vec<Cue> {
         self.control.lock().cues.clone()
@@ -391,5 +429,20 @@ impl Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_preserves_frame_count_and_clamps_boosted_audio() {
+        let stereo = [0.75, -0.75, 0.125, -0.25];
+        assert_eq!(mixed(&stereo, 0), [0.; 4]);
+        assert_eq!(mixed(&stereo, 50), [0.375, -0.375, 0.0625, -0.125]);
+        assert_eq!(mixed(&stereo, 100), stereo);
+        assert_eq!(mixed(&stereo, 200), [1., -1., 0.25, -0.5]);
+        assert_eq!(mixed(&[f32::NAN, f32::INFINITY], 200), [0., 0.]);
     }
 }

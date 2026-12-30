@@ -127,6 +127,39 @@ impl Application {
     }
 }
 
+// Browser audio may belong to a utility process, even though the user
+// wants the browser's own process tree. Include visible app roots as explicit
+// choices. Do not read window titles, paths beyond the image name or content.
+fn visible_apps() -> Vec<u32> {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(window) != 0
+                && GetWindow(window, GW_OWNER).is_null()
+                && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
+                && GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION
+            {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                if pid != 0 && pid != std::process::id() {
+                    (*(data as *mut Vec<u32>)).push(pid);
+                }
+            }
+        }
+        1
+    }
+    let mut result: Vec<u32> = Vec::new();
+    unsafe {
+        EnumWindows(Some(collect), (&raw mut result) as isize);
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
 pub fn applications() -> Result<Vec<Application>> {
     if !supported() {
         return Ok(vec![]);
@@ -164,8 +197,18 @@ pub fn applications() -> Result<Vec<Application>> {
             }
         }
     }
+    let mut open = Vec::new();
+    for pid in visible_apps() {
+        if !found.contains_key(&pid)
+            && let Some(app) = Application::describe(pid)
+        {
+            open.push(app);
+        }
+    }
     let mut result: Vec<_> = found.into_values().collect();
     result.sort_by_cached_key(|app| app.name.to_lowercase());
+    open.sort_by_cached_key(|app| app.name.to_lowercase());
+    result.extend(open);
     Ok(result)
 }
 
@@ -266,3 +309,6 @@ mod tests {
         assert!(app.open().is_err());
     }
 }
+
+#[cfg(test)]
+mod check;

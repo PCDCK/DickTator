@@ -103,6 +103,10 @@ unsafe extern "C" fn studio_export(handle: *const Studio, folder: *const c_char)
         .map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_set_gain(handle: *const Studio, track: usize, percent: u16) -> bool {
+    unsafe { handle.as_ref() }.is_some_and(|s| s.set_gain(track, percent))
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_pause(handle: *const Studio, paused: bool) {
     if let Some(s) = unsafe { handle.as_ref() } {
         s.pause(paused);

@@ -43,7 +43,7 @@ struct StudioTransport: View {
             .background(.white.opacity(0.15), in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(job.stopping)
+        .disabled(!job.capturing)
         .help(paused ? "Продолжить" : "Пауза")
         .accessibilityLabel(paused ? "Продолжить" : "Пауза")
       }
@@ -86,16 +86,20 @@ struct StudioMixer: View {
       HStack(spacing: 15) {
         Text("Источники").font(.system(size: 16, weight: .semibold)).foregroundStyle(p.ink)
         Spacer()
-        Button(action: job.refresh) {
-          Label("Обновить", systemImage: "arrow.clockwise")
-        }.help("Включи звук в нужном приложении и обнови список.").disabled(locked)
-        if job.lanes.count < 3 && job.mayChooseApp {
-          Button {
-            job.lanes.append(.init(microphone: false, source: nil, language: .english))
-            job.refresh()
-          } label: {
-            Label("Ещё приложение", systemImage: "plus")
-          }.disabled(locked)
+        if job.running {
+          Text("Уровень записи").font(.caption).foregroundStyle(p.secondary)
+        } else {
+          Button(action: job.refresh) {
+            Label("Обновить", systemImage: "arrow.clockwise")
+          }.help("Включи звук в нужном приложении и обнови список.").disabled(locked)
+          if job.lanes.count < 3 && job.mayChooseApp {
+            Button {
+              job.lanes.append(.init(microphone: false, source: nil, language: .english))
+              job.refresh()
+            } label: {
+              Label("Ещё приложение", systemImage: "plus")
+            }.disabled(locked)
+          }
         }
       }
       .buttonStyle(.plain).foregroundStyle(p.accent)
@@ -124,7 +128,7 @@ struct StudioMixer: View {
   }
 
   private func source(_ lane: StudioLane, at i: Int) -> some View {
-    let level = job.meter(lane)?.level ?? 0
+    let level = lane.muted ? 0 : (job.meter(lane)?.level ?? 0)
     let muted = lane.source == nil
     return HStack(spacing: 14) {
       Image(systemName: lane.microphone ? "mic.fill" : (lane.source == .system
@@ -192,23 +196,58 @@ struct StudioMixer: View {
       } else {
         StudioLanguage(language: $job.lanes[i].language)
       }
-      Button {
-        if i >= 2 { job.lanes.remove(at: i) }
-        else if lane.microphone {
-          job.setSource(muted ? .microphone("") : nil, index: i)
-        } else { job.setSource(nil, index: i) }
-      } label: {
-        Image(systemName: lane.microphone ? (muted ? "mic.slash.fill" : "power") :
-            (i >= 2 ? "minus.circle" : "xmark.circle"))
-          .font(.system(size: 14, weight: .medium))
-          .foregroundStyle(muted && i < 2 ? p.secondary : p.accent)
-          .frame(width: 22, height: 28)
+      if job.running {
+        if muted { Spacer().frame(width: 102) }
+        else { mixerControls(lane, at: i) }
+      } else {
+        Button {
+          if i >= 2 { job.lanes.remove(at: i) }
+          else if lane.microphone {
+            job.setSource(muted ? .microphone("") : nil, index: i)
+          } else { job.setSource(nil, index: i) }
+        } label: {
+          Image(systemName: lane.microphone ? (muted ? "mic.slash.fill" : "power") :
+              (i >= 2 ? "minus.circle" : "xmark.circle"))
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(muted && i < 2 ? p.secondary : p.accent)
+            .frame(width: 22, height: 28)
+        }
+        .buttonStyle(.plain).disabled(locked || (i == 1 && muted))
+        .opacity(locked || (i == 1 && muted) ? 0 : 1)
+        .accessibilityLabel(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
+        .help(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
       }
-      .buttonStyle(.plain).disabled(locked || (i == 1 && muted))
-      .opacity(locked || (i == 1 && muted) ? 0 : 1)
-      .accessibilityLabel(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
-      .help(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
     }.padding(.horizontal, 15).frame(height: 48)
+  }
+
+  private func mixerControls(_ lane: StudioLane, at i: Int) -> some View {
+    let toggle = lane.muted ? "Вернуть звук дорожки" : "Заглушить дорожку"
+    return HStack(spacing: 10) {
+      Menu {
+        ForEach([25, 50, 75, 100, 125, 150, 200], id: \.self) { percent in
+          Button { job.mix(index: i, percent: UInt16(percent), muted: lane.muted) } label: {
+            if lane.percent == percent { Label("\(percent)%", systemImage: "checkmark") }
+            else { Text("\(percent)%") }
+          }
+        }
+      } label: {
+        Text("\(lane.percent)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
+      }
+      .menuStyle(.borderlessButton).frame(width: 63)
+      .accessibilityLabel("Уровень записи · " + lane.title(job.mics))
+      .help("Уровень для записи и распознавания. Громкость устройства не изменится.")
+      Button {
+        job.mix(index: i, percent: lane.percent, muted: !lane.muted)
+      } label: {
+        Image(systemName: lane.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          .foregroundStyle(lane.muted ? p.accent : p.mint)
+          .frame(width: 29, height: 27)
+          .background(p.rail, in: RoundedRectangle(cornerRadius: 7))
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(toggle + " · " + lane.title(job.mics))
+      .help(toggle + ". Источник останется подключён.")
+    }.disabled(!job.capturing)
   }
 
   private func choice(_ name: String, _ source: StudioSource?, _ lane: StudioLane, _ i: Int)

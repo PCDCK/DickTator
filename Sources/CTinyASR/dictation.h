@@ -22,6 +22,7 @@ char *studio_snapshot(const studio_handle *);
 char *studio_cues(const studio_handle *);
 char *studio_text(const studio_handle *, bool translated);
 char *studio_export(const studio_handle *, const char *folder);
+bool studio_set_gain(const studio_handle *, size_t track, uint16_t percent);
 void studio_pause(const studio_handle *, bool paused);
 void studio_stop(const studio_handle *, const char *error);
 void studio_free(studio_handle *);

@@ -46,7 +46,7 @@ pub fn choose(owner: RawWindow, folder: bool) -> Result<PathBuf> {
             picker.SetFileTypes(&[
                 COMDLG_FILTERSPEC {
                     pszName: w!("Аудио"),
-                    pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.aif;*.aiff;*.caf;*.mka;*.mkv"),
+                    pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.opus;*.webm;*.aif;*.aiff;*.caf;*.mka;*.mkv"),
                 },
             ])?;
         }

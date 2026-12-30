@@ -35,6 +35,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var lastStatus: String?
   var activity: String?
   var recording = false
+  var canPause = false
   var paused = false
   var showStudio: () -> Void = {}
   var pauseStudio: () -> Void = {}
@@ -111,7 +112,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     menu.addItem(heading)
     action(menu, "Открыть студию", #selector(studio), symbol: "macwindow")
     if activity != nil {
-      if recording {
+      if recording && canPause {
         action(menu, paused ? "Продолжить" : "Пауза", #selector(pause),
                symbol: paused ? "play.fill" : "pause.fill")
       }

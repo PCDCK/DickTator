@@ -8,6 +8,7 @@ mod project;
 mod session;
 mod settings;
 mod target;
+mod transcript;
 mod ui;
 mod workspace;
 
@@ -128,6 +129,7 @@ struct App {
     phase: Phase,
     registered: bool,
     tray: bool,
+    tray_display: Option<(String, Option<bool>)>,
 }
 
 impl App {
@@ -147,6 +149,7 @@ impl App {
             phase: Phase::Loading,
             registered: false,
             tray: false,
+            tray_display: None,
         };
         app.register();
         app.update_tray();
@@ -176,8 +179,18 @@ impl App {
                 KEYS[self.prefs.key].0
             )
         };
-        self.tray =
-            (self.tray && self.ui.tray(NIM_MODIFY, &title)) || self.ui.tray(NIM_ADD, &title);
+        let badge = self.studio.streaming().then(|| self.studio.paused());
+        if self.tray
+            && self
+                .tray_display
+                .as_ref()
+                .is_some_and(|(name, old)| name == &title && *old == badge)
+        {
+            return;
+        }
+        self.tray = (self.tray && self.ui.tray(NIM_MODIFY, &title, badge))
+            || self.ui.tray(NIM_ADD, &title, badge);
+        self.tray_display = Some((title, badge));
         if !self.tray {
             self.ui.show();
         }
@@ -552,13 +565,16 @@ impl App {
                         self.prefs.language,
                         self.studio.busy(),
                         self.studio.paused(),
-                        self.studio.streaming(),
+                        self.studio.can_pause(),
                     ),
                     0,
                 ),
                 _ => {}
             },
-            RESTYLE => self.ui.style(),
+            RESTYLE => {
+                self.ui.style();
+                self.studio.restyle(&self.ui);
+            }
             RESTORE_TRAY if msg.hwnd == self.ui.main => {
                 self.tray = false;
                 self.update_tray();

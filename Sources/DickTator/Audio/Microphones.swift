@@ -39,7 +39,7 @@ struct Microphone: Equatable {
         return value?.takeRetainedValue() as String?
       }
       guard let name = property(kAudioObjectPropertyName),
-        let uid = property(kAudioDevicePropertyDeviceUID)
+        let uid = property(kAudioDevicePropertyDeviceUID), !uid.hasPrefix("DickTator.Tap.")
       else { return nil }
       return Microphone(uid: uid, name: name, id: id)
     }.sorted { $0.name < $1.name }

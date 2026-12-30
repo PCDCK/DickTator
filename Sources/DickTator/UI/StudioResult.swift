@@ -46,7 +46,7 @@ struct StudioResult: View {
         placeholder
       } else if isText {
         ScrollView {
-          Text(cues.map(\.translated).joined(separator: "\n"))
+          Text(cues.map(\.translated).joined())
             .font(.system(size: 16)).lineSpacing(4).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading).padding(16)
         }

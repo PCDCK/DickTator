@@ -115,6 +115,7 @@ final class StudioSession: @unchecked Sendable {
   }
 
   func pause(_ paused: Bool) { studio_pause(handle, paused) }
+  func gain(_ percent: UInt16, track: Int) -> Bool { studio_set_gain(handle, track, percent) }
   func stop() { studio_stop(handle, nil) }
   func fail(_ reason: String) { studio_stop(handle, reason) }
 }

@@ -32,7 +32,15 @@ pub fn create_folder(parent: &Path) -> Result<PathBuf> {
             format!("{stem}-{i}")
         };
         let path = parent.join(name);
-        match fs::create_dir(&path) {
+        let dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let dir = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut dir = dir;
+            dir.mode(0o700);
+            dir
+        };
+        match dir.create(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Err(SAVE),
@@ -62,6 +70,15 @@ pub struct Wave {
     flushed: u32,
 }
 
+fn wave_name(track: usize, part: usize) -> String {
+    let suffix = if part == 1 {
+        String::new()
+    } else {
+        format!("-{part:03}")
+    };
+    format!("track-{:02}{suffix}.wav", track + 1)
+}
+
 impl Wave {
     pub fn new(folder: &Path, track: usize, rate: u32, channels: usize) -> Result<Self> {
         let mut wave = Self {
@@ -86,12 +103,7 @@ impl Wave {
     fn rollover(&mut self) -> Result<()> {
         self.finish()?;
         self.part += 1;
-        let suffix = if self.part == 1 {
-            String::new()
-        } else {
-            format!("-{:03}", self.part)
-        };
-        let name = format!("track-{:02}{suffix}.wav", self.track + 1);
+        let name = wave_name(self.track, self.part);
         let out = BufWriter::with_capacity(65536, create(&self.folder.join(name))?);
         self.file = Some(WavWriter::new(out, self.spec).map_err(|_| SAVE)?);
         self.frames = 0;
@@ -142,14 +154,34 @@ fn timestamp(ms: u64, vtt: bool) -> String {
     )
 }
 
-pub fn text(cues: &[Cue], tracks: &[Track], translated: bool, timing: bool) -> String {
+// In a bilingual conversation simply reversing each speaker's language still
+// yields a mixed-language conversation. Also offer a complete RU and EN file.
+#[derive(Clone, Copy)]
+pub(super) enum Language {
+    Original,
+    Translation,
+    All(&'static str),
+}
+
+impl Language {
+    fn line<'a>(self, cue: &'a Cue, tracks: &[Track]) -> &'a str {
+        let translated = match self {
+            Self::Original => false,
+            Self::Translation => true,
+            Self::All(target) => tracks[cue.track].language != target,
+        };
+        if translated {
+            &cue.translated
+        } else {
+            &cue.original
+        }
+    }
+}
+
+pub(super) fn text(cues: &[Cue], tracks: &[Track], language: Language, timing: bool) -> String {
     let mut out = String::new();
     for c in cues {
-        let line = if translated {
-            &c.translated
-        } else {
-            &c.original
-        };
+        let line = language.line(c, tracks);
         if line.is_empty() {
             continue;
         }
@@ -165,7 +197,7 @@ pub fn text(cues: &[Cue], tracks: &[Track], translated: bool, timing: bool) -> S
     out
 }
 
-fn subtitles(cues: &[Cue], tracks: &[Track], translated: bool, vtt: bool) -> String {
+fn subtitles(cues: &[Cue], tracks: &[Track], language: Language, vtt: bool) -> String {
     let mut out = if vtt {
         String::from("WEBVTT\n\n")
     } else {
@@ -173,11 +205,7 @@ fn subtitles(cues: &[Cue], tracks: &[Track], translated: bool, vtt: bool) -> Str
     };
     let mut number = 0;
     for c in cues {
-        let line = if translated {
-            &c.translated
-        } else {
-            &c.original
-        };
+        let line = language.line(c, tracks);
         if line.is_empty() {
             continue;
         }
@@ -194,7 +222,7 @@ fn subtitles(cues: &[Cue], tracks: &[Track], translated: bool, vtt: bool) -> Str
         let line = if tracks.len() > 1 {
             format!("{} · {line}", tracks[c.track].name)
         } else {
-            line.clone()
+            line.to_owned()
         };
         let safe = line
             .replace('&', "&amp;")
@@ -216,18 +244,37 @@ pub fn save(folder: &Path, mode: Mode, tracks: &[Track], cues: &[Cue]) -> Result
     if mode == Mode::Record {
         let mut names = String::new();
         for (i, track) in tracks.iter().enumerate() {
-            let _ = writeln!(
-                names,
-                "track-{:02}.wav · {} · {}",
-                i + 1,
-                track.name,
-                track.language
-            );
+            for part in 1.. {
+                let name = wave_name(i, part);
+                if !folder.join(&name).try_exists().map_err(|_| SAVE)? {
+                    break;
+                }
+                let start = timestamp((part as u64 - 1) * 3_600_000, true);
+                let _ = writeln!(
+                    names,
+                    "{name} · {start} · {} · {}",
+                    track.name, track.language
+                );
+            }
         }
         write_file(folder, "tracks.txt", &names)?;
     }
-    for (lang, name) in [(false, "transcript"), (true, "translation")] {
-        let content = text(cues, tracks, lang, mode != Mode::Text);
+    let mut outputs = vec![
+        (Language::Original, "transcript"),
+        (Language::Translation, "translation"),
+    ];
+    if tracks.iter().any(|t| t.language != tracks[0].language)
+        && !cues.is_empty()
+        && cues.iter().all(|c| !c.translated.is_empty())
+    {
+        outputs.extend([(Language::All("ru"), "ru"), (Language::All("en"), "en")]);
+    }
+    for (lang, name) in outputs {
+        let content = if mode == Mode::Text {
+            super::document::text(cues, matches!(lang, Language::Translation))
+        } else {
+            text(cues, tracks, lang, true)
+        };
         if content.is_empty() {
             continue;
         }
@@ -248,6 +295,92 @@ pub fn save(folder: &Path, mode: Mode, tracks: &[Track], cues: &[Cue]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_language_per_export_across_both_speakers() {
+        let tracks = [
+            Track {
+                name: "A".into(),
+                language: "ru".into(),
+            },
+            Track {
+                name: "B".into(),
+                language: "en".into(),
+            },
+        ];
+        let cues = [
+            Cue {
+                track: 0,
+                start: 0,
+                end: 1200,
+                original: "Привет".into(),
+                translated: "Hi".into(),
+            },
+            Cue {
+                track: 1,
+                start: 900,
+                end: 2100,
+                original: "Good morning".into(),
+                translated: "Доброе утро".into(),
+            },
+        ];
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        save(&folder, Mode::Live, &tracks, &cues).unwrap();
+        for ext in ["txt", "srt", "vtt"] {
+            let read =
+                |name: &str| fs::read_to_string(folder.join(format!("{name}.{ext}"))).unwrap();
+            let ru = read("ru");
+            let en = read("en");
+            assert!(
+                ru.contains("A · Привет")
+                    && ru.contains("B · Доброе утро")
+                    && !ru.contains("Good morning")
+            );
+            assert!(
+                en.contains("A · Hi") && en.contains("B · Good morning") && !en.contains("Привет")
+            );
+            assert!(read("transcript").contains("A · Привет"));
+            assert!(read("translation").contains("A · Hi"));
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes and removes 55 MiB of synthetic audio"]
+    fn closes_the_first_hour_and_indexes_both_parts() {
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let mut wave = Wave::new(&folder, 0, 8000, 1).unwrap();
+        let buffer = [0.125f32; 8000];
+        for _ in 0..3599 {
+            wave.write(&buffer).unwrap();
+        }
+        wave.write(&buffer[..7999]).unwrap();
+        wave.write(&[-0.25, 0.5, -0.5]).unwrap();
+        wave.finish().unwrap();
+        let tracks = [Track {
+            name: "Mic".into(),
+            language: "en".into(),
+        }];
+        save(&folder, Mode::Record, &tracks, &[]).unwrap();
+        let mut first = hound::WavReader::open(folder.join("track-01.wav")).unwrap();
+        assert_eq!(first.duration(), 3600 * 8000);
+        first.seek(first.duration() - 1).unwrap();
+        assert_eq!(first.samples::<i16>().next().unwrap().unwrap(), -8192);
+        drop(first);
+        let mut second = hound::WavReader::open(folder.join("track-01-002.wav")).unwrap();
+        assert_eq!(second.duration(), 2);
+        assert_eq!(
+            second
+                .samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap(),
+            [16384, -16384]
+        );
+        drop(second);
+        let names = fs::read_to_string(folder.join("tracks.txt")).unwrap();
+        assert!(names.contains("track-01-002.wav · 01:00:00.000 · Mic · en"));
+        fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn subtitle_format_and_source_labels() {
         let tracks = vec![
@@ -268,11 +401,11 @@ mod tests {
             translated: "Привет".into(),
         }];
         assert_eq!(
-            subtitles(&cues, &tracks, false, true),
+            subtitles(&cues, &tracks, Language::Original, true),
             "WEBVTT\n\n01:01:01.002 --> 01:01:03.999\nA &lt; B · Hello &amp; hi\n\n"
         );
         assert_eq!(
-            subtitles(&cues, &tracks, true, false),
+            subtitles(&cues, &tracks, Language::Translation, false),
             "1\n01:01:01,002 --> 01:01:03,999\nA &lt; B · Привет\n\n"
         );
     }

@@ -129,7 +129,13 @@ impl Colors {
         match id {
             1 | 101..=103 | 117 | RECORD..=DICTATION => self.rail,
             ACTIVITY..=PAUSE | CAP_PAUSE..=CAP_CLOSE | 205 | 206 => PLUM,
-            107..=112 | 115 | INPUT..=LAST_REMOVE | HEADER..=RESULT | EMPTY | TYPED => self.field,
+            107..=112
+            | 115
+            | INPUT..=LAST_REMOVE
+            | HEADER..=RESULT
+            | EMPTY
+            | TYPED
+            | GAIN..=LAST_MUTE => self.field,
             _ => self.surface,
         }
     }
@@ -164,6 +170,17 @@ fn colors() -> Colors {
     THEME.get().unwrap_or_else(|| Colors::load(null_mut()))
 }
 
+pub fn transcript_colors() -> [u32; 5] {
+    let p = colors();
+    [
+        p.field,
+        p.ink,
+        p.dim,
+        if p.contrast { p.ink } else { p.accent },
+        p.mint,
+    ]
+}
+
 pub fn update_signal(hwnd: HWND, signal: Signal) {
     let old = SIGNAL.replace(signal);
     unsafe {
@@ -193,7 +210,7 @@ pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
             dc,
             match id {
                 103 | 104 => p.mint,
-                114 | SUBTITLE | EMPTY | PROGRESS => p.dim,
+                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO => p.dim,
                 ACTIVITY | CLOCK => WHITE,
                 MESSAGE => p.warning,
                 _ => p.ink,
@@ -471,7 +488,7 @@ fn combo(id: i32) -> bool {
 fn button(id: i32) -> bool {
     matches!(id,
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
-        | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE
+        | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | CLEAR_TYPED
     )
 }
@@ -545,6 +562,22 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             let fill = if id == 205 { PINK } else { rgb(0x534766) };
             color = if id == 205 { PLUM } else { WHITE };
             canvas.round(area, v(8), fill, if hover { WHITE } else { fill });
+        } else if (GAIN..=LAST_MUTE).contains(&id) {
+            let fill = if checked { p.selected } else { p.rail };
+            color = if !enabled {
+                p.dim
+            } else if checked {
+                p.accent
+            } else if id >= MUTE {
+                p.mint
+            } else {
+                p.ink
+            };
+            canvas.round(area, v(7), fill, if hover { p.accent } else { fill });
+            if id < MUTE {
+                bounds.right -= v(13);
+                canvas.glyph(108, area.right - v(13), area.bottom / 2, p.dim);
+            }
         } else if matches!(id, 111 | 112 | TRANSLATE | FLOAT) {
             let accent = if checked { p.accent } else { p.dim };
             let y = area.bottom / 2;
@@ -659,7 +692,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             SetTextColor(dc, p.dim);
             DrawTextW(
                 dc,
-                wide("WAV, MP3, M4A, FLAC, OGG, AIFF").as_ptr(),
+                wide("WAV, MP3, M4A, FLAC, OGG, Opus, WebM, AIFF").as_ptr(),
                 -1,
                 &mut detail,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -827,6 +860,7 @@ impl Fonts {
                     | ADD
                     | COPY_ORIGINAL..=CLEAR_RESULT
                     | REMOVE..=LAST_REMOVE
+                    | GAIN..=MIX_INFO
                     | 1
                     | 117
                     | MESSAGE

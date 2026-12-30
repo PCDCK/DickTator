@@ -13,18 +13,22 @@ Translations и Licenses. Интернет, установщик и права �
 2. Для каждого источника укажи язык речи, RU или EN. Включи перевод, если
    нужен второй язык. До старта проверь разрешения и согласие участников.
 3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
-   Нажми «Записать». Наблюдай за уровнем каждой дорожки. Пауза исключает
-   отрезок из результата. После «Стоп» дождись завершения обработки.
+   Нажми «Записать». Для каждой дорожки доступны уровень 25–200% и кнопка
+   «Заглушить». Они меняют только запись и распознавание. Заглушённый
+   источник остаётся подключённым, на дорожке будет тишина. Общая пауза
+   вырезает отрезок из всех дорожек. После «Стоп» дождись завершения.
 4. В отдельной папке сеанса появятся WAV для каждого источника, tracks.txt
    со списком дорожек и, если распознана речь, TXT, SRT и VTT. Дорожки длиннее
-   часа разбиваются на части. Перед записью проверь свободное место.
+   часа разбиваются на части. При переводе двуязычного разговора ru.* и
+   en.* содержат все реплики на одном языке. Проверь свободное место.
 5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
    титров. Сохрани нужный текст перед новой сессией или выходом.
 
 Файлы и перевод
 • Перетащи локальный аудиофайл в окно или выбери его через «Файлы». Выбери
   язык речи и нажми «Распознать». Программа читает основную аудиодорожку.
-  Поддержка зависит от кодека, в том числе в M4A, MP4 и OGG.
+  Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, WebM и OGG результат
+  зависит от кодека.
 • Во вкладке «Перевод» задай направление, введи текст и нажми «Перевести».
   Кнопка направления меняет языки местами и переносит готовый перевод во ввод.
 • Можно скопировать текст или сохранить результат на диск. Буфер обмена может
@@ -58,12 +62,17 @@ This unsigned preview runs locally without an installer or administrator rights.
   whole-system capture uses the default playback endpoint. Check consent and
   disk space before starting. The default location is Music\DickTator.
 • Записать starts a recording. Pause removes the interval. Стоп finishes it.
+  Per-source gain (25–200%) and mute affect recording and recognition only.
+  Muted tracks stay connected and keep their timing with silence.
   Each session has a new folder with separate hourly WAV tracks, tracks.txt,
-  and TXT, SRT and WebVTT files if speech was detected.
+  and TXT, SRT and WebVTT files if speech was detected. For translated
+  two-language sessions, ru.* and en.* also present the full conversation
+  in each language.
 • Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
   floating caption panel. Save text before starting over or quitting.
 • Файлы (Files). Drop or select local audio, choose the language and press
-  Распознать. The default audio track is decoded. Support depends on the codec.
+  Распознать. The default audio track is decoded. WAV, MP3, FLAC and Opus
+  are supported. M4A, MP4, WebM and OGG support depends on the codec.
 • Перевод (Translate). Choose the direction, enter text and press Перевести.
   Swapping languages reuses the last result as input. Copy or save the output.
   Clipboard history or sync can retain copied text. Check important details.

@@ -144,7 +144,76 @@ import SwiftUI
         precondition(selected.count == 1 && selected.first?.representedObject as? String == value)
       }
     }
+    controller.recording = true
+    controller.activity = "Подключаю…"
+    controller.menuNeedsUpdate(menu)
+    precondition(menu.item(withTitle: "Пауза") == nil)
+    precondition(menu.item(withTitle: "Остановить запись") != nil)
+    controller.canPause = true
+    controller.menuNeedsUpdate(menu)
+    precondition(menu.item(withTitle: "Пауза") != nil)
+    controller.paused = true
+    controller.menuNeedsUpdate(menu)
+    precondition(menu.item(withTitle: "Продолжить") != nil)
     print("menu selections and availability OK")
+  }
+
+  static func checkJobs() throws {
+    let name = "DickTator.Jobs." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    let manager = FileManager.default
+    let temp = manager.temporaryDirectory.appendingPathComponent(name)
+    try manager.createDirectory(at: temp, withIntermediateDirectories: true)
+    defer {
+      defaults.removePersistentDomain(forName: name)
+      try? manager.removeItem(at: temp)
+    }
+    try manager.createSymbolicLink(at: temp.appendingPathComponent("Translations"),
+                                 withDestinationURL: URL(fileURLWithPath: "Vendor/Models"))
+    let job = StudioJob(.text, preferences: defaults, resources: temp)
+    func finish() {
+      let deadline = Date().addingTimeInterval(60)
+      while job.running && Date() < deadline { wait(0.05) }
+      precondition(!job.running && !job.stopping && job.error.isEmpty, job.error)
+    }
+    var activities = [String]()
+    job.stateChanged = { [weak job] in if let job { activities.append(job.activity) } }
+    job.start()
+    precondition(!job.error.isEmpty && !job.running)
+    job.input = "Сегодня хорошая погода."
+    job.start()
+    precondition(job.running && !job.capturing)
+    finish()
+    precondition(job.history.count == 1 && job.history[0].translated.lowercased().contains("weather"))
+    precondition(activities.first == "Подключаю…" && activities.last == "Готово")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    job.copy(translated: true, board: board)
+    precondition(board.string(forType: .string)?.lowercased().contains("weather") == true)
+    job.swap()
+    precondition(!job.hasResult && job.input.lowercased().contains("weather"))
+    job.start()
+    finish()
+    precondition(job.history.first?.translated.lowercased().contains("погод") == true)
+    job.suspend()
+    precondition(job.input.isEmpty && job.history.isEmpty && job.snapshot == StudioSnapshot())
+    job.input = String(repeating: "Nice weather.\n", count: 30)
+    job.start()
+    job.suspend()
+    finish()
+    precondition(job.input.isEmpty && job.history.isEmpty && job.snapshot == StudioSnapshot())
+    let files = StudioJob(.file, preferences: defaults, resources: temp)
+    files.selectAudio(temp.appendingPathComponent("sample.txt"))
+    precondition(files.file == nil && !files.error.isEmpty)
+    files.selectAudio(temp.appendingPathComponent("Проверка.MP3"))
+    precondition(files.file != nil && files.error.isEmpty)
+    files.suspend()
+    precondition(files.file == nil)
+    let mic = StudioSource.microphone("")
+    precondition((try? StudioSource.validate([mic, mic])) == nil)
+    precondition((try? StudioSource.validate([.system, .system])) == nil)
+    try StudioSource.validate([mic, .system])
+    print("Studio jobs OK · translation, copy, swap, cancellation, suspend, selection")
   }
 
   static func checkUpdates(_ theme: String) throws {
@@ -338,6 +407,7 @@ import SwiftUI
     precondition(PulseArt.icon.representations.contains { $0.pixelsWide == 1024 })
     checkDrafts()
     checkMenu()
+    try checkJobs()
     let overlay = OverlayController()
     let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
     for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {

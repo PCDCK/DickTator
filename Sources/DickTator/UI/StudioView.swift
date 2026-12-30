@@ -189,7 +189,7 @@ struct StudioDesk: View {
             .font(.system(size: 28, weight: .medium)).foregroundStyle(p.accent).frame(height: 34)
           Text(job.file?.lastPathComponent ?? "Перетащи файл или нажми, чтобы выбрать")
             .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-          Text(job.file == nil ? "WAV, MP3, M4A, FLAC, OGG, AIFF и другие" : "Выбрать другой файл")
+          Text(job.file == nil ? "WAV, MP3, M4A, FLAC, OGG, Opus, WebM и другие" : "Выбрать другой файл")
             .foregroundStyle(p.secondary)
         }
         .frame(maxWidth: .infinity).padding(20)

@@ -27,6 +27,7 @@ import Core
       let active = self.studio.current
       self.menu.activity = active.map { "\($0.page.title) · \($0.activity)" }
       self.menu.recording = self.studio.recording != nil
+      self.menu.canPause = self.studio.recording?.capturing == true
       self.menu.paused = self.studio.recording?.snapshot.paused == true
       self.menu.refreshStatus()
     }

@@ -10,6 +10,8 @@ struct StudioLane: Identifiable, Equatable {
   let microphone: Bool
   var source: StudioSource?
   var language: Language
+  var percent: UInt16 = 100
+  var muted = false
 
   func title(_ inputs: [Microphone]) -> String {
     switch source {
@@ -51,14 +53,21 @@ struct StudioLane: Identifiable, Equatable {
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
   var hasTranslation: Bool { snapshot.recent.contains { !$0.translated.isEmpty } }
-  var capturing: Bool { page.streams && running && !stopping }
+  var capturing: Bool {
+    page.streams && running && !stopping && !closing && consent == nil && session != nil
+  }
   var activity: String {
+    if consent != nil { return "Жду разрешения…" }
     if stopping || snapshot.finishing { return "Завершаю…" }
     if running && snapshot.paused { return "Пауза" }
     if running && session == nil && snapshot.durationMs == 0 { return "Подключаю…" }
     if running && page.streams { return page == .record ? "Идёт запись" : "Слушаю" }
     if running { return page == .text ? "Перевожу…" : "Распознаю…" }
-    if snapshot.done { return page == .record ? "Запись завершена" : "Готово" }
+    if snapshot.done {
+      if !error.isEmpty { return "Обработка прервана" }
+      if snapshot.error == "Обработка отменена" { return "Отменено" }
+      return page == .record ? "Запись завершена" : "Готово"
+    }
     return page == .record ? "Готов к записи" : "Готов к работе"
   }
 
@@ -113,6 +122,15 @@ struct StudioLane: Identifiable, Equatable {
     error = ""
   }
 
+  func mix(index: Int, percent: UInt16, muted: Bool) {
+    guard capturing, let session, lanes.indices.contains(index), lanes[index].source != nil,
+          (1...200).contains(percent) else { return }
+    let track = lanes[..<index].filter { $0.source != nil }.count
+    guard session.gain(muted ? 0 : percent, track: track) else { return }
+    lanes[index].percent = percent
+    lanes[index].muted = muted
+  }
+
   func chooseAudio() {
     let panel = NSOpenPanel()
     panel.title = "Выбери аудиофайл"
@@ -123,7 +141,10 @@ struct StudioLane: Identifiable, Equatable {
       if response == .OK, let url = panel.url { self?.selectAudio(url) }
     }
   }
-  static let extensions = ["wav", "wave", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "oga", "aiff", "aif", "caf", "mka", "mkv"]
+  static let extensions = [
+    "wav", "wave", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "oga", "opus",
+    "webm", "aiff", "aif", "caf", "mka", "mkv",
+  ]
   func selectAudio(_ url: URL) {
     guard !running, !saving else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
@@ -216,6 +237,10 @@ struct StudioLane: Identifiable, Equatable {
       }
       clear()
       tracks = config.tracks
+      for i in lanes.indices {
+        lanes[i].percent = 100
+        lanes[i].muted = false
+      }
       running = true
       snapshot.loading = true
       let capture = StudioCapture()
@@ -236,6 +261,7 @@ struct StudioLane: Identifiable, Equatable {
           self.timer = timer
           RunLoop.main.add(timer, forMode: .common)
           self.poll()
+          self.stateChanged()
         }
       }
     } catch {
@@ -247,6 +273,10 @@ struct StudioLane: Identifiable, Equatable {
     guard running, !closing, let session else { return }
     do {
       let state = try session.snapshot()
+      if suppressResults {
+        if state.done { finished() }
+        return
+      }
       if snapshot != state { snapshot = state }
       if page.streams && !state.paused && !state.done {
         levels.append(state.meters.map(\.level).max() ?? 0)
@@ -308,16 +338,24 @@ struct StudioLane: Identifiable, Equatable {
     }
   }
   func suspend() {
-    if page == .text { input = "" }
-    if running {
-      suppressResults = true
-      stop()
-    }
-    if !running { clear() }
+    input = ""
+    file = nil
+    // An export may already be writing a user-requested copy. Let it finish,
+    // but do not repopulate the view with its path or text when it returns.
+    suppressResults = running || saving
+    stop()
+    snapshot = StudioSnapshot()
+    history = []
+    levels = []
+    message = ""
+    error = ""
+    if !running && !saving { clear() }
   }
 
   func clear() {
     guard !running, !saving else { return }
+    copyTimer?.invalidate()
+    copyTimer = nil
     session = nil
     tracks = []
     history = []
@@ -343,9 +381,9 @@ struct StudioLane: Identifiable, Equatable {
     }
   }
   func swap() {
-    guard !running else { return }
+    guard !running, !saving else { return }
     if let result = session?.text(translated: true), !result.isEmpty {
-      input = result.trimmingCharacters(in: .newlines)
+      input = result
     }
     language = language == .english ? .russian : .english
     clear()
@@ -367,9 +405,13 @@ struct StudioLane: Identifiable, Equatable {
         let result = Result { try session.save(to: url); return try session.snapshot() }
         DispatchQueue.main.async {
           self.saving = false
-          switch result {
-          case .success(let snapshot): self.snapshot = snapshot
-          case .failure(let error): self.error = error.localizedDescription
+          if self.suppressResults {
+            self.clear()
+          } else {
+            switch result {
+            case .success(let snapshot): self.snapshot = snapshot
+            case .failure(let error): self.error = error.localizedDescription
+            }
           }
           self.stateChanged()
         }

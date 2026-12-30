@@ -46,13 +46,71 @@ import Foundation
           raw[i] = pcm[start + i]
         }
       }
-      pipe.push(buffer.audioBufferList, frames: UInt32(frames))
+      if stereo { pipe.pushTap(buffer.audioBufferList) }
+      else { pipe.push(buffer.audioBufferList, frames: UInt32(frames)) }
       Thread.sleep(forTimeInterval: 0.002)
     }
     pipe.finish()
   }
 
+  static func checkTapBuffers() {
+    for packed in [true, false] {
+      let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                 sampleRate: 48000, channels: 2, interleaved: packed)!
+      let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64)!
+      buffer.frameLength = 64
+      let channels = buffer.floatChannelData!
+      for frame in 0..<64 {
+        channels[0][packed ? frame * 2 : frame] = Float(frame)
+        channels[packed ? 0 : 1][packed ? frame * 2 + 1 : frame] = -Float(frame)
+      }
+      let ring = fifo_create(2)!
+      defer { fifo_destroy(ring) }
+      var samples = [Float](repeating: 0, count: 128)
+      fifo_push_tap(ring, buffer.audioBufferList)
+      precondition(!fifo_failed(ring) && fifo_read_pcm(ring, &samples, 64) == 64)
+      precondition(samples == (0..<64).flatMap { [Float($0), -Float($0)] })
+    }
+  }
+
+  // Read PCM back from disk. The same packet must be attenuated on the first
+  // lane and untouched on the second, including while one lane is muted.
+  static func checkMix(_ assets: URL, _ out: URL, _ tracks: [StudioTrack]) throws {
+    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: out.path)
+    let session = try StudioSession(config, resources: assets)
+    let frameCount = 4800
+    let pcm = [Float](repeating: 0.25, count: frameCount)
+    precondition(!session.gain(201, track: 0) && !session.gain(100, track: 2))
+    for value: UInt16 in [50, 0, 200] {
+      precondition(session.gain(value, track: 0))
+      for i in 0..<2 {
+        precondition(session.feed(i, rate: 48000, channels: 1, pcm: pcm, count: pcm.count))
+      }
+    }
+    session.stop()
+    precondition(!session.gain(100, track: 0))
+    let state = try wait(session)
+    let folder = URL(fileURLWithPath: state.folder!)
+    func read(_ file: String) throws -> [Float] {
+      let wave = try AVAudioFile(forReading: folder.appendingPathComponent(file))
+      let buf = AVAudioPCMBuffer(pcmFormat: wave.processingFormat, frameCapacity: UInt32(wave.length))!
+      try wave.read(into: buf)
+      return Array(UnsafeBufferPointer(start: buf.floatChannelData![0], count: Int(buf.frameLength)))
+    }
+    let a = try read("track-01.wav")
+    let b = try read("track-02.wav")
+    precondition(a.count == b.count && a.count >= 3 * frameCount)
+    let samples = a.drop(while: { $0 == 0 }).prefix(3 * frameCount)
+    precondition(samples.count == 3 * frameCount)
+    for (i, sample) in samples.enumerated() {
+      precondition(sample == [Float(0.125), 0, 0.5][i / frameCount])
+    }
+    precondition(b.filter { $0 == 0.25 }.count == 3 * frameCount)
+    print("Mixer OK · 50%, mute and 200%, second track unchanged")
+  }
+
   static func main() throws {
+    checkTapBuffers()
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: temp) }
@@ -64,6 +122,7 @@ import Foundation
     let assets = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) } ?? temp
     let ru = StudioTrack(name: "Микрофон", language: "ru")
     let en = StudioTrack(name: "Player", language: "en")
+    try checkMix(assets, temp, [ru, en])
     for (track, source, key) in [
       (ru, "Сегодня хорошая погода.", "weather"), (en, "The weather is nice today.", "погод")
     ] {

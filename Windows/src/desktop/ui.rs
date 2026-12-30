@@ -5,6 +5,7 @@ use super::{
     layout::{self, *},
     paint,
     settings::{KEYS, Settings},
+    transcript::{self, Transcript},
     wide,
 };
 use crate::recognition::{LANGUAGES, suffix};
@@ -201,12 +202,83 @@ fn icon(size: i32) -> HICON {
     }
 }
 
+// Shell copies the icon. Paint the badge on a private bitmap and keep the
+// original resource, app icon, taskbar and file icon unchanged.
+fn tray_badge(base: HICON, paused: bool) -> HICON {
+    unsafe {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(base, &mut info) == 0 {
+            return null_mut();
+        }
+        let mut result = null_mut();
+        let dc = GetDC(null_mut());
+        let mut header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 32,
+                biHeight: -32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = [0u32; 32 * 32];
+        if !dc.is_null()
+            && !info.hbmColor.is_null()
+            && GetDIBits(
+                dc,
+                info.hbmColor,
+                0,
+                32,
+                pixels.as_mut_ptr().cast(),
+                &mut header,
+                DIB_RGB_COLORS,
+            ) == 32
+        {
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                let (dx, dy) = ((i % 32) as i32 - 24, (i / 32) as i32 - 7);
+                let r = dx * dx + dy * dy;
+                if r <= 49 {
+                    *pixel = if r > 25 {
+                        0xff241d37
+                    } else if paused {
+                        0xffffcd63
+                    } else {
+                        0xffff3558
+                    };
+                }
+            }
+            if SetDIBits(
+                dc,
+                info.hbmColor,
+                0,
+                32,
+                pixels.as_ptr().cast(),
+                &header,
+                DIB_RGB_COLORS,
+            ) == 32
+            {
+                result = CreateIconIndirect(&info);
+            }
+        }
+        if !dc.is_null() {
+            ReleaseDC(null_mut(), dc);
+        }
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        result
+    }
+}
+
 pub struct Ui {
     pub main: HWND,
     pub overlay: HWND,
     pub devices: Vec<audio::Device>,
     pub caption: HWND,
     fonts: Option<paint::Fonts>,
+    rich: bool,
 }
 
 impl Ui {
@@ -233,6 +305,7 @@ impl Ui {
                 devices: vec![],
                 caption,
                 fonts: None,
+                rich: transcript::install(main),
             };
             // Keep the dialog templates ASCII. Windows resource compilers
             // disagree on the source code page when cross-compiling.
@@ -267,6 +340,7 @@ impl Ui {
                 (PAUSE, "Пауза"),
                 (SOURCES, "Источники"),
                 (REFRESH, "Обновить"),
+                (MIX_INFO, "Уровень записи"),
                 (ADD, "+ Ещё приложение"),
                 (REMOVE, "Выкл."),
                 (REMOVE + 1, "×"),
@@ -298,6 +372,9 @@ impl Ui {
             layout::center(main);
             ui.style();
             for id in [TEST, TYPED, RESULT] {
+                if id == RESULT && ui.rich {
+                    continue;
+                }
                 SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
             }
             SendDlgItemMessageW(main, TYPED, EM_SETCUEBANNER, 1, w!("Введи текст…") as isize);
@@ -319,6 +396,9 @@ impl Ui {
             let fonts = paint::Fonts::apply(self.main);
             fonts.popup(self.overlay, self.caption);
             self.fonts = Some(fonts);
+            if self.rich {
+                transcript::style(self.main);
+            }
             layout::apply(self.main, layout::get().screen, true);
             SendDlgItemMessageW(
                 self.main,
@@ -482,7 +562,7 @@ impl Ui {
         }
     }
 
-    pub fn result(&self, text: &str, tail: bool) {
+    pub fn result(&self, text: &Transcript, tail: bool) {
         unsafe {
             let edit = GetDlgItem(self.main, RESULT);
             let mut start = 0u32;
@@ -496,13 +576,18 @@ impl Ui {
             let scroll = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
             let selecting = GetFocus() == edit && start != end;
             SendMessageW(edit, WM_SETREDRAW, 0, 0);
-            self.title(RESULT, text);
+            if !self.rich || !text.stream(edit) {
+                self.title(RESULT, &text.plain.replace('\n', "\r\n"));
+            }
             if selecting {
                 SendMessageW(edit, EM_SETSEL, start as usize, end as isize);
                 SendMessageW(edit, EM_LINESCROLL, 0, scroll);
             } else if tail {
                 let len = GetWindowTextLengthW(edit);
                 SendMessageW(edit, EM_SETSEL, len as usize, len as isize);
+                SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+            } else {
+                SendMessageW(edit, EM_SETSEL, 0, 0);
                 SendMessageW(edit, EM_SCROLLCARET, 0, 0);
             }
             SendMessageW(edit, WM_SETREDRAW, 1, 0);
@@ -630,7 +715,7 @@ impl Ui {
         self.draft("");
     }
 
-    pub fn tray(&self, operation: u32, tip: &str) -> bool {
+    pub fn tray(&self, operation: u32, tip: &str, badge: Option<bool>) -> bool {
         let mut info = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.main,
@@ -643,7 +728,56 @@ impl Ui {
         for (slot, unit) in info.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
             *slot = unit;
         }
-        unsafe { Shell_NotifyIconW(operation, &info) != 0 }
+        let temporary = badge.map_or(null_mut(), |pause| tray_badge(info.hIcon, pause));
+        if !temporary.is_null() {
+            info.hIcon = temporary;
+        }
+        unsafe {
+            let ok = Shell_NotifyIconW(operation, &info) != 0;
+            if !temporary.is_null() {
+                DestroyIcon(temporary);
+            }
+            ok
+        }
+    }
+
+    pub fn gain(&self, id: i32, current: u16) -> Option<u16> {
+        const VALUES: [u16; 7] = [25, 50, 75, 100, 125, 150, 200];
+        unsafe {
+            let mut area = RECT::default();
+            if GetWindowRect(GetDlgItem(self.main, id), &mut area) == 0 {
+                return None;
+            }
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return None;
+            }
+            AppendMenuW(menu, MF_DISABLED, 0, w!("Уровень записи"));
+            for value in VALUES {
+                let flags = if value == current {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(
+                    menu,
+                    flags,
+                    value as usize,
+                    wide(&format!("{value}%")).as_ptr(),
+                );
+            }
+            let selected = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                area.left,
+                area.bottom,
+                0,
+                self.main,
+                null_mut(),
+            ) as u16;
+            DestroyMenu(menu);
+            VALUES.contains(&selected).then_some(selected)
+        }
     }
 
     pub fn menu(&self, lang: usize, active: bool, paused: bool, stream: bool) -> i32 {
@@ -692,7 +826,7 @@ impl Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
-        self.tray(NIM_DELETE, "");
+        self.tray(NIM_DELETE, "", None);
         unsafe {
             WTSUnRegisterSessionNotification(self.main);
             DestroyWindow(self.overlay);

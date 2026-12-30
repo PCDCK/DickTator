@@ -29,6 +29,21 @@ void fifo_cancel(AudioFIFO *q) { atomic_store(&q->cancelled, true); }
 bool fifo_cancelled(AudioFIFO *q) { return atomic_load(&q->cancelled); }
 unsigned fifo_count(AudioFIFO *q) { return atomic_load(&q->write); }
 
+void fifo_push_tap(AudioFIFO *q, const AudioBufferList *source) {
+    if (!source || !source->mNumberBuffers) return;
+    const AudioBuffer *first = &source->mBuffers[0];
+    if (!first->mData || !first->mDataByteSize) return;
+    // An aggregate device may pack the tap's stereo signal differently.
+    // Count channels per *buffer*, not per stream, in planar layouts.
+    unsigned channels = first->mNumberChannels;
+    if (!channels || channels > q->channels ||
+        first->mDataByteSize % (channels * sizeof(float))) {
+        atomic_store(&q->failed, true);
+        return;
+    }
+    fifo_push(q, source, first->mDataByteSize / (channels * sizeof(float)));
+}
+
 void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames) {
     if (!frames || fifo_cancelled(q) || fifo_failed(q)) return;
     unsigned w = atomic_load_explicit(&q->write, memory_order_relaxed);

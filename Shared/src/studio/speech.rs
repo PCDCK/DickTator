@@ -181,26 +181,7 @@ fn infer(
     if config.mode == Mode::Text {
         control.lock().view.loading = false;
         let translator = languages.get(&config.tracks[0].language).ok_or(INFERENCE)?;
-        let mut consumed = 0;
-        for line in config.text.lines() {
-            if control.stopped() {
-                return Err(super::STOPPED);
-            }
-            let original = line.trim().to_owned();
-            if original.is_empty() {
-                continue;
-            }
-            let translated = translator.translate(&original);
-            consumed += line.len() + 1;
-            let mut state = control.lock();
-            state.view.progress = Some((consumed * 100 / config.text.len()).min(100) as u8);
-            state.commit(Cue {
-                original,
-                translated,
-                ..Default::default()
-            });
-        }
-        return Ok(());
+        return super::document::run(&config.text, translator, control);
     }
 
     let models = assets.speech.load()?;

@@ -5,9 +5,12 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::{
+    codecs::registry::CodecRegistry,
+    common::Tier,
     formats::{TrackType, probe::Hint},
     io::MediaSourceStream,
 };
+use symphonia_opus::OpusDecoder;
 
 const TAPS: usize = 48;
 const PHASES: usize = 128;
@@ -121,7 +124,10 @@ pub fn decode_file(
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or(FORMAT)?;
-    let mut decoder = symphonia::default::get_codecs()
+    let mut codecs = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut codecs);
+    codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+    let mut decoder = codecs
         .make_audio_decoder(params, &Default::default())
         .map_err(|_| FORMAT)?;
     let id = track.id;

@@ -1,8 +1,10 @@
-use super::{audio::Source, files, layout::*, paint::Signal, session::Session, settings};
+use super::{
+    audio::Source, files, layout::*, paint::Signal, session::Session, settings,
+    transcript::Transcript,
+};
 use crate::recognition::{LANGUAGES, suffix};
-use dicktator_core::studio::{Config, Cue, Mode, Snapshot, Track};
+use dicktator_core::studio::{Config, Mode, Snapshot, Track};
 use std::{
-    fmt::Write,
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -14,6 +16,8 @@ pub struct Project {
     pub mode: Mode,
     pub source: [Option<Source>; 3],
     pub languages: [usize; 3],
+    pub gain: [u16; 3],
+    pub muted: [bool; 3],
     pub three: bool,
     pub translate: bool,
     pub floating: bool,
@@ -26,7 +30,7 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub notice: String,
     pub signal: Signal,
-    pub result: String,
+    pub result: Transcript,
     pub copied: Option<bool>,
     pub save: Option<Receiver<Saved>>,
     discard: bool,
@@ -39,28 +43,6 @@ pub fn timestamp(ms: u64) -> String {
         ms / 60000 % 60,
         ms / 1000 % 60
     )
-}
-
-fn transcript(mode: Mode, tracks: &[Track], cues: &[Cue]) -> String {
-    let mut out = String::new();
-    for cue in cues {
-        if mode == Mode::Text {
-            let _ = write!(out, "{}\r\n", cue.translated);
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\r\n");
-        }
-        let _ = write!(out, "{}   ", timestamp(cue.start));
-        if tracks.len() > 1 {
-            let _ = write!(out, "{}  ·  ", tracks[cue.track].name);
-        }
-        let _ = write!(out, "{}\r\n", cue.original);
-        if !cue.translated.is_empty() {
-            let _ = write!(out, "{}\r\n", cue.translated);
-        }
-    }
-    out
 }
 
 impl Project {
@@ -90,6 +72,8 @@ impl Project {
             mode,
             source: [Some(Source::Mic(String::new())), None, None],
             languages,
+            gain: [100; 3],
+            muted: [false; 3],
             three: false,
             translate,
             floating: mode == Mode::Live,
@@ -102,7 +86,7 @@ impl Project {
             tracks: vec![],
             notice: String::new(),
             signal: Signal::default(),
-            result: String::new(),
+            result: Transcript::default(),
             copied: None,
             save: None,
             discard: false,
@@ -111,6 +95,27 @@ impl Project {
 
     pub fn busy(&self) -> bool {
         self.running || self.save.is_some()
+    }
+    pub fn capturing(&self) -> bool {
+        self.running
+            && !self.stopping
+            && self.mode.streams()
+            && self.session.as_ref().is_some_and(|s| s.studio.is_some())
+    }
+    pub fn mix(&mut self, lane: usize, percent: u16, muted: bool) {
+        if !self.capturing() || !self.source.get(lane).is_some_and(Option::is_some) {
+            return;
+        }
+        let index = self.source[..lane].iter().flatten().count();
+        if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
+            && studio.set_gain(index, if muted { 0 } else { percent })
+        {
+            self.gain[lane] = percent;
+            self.muted[lane] = muted;
+            if muted {
+                self.signal.levels[lane] = 0;
+            }
+        }
     }
     pub fn translated(&self) -> bool {
         self.state.recent.iter().any(|c| !c.translated.is_empty())
@@ -139,6 +144,12 @@ impl Project {
             };
         }
         if self.state.done {
+            if self.state.error == "Обработка отменена" {
+                return "Отменено";
+            }
+            if !self.state.error.is_empty() {
+                return "Обработка прервана";
+            }
             if self.mode == Mode::Record && self.state.folder.is_some() {
                 "Запись завершена"
             } else {
@@ -157,7 +168,7 @@ impl Project {
             three: self.three,
             running: self.running,
             lanes: self.source.each_ref().map(Option::is_some),
-            result: !self.result.is_empty(),
+            result: !self.result.plain.is_empty(),
             copy: self.state.count > 0,
             translation: self.translated(),
             export: !self.running && (self.state.count > 0 || self.state.folder.is_some()),
@@ -283,6 +294,8 @@ impl Project {
         self.stopping = false;
         self.state = Snapshot::default();
         self.signal = Signal::default();
+        self.gain = [100; 3];
+        self.muted = [false; 3];
         self.tracks.clear();
         self.result.clear();
         self.notice.clear();
@@ -348,7 +361,15 @@ impl Project {
         if self.stopping && !self.mode.streams() {
             studio.stop();
         }
-        self.state = studio.snapshot();
+        let next = studio.snapshot();
+        let draft_changed = next.recent != self.state.recent
+            || next.meters.len() != self.state.meters.len()
+            || next
+                .meters
+                .iter()
+                .zip(&self.state.meters)
+                .any(|(a, b)| a.draft != b.draft || a.translated != b.translated);
+        self.state = next;
         let state = &self.state;
         self.signal.paused = state.paused;
         self.signal.levels = [0; 3];
@@ -358,7 +379,7 @@ impl Project {
                 if source.is_some()
                     && let Some(m) = meters.next()
                 {
-                    self.signal.levels[i] = m.level;
+                    self.signal.levels[i] = if self.muted[i] { 0 } else { m.level };
                 }
             }
             self.signal.wave.rotate_left(1);
@@ -371,7 +392,7 @@ impl Project {
                 self.clear();
                 return;
             }
-            self.result = transcript(self.mode, &self.tracks, &studio.cues());
+            self.result = Transcript::from_cues(self.mode, &self.tracks, &studio.cues(), &[]);
             if !state.error.is_empty() {
                 if state.error != "Обработка отменена" {
                     self.notice = state.error.clone();
@@ -394,20 +415,9 @@ impl Project {
                     self.notice = format!("Без звука · {}", quiet.join(", "));
                 }
             }
-        } else if !self.discard {
-            self.result = transcript(self.mode, &self.tracks, &state.recent);
-            for (i, meter) in state.meters.iter().enumerate() {
-                if !meter.draft.is_empty() {
-                    let _ = write!(
-                        self.result,
-                        "\r\n{}  ·  {}\r\n",
-                        self.tracks[i].name, meter.draft
-                    );
-                    if !meter.translated.is_empty() {
-                        let _ = write!(self.result, "{}\r\n", meter.translated);
-                    }
-                }
-            }
+        } else if !self.discard && draft_changed {
+            self.result =
+                Transcript::from_cues(self.mode, &self.tracks, &state.recent, &state.meters);
         }
     }
 
@@ -455,6 +465,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicktator_core::studio::Cue;
     #[test]
     fn elapsed_time_does_not_wrap_at_one_hour() {
         assert_eq!(timestamp(3_661_999), "01:01:01");
@@ -480,9 +491,12 @@ mod tests {
             },
         ];
         assert_eq!(
-            transcript(Mode::Live, &tracks, &cues),
-            "00:00:03   One  ·  Hi\r\nПривет\r\n"
+            Transcript::from_cues(Mode::Live, &tracks, &cues, &[]).plain,
+            "00:00:03\tOne\nHi\nПривет"
         );
-        assert_eq!(transcript(Mode::Text, &tracks[..1], &cues), "Привет\r\n");
+        assert_eq!(
+            Transcript::from_cues(Mode::Text, &tracks[..1], &cues, &[]).plain,
+            "Привет"
+        );
     }
 }

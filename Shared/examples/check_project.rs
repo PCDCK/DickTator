@@ -117,6 +117,16 @@ fn main() {
     println!("{text}{}", record.text(true));
     assert!(text.contains("привет") && text.contains("hello"));
     assert!(record.text(true).to_lowercase().contains("weather"));
+    for ext in ["vtt", "srt", "txt"] {
+        let ru = fs::read_to_string(dir.join(format!("ru.{ext}")))
+            .unwrap()
+            .to_lowercase();
+        let en = fs::read_to_string(dir.join(format!("en.{ext}")))
+            .unwrap()
+            .to_lowercase();
+        assert!(ru.contains("привет") && !ru.contains("hello"));
+        assert!(en.contains("weather") && en.contains("hello"));
+    }
     let mut lengths = vec![];
     for i in 0..2 {
         let file = dir.join(format!("track-0{}.wav", i + 1));

@@ -47,6 +47,10 @@ final class StudioPipe: @unchecked Sendable {
     fifo_push(ring, audio, frames)
     signal.add(data: 1)
   }
+  func pushTap(_ audio: UnsafePointer<AudioBufferList>) {
+    fifo_push_tap(ring, audio)
+    signal.add(data: 1)
+  }
   func finish() {
     signal.cancel()
     queue.sync {
@@ -177,11 +181,8 @@ private final class StudioTap: StudioInput {
       let pipe = try StudioPipe(
         index: index, rate: format.mSampleRate, channels: format.mChannelsPerFrame)
       self.pipe = pipe
-      let stride = format.mBytesPerFrame
       let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, data, _, _, _ in
-        guard data.pointee.mNumberBuffers > 0, data.pointee.mBuffers.mData != nil else { return }
-        let frames = data.pointee.mBuffers.mDataByteSize / stride
-        if frames > 0 { pipe.push(data, frames: frames) }
+        pipe.pushTap(data)
       }
       guard status == noErr, proc != nil else { throw noTap }
     } catch {

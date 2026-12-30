@@ -46,6 +46,24 @@ jobs:
         run: cargo fmt --manifest-path Windows/Cargo.toml --check
       - name: Check Windows code
         run: cargo clippy --manifest-path Windows/Cargo.toml --release --locked --all-targets --no-deps -- -D warnings
+      - name: Exercise process loopback with isolated test clients
+        working-directory: Windows
+        shell: pwsh
+        run: |
+          $service = Get-Service -Name Audiosrv -ErrorAction SilentlyContinue
+          if (!$service) {
+            Write-Warning 'No Windows Audio service. Skipping the WASAPI integration check.'
+            exit 0
+          }
+          if ($service.Status -ne 'Running') {
+            try { Start-Service -Name Audiosrv -ErrorAction Stop }
+            catch {
+              Write-Warning "This runner cannot start Windows Audio. Skipping the WASAPI integration check. $_"
+              exit 0
+            }
+          }
+          cargo test --target x86_64-pc-windows-msvc --release --locked --offline -- --ignored --exact desktop::loopback::check::process_capture --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Process loopback test failed' }
       - name: Verify the extracted executable
         shell: pwsh
         run: |
