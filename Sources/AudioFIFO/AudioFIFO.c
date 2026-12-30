@@ -1,0 +1,67 @@
+#include "AudioFIFO.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { capacity = 32, limit = 8192 };
+struct AudioFIFO {
+    atomic_uint write, read;
+    atomic_bool failed, cancelled;
+    unsigned channels, length[capacity];
+    float samples[];
+};
+
+AudioFIFO *fifo_create(unsigned channels) {
+    if (!channels || channels > 16) return NULL;
+    AudioFIFO *q = calloc(1, sizeof(AudioFIFO) + channels * limit * capacity * sizeof(float));
+    if (q) {
+        q->channels = channels;
+        atomic_init(&q->write, 0);
+        atomic_init(&q->read, 0);
+        atomic_init(&q->failed, false);
+        atomic_init(&q->cancelled, false);
+    }
+    return q;
+}
+void fifo_destroy(AudioFIFO *q) { free(q); }
+bool fifo_failed(AudioFIFO *q) { return atomic_load(&q->failed); }
+void fifo_cancel(AudioFIFO *q) { atomic_store(&q->cancelled, true); }
+bool fifo_cancelled(AudioFIFO *q) { return atomic_load(&q->cancelled); }
+unsigned fifo_count(AudioFIFO *q) { return atomic_load(&q->write); }
+
+void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames) {
+    if (!frames || fifo_cancelled(q) || fifo_failed(q)) return;
+    unsigned w = atomic_load_explicit(&q->write, memory_order_relaxed);
+    unsigned slot = w % capacity;
+    if (frames > limit || source->mNumberBuffers != q->channels ||
+        w - atomic_load_explicit(&q->read, memory_order_acquire) >= capacity) {
+        atomic_store(&q->failed, true);
+        return;
+    }
+    for (unsigned c = 0; c < q->channels; ++c) {
+        const AudioBuffer *b = &source->mBuffers[c];
+        if (!b->mData || b->mDataByteSize < frames * sizeof(float)) {
+            atomic_store(&q->failed, true);
+            return;
+        }
+        memcpy(q->samples + (slot * q->channels + c) * limit, b->mData, frames * sizeof(float));
+    }
+    q->length[slot] = frames;
+    atomic_store_explicit(&q->write, w + 1, memory_order_release);
+}
+unsigned fifo_read(AudioFIFO *q, AudioBufferList *destination) {
+    unsigned r = atomic_load_explicit(&q->read, memory_order_relaxed);
+    if (atomic_load_explicit(&q->write, memory_order_acquire) == r) return 0;
+    unsigned slot = r % capacity, frames = q->length[slot];
+    if (destination->mNumberBuffers != q->channels) { atomic_store(&q->failed, true); return 0; }
+    for (unsigned c = 0; c < q->channels; ++c) {
+        AudioBuffer *b = &destination->mBuffers[c];
+        if (!b->mData || b->mDataByteSize < frames * sizeof(float)) {
+            atomic_store(&q->failed, true);
+            return 0;
+        }
+        memcpy(b->mData, q->samples + (slot * q->channels + c) * limit, frames * sizeof(float));
+    }
+    atomic_store_explicit(&q->read, r + 1, memory_order_release);
+    return frames;
+}
