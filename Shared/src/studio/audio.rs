@@ -5,10 +5,11 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::{
-    codecs::registry::CodecRegistry,
+    codecs::{audio::AudioDecoder, registry::CodecRegistry},
     common::Tier,
-    formats::{TrackType, probe::Hint},
+    formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::MediaSourceStream,
+    units::Time,
 };
 use symphonia_opus::OpusDecoder;
 
@@ -26,6 +27,8 @@ pub fn sample(v: f32) -> f32 {
 pub struct Resampler {
     pub rate: u32,
     pub channels: usize,
+    output: u32,
+    select: Option<usize>,
     kernel: Vec<[f32; TAPS]>,
     history: Vec<f32>,
     next: usize,
@@ -33,12 +36,25 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(rate: u32, channels: usize) -> Result<Self> {
-        if !(8_000..=192_000).contains(&rate) || !(1..=32).contains(&channels) {
+        Self::for_channel(rate, channels, SAMPLE_RATE, None)
+    }
+
+    pub(super) fn for_channel(
+        rate: u32,
+        channels: usize,
+        output: u32,
+        select: Option<usize>,
+    ) -> Result<Self> {
+        if !(8_000..=192_000).contains(&rate)
+            || !(1..=32).contains(&channels)
+            || !(8_000..=192_000).contains(&output)
+            || select.is_some_and(|i| i >= channels)
+        {
             return Err(FORMAT);
         }
         let mut kernel = Vec::new();
-        if rate != SAMPLE_RATE {
-            let cutoff = 0.88 * (SAMPLE_RATE as f64 / rate as f64).min(1.);
+        if rate != output {
+            let cutoff = 0.88 * (output as f64 / rate as f64).min(1.);
             for phase in 0..PHASES {
                 let mut row = [0.0; TAPS];
                 for (i, w) in row.iter_mut().enumerate() {
@@ -61,6 +77,8 @@ impl Resampler {
         Ok(Self {
             rate,
             channels,
+            output,
+            select,
             kernel,
             history: vec![0.; HALF - 1],
             next: 0,
@@ -70,15 +88,18 @@ impl Resampler {
     pub fn convert(&mut self, input: &[f32], end: bool) -> Vec<f32> {
         let mono = input
             .chunks_exact(self.channels)
-            .map(|frame| frame.iter().copied().map(sample).sum::<f32>() / self.channels as f32);
-        if self.rate == SAMPLE_RATE {
+            .map(|frame| match self.select {
+                Some(index) => sample(frame[index]),
+                None => frame.iter().copied().map(sample).sum::<f32>() / self.channels as f32,
+            });
+        if self.rate == self.output {
             return mono.collect();
         }
         self.history.extend(mono);
         if end {
             self.history.extend([0.; HALF]);
         }
-        let hz = SAMPLE_RATE as usize;
+        let hz = self.output as usize;
         let mut out = Vec::with_capacity(self.history.len() * hz / self.rate as usize + 1);
         while self.next / hz + TAPS <= self.history.len() {
             let start = self.next / hz;
@@ -99,72 +120,139 @@ impl Resampler {
     }
 }
 
+/// A single packet reader serves transcription and local playback. Opening,
+/// seeking and decoding always happen outside the audio and UI callbacks.
+pub(super) struct AudioFile {
+    media: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    pub raw: Vec<f32>,
+    id: u32,
+    total: Option<u64>,
+    frames: u64,
+    skip: Option<f64>,
+}
+
+impl AudioFile {
+    pub fn open(path: &Path, start_ms: u64) -> Result<Self> {
+        let file = File::open(path).map_err(|_| "Не удалось открыть файл")?;
+        if !file.metadata().map_err(|_| FORMAT)?.is_file() {
+            return Err(FORMAT);
+        }
+        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
+            hint.with_extension(ext);
+        }
+        let mut media = symphonia::default::get_probe()
+            .probe(&hint, stream, Default::default(), Default::default())
+            .map_err(|_| FORMAT)?;
+        let track = media
+            .default_track(TrackType::Audio)
+            .ok_or("В файле нет аудиодорожки")?;
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or(FORMAT)?;
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+        let decoder = codecs
+            .make_audio_decoder(params, &Default::default())
+            .map_err(|_| FORMAT)?;
+        let id = track.id;
+        let total = track.num_frames;
+
+        let timebase = track.time_base;
+        let skip = if start_ms == 0 {
+            None
+        } else {
+            let fail = "В этом файле не удалось перейти к фрагменту. Попробуй с начала.";
+            let clock = timebase.ok_or(fail)?;
+            let target = SeekTo::Time {
+                time: Time::from_millis_u64(start_ms),
+                track_id: Some(id),
+            };
+            let seek = media.seek(SeekMode::Accurate, target).map_err(|_| fail)?;
+            let actual = clock.calc_time(seek.actual_ts).ok_or(fail)?.as_secs_f64();
+            let requested = clock.calc_time(seek.required_ts).ok_or(fail)?.as_secs_f64();
+            let delta = (requested - actual).max(0.);
+            if !delta.is_finite() {
+                return Err(fail);
+            }
+            Some(delta)
+        };
+        Ok(Self {
+            media,
+            decoder,
+            id,
+            total,
+            frames: 0,
+            raw: Vec::new(),
+            skip,
+        })
+    }
+
+    pub fn read(&mut self) -> Result<Option<(u32, usize)>> {
+        let bad = "Не удалось прочитать всю аудиодорожку";
+        while let Some(packet) = self.media.next_packet().map_err(|_| bad)? {
+            if packet.track_id != self.id {
+                continue;
+            }
+            let audio = self.decoder.decode(&packet).map_err(|_| bad)?;
+            let rate = audio.spec().rate();
+            let channels = audio.spec().channels().count();
+            let size = audio.samples_interleaved();
+            if !(8000..=192000).contains(&rate)
+                || !(1..=32).contains(&channels)
+                || size > 16_777_216
+                || !size.is_multiple_of(channels)
+            {
+                return Err(FORMAT);
+            }
+            let frames = size / channels;
+            if frames == 0 {
+                continue;
+            }
+            self.frames += frames as u64;
+            let mut skip = 0;
+            if let Some(left) = self.skip.take() {
+                skip = (left * f64::from(rate)).round() as usize;
+                if skip >= frames {
+                    self.skip = Some((skip - frames) as f64 / f64::from(rate));
+                    continue;
+                }
+            }
+            self.raw.resize(size, 0.);
+            audio.copy_to_slice_interleaved(&mut self.raw);
+            if skip > 0 {
+                self.raw.drain(..skip * channels);
+            }
+            return Ok(Some((rate, channels)));
+        }
+        self.raw.clear();
+        Ok(None)
+    }
+}
+
 /// Stream packets instead of decoding an entire media file into RAM.
 pub fn decode_file(
     path: &Path,
     mut emit: impl FnMut(&[f32], u64, Option<u64>) -> Result<()>,
 ) -> Result<()> {
-    let file = File::open(path).map_err(|_| "Не удалось открыть файл")?;
-    if !file.metadata().map_err(|_| FORMAT)?.is_file() {
-        return Err(FORMAT);
-    }
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut media = symphonia::default::get_probe()
-        .probe(&hint, stream, Default::default(), Default::default())
-        .map_err(|_| FORMAT)?;
-    let track = media
-        .default_track(TrackType::Audio)
-        .ok_or("В файле нет аудиодорожки")?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or(FORMAT)?;
-    let mut codecs = CodecRegistry::new();
-    symphonia::default::register_enabled_codecs(&mut codecs);
-    codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
-    let mut decoder = codecs
-        .make_audio_decoder(params, &Default::default())
-        .map_err(|_| FORMAT)?;
-    let id = track.id;
-    let total = track.num_frames;
-    let mut raw = Vec::<f32>::new();
+    let mut file = AudioFile::open(path, 0)?;
     let mut converter: Option<Resampler> = None;
-    let mut frames = 0;
-    let bad = "Не удалось прочитать всю аудиодорожку";
-    while let Some(packet) = media.next_packet().map_err(|_| bad)? {
-        if packet.track_id != id {
-            continue;
-        }
-        let audio = decoder.decode(&packet).map_err(|_| bad)?;
-        let rate = audio.spec().rate();
-        let channels = audio.spec().channels().count();
+    while let Some((rate, channels)) = file.read()? {
         let filter = match &mut converter {
             Some(c) if c.rate != rate || c.channels != channels => return Err(FORMAT),
             Some(c) => c,
             None => converter.insert(Resampler::new(rate, channels)?),
         };
-        let size = audio.samples_interleaved();
-        if size > 16_777_216 {
-            return Err(FORMAT);
-        }
-        raw.resize(size, 0.);
-        audio.copy_to_slice_interleaved(&mut raw);
-        frames += (size / channels) as u64;
-        let samples = filter.convert(&raw, false);
-        emit(&samples, frames, total)?;
+        let samples = filter.convert(&file.raw, false);
+        emit(&samples, file.frames, file.total)?;
     }
-    if frames == 0 {
-        return Err("Аудиодорожка пуста");
-    }
-    if let Some(mut c) = converter {
-        emit(&c.convert(&[], true), frames, total)?;
-    }
-    Ok(())
+    let mut converter = converter.ok_or("Аудиодорожка пуста")?;
+    emit(&converter.convert(&[], true), file.frames, file.total)
 }
 
 #[cfg(test)]

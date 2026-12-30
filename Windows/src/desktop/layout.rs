@@ -34,6 +34,15 @@ pub const REMOVE: i32 = 436;
 pub const LAST_REMOVE: i32 = 438;
 pub const TRANSLATE: i32 = 439;
 pub const FLOAT: i32 = 440;
+pub const PLAY: i32 = 441;
+pub const SEEK: i32 = 442;
+pub const POSITION: i32 = 443;
+pub const SOLO: i32 = 444;
+pub const CUE: i32 = 445;
+pub const EXPAND: i32 = 446;
+pub const QUERY: i32 = 447;
+pub const MATCHES: i32 = 448;
+pub const RESET_QUERY: i32 = 449;
 pub const HEADER: i32 = 450;
 pub const COPY_ORIGINAL: i32 = 451;
 pub const COPY_TRANSLATED: i32 = 452;
@@ -42,6 +51,7 @@ pub const CLEAR_RESULT: i32 = 454;
 pub const RESULT: i32 = 455;
 pub const MESSAGE: i32 = 456;
 pub const EMPTY: i32 = 457;
+pub const FIND: i32 = 458;
 pub const CHOOSE: i32 = 460;
 pub const LANGUAGE: i32 = 461;
 pub const SOURCE_RU: i32 = 462;
@@ -77,6 +87,10 @@ pub struct Screen {
     pub copy: bool,
     pub translation: bool,
     pub export: bool,
+    pub review: bool,
+    pub expanded: bool,
+    pub archive: bool,
+    pub multi: bool,
     pub clear: bool,
     pub message: bool,
 }
@@ -92,6 +106,10 @@ impl Default for Screen {
             copy: false,
             translation: false,
             export: false,
+            review: false,
+            expanded: false,
+            archive: false,
+            multi: false,
             clear: false,
             message: false,
         }
@@ -202,6 +220,7 @@ impl Geometry {
     }
     pub fn result_y(self) -> i32 {
         let base = match self.screen.page {
+            _ if self.screen.expanded => 92,
             FILE => 285,
             TEXT => 158 + self.typed_height(),
             _ => 289 + self.rows() * 49,
@@ -218,6 +237,8 @@ impl Geometry {
         let h = self.height;
         let stream = matches!(t.page, RECORD | LIVE);
         let result = self.result_y();
+        let search = if t.expanded { 42 } else { 0 };
+        let bar = search + if t.review { 42 } else { 0 };
         let bottom = h - 24;
         let row = |n: i32| 246 + 49 * n;
         let toggle = row(self.rows()) - 1;
@@ -261,6 +282,7 @@ impl Geometry {
             115 if t.page == DICTATION => (x + 15, 423, w - 30, h - 540),
             116 if t.page == DICTATION => (x, h - 75, 200, 33),
             _ if t.page == DICTATION => return None,
+            _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
             ACTIVITY if stream => (x + 36, 108, 150, 19),
             CLOCK if stream => (x + 21, 127, 161, 46),
@@ -295,24 +317,49 @@ impl Geometry {
             TRANSLATE if stream => (x, toggle, 206, 31),
             FLOAT if stream => (x + 232, toggle, 186, 31),
             CHOOSE if t.page == FILE => (x, 92, w, 126),
+            LANGUAGE if t.page == FILE && t.archive => (x, offset, w - 304, 34),
             LANGUAGE if t.page == FILE => (x, offset, 85, 34),
-            SOURCE_RU | SOURCE_EN if t.page == FILE => {
+            SOURCE_RU | SOURCE_EN if t.page == FILE && !t.archive => {
                 (x + 92 + (id - SOURCE_RU) * 43, offset + 3, 41, 29)
             }
-            TRANSLATE if t.page == FILE => (x + 190, offset, 124, 34),
+            TRANSLATE if t.page == FILE && !t.archive => (x + 190, offset, 124, 34),
             SWAP if t.page == TEXT => (x, offset, 240, 34),
             CLEAR_TYPED if t.page == TEXT && !t.running => (r - 238, offset, 90, 34),
             TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),
             PROGRESS if !stream && t.running => (r - 293, offset, 146, 34),
             MESSAGE if t.message => (x, result - 31, w, 24),
-            HEADER => (x + 16, result + 6, 155, 34),
-            COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 384, result + 8, 91, 30),
-            COPY_TRANSLATED if t.translation => (r - 292, result + 8, 106, 30),
-            EXPORT if t.export => (r - 183, result + 8, 134, 30),
+            HEADER => (x + 16, result + 6, 154, 34),
+            COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 417, result + 8, 84, 30),
+            COPY_TRANSLATED if t.translation => (r - 332, result + 8, 106, 30),
+            EXPORT if t.export => (r - 221, result + 8, 134, 30),
+            EXPAND if !t.running && t.copy && t.page != TEXT => (r - 82, result + 8, 33, 30),
             CLEAR_RESULT if t.clear => (r - 44, result + 8, 33, 30),
-            RESULT if t.result => (x + 16, result + 58, w - 32, bottom - result - 71),
-            EMPTY if !t.result => (x + 16, result + 49, w - 32, bottom - result - 57),
+            FIND if t.expanded => (x + 16, result + 52, 60, 30),
+            QUERY if t.expanded => (x + 92, result + 58, w - 334, 21),
+            MATCHES if t.expanded => (r - 213, result + 52, 108, 30),
+            RESET_QUERY if t.expanded => (r - 102, result + 52, 89, 30),
+            PLAY if t.review => (x + 16, result + search + 52, 87, 30),
+            POSITION if t.review => (x + 117, result + search + 52, 145, 30),
+            SEEK if t.review => (
+                x + 270,
+                result + search + 52,
+                w - if t.multi { 469 } else { 287 },
+                30,
+            ),
+            SOLO if t.review && t.multi => (r - 185, result + search + 52, 170, 224),
+            RESULT if t.result => (
+                x + 16,
+                result + 58 + bar,
+                w - 32,
+                bottom - result - 71 - bar,
+            ),
+            EMPTY if !t.result => (
+                x + 16,
+                result + 49 + bar,
+                w - 32,
+                bottom - result - 57 - bar,
+            ),
             _ => return None,
         };
         Some(show)
@@ -374,7 +421,7 @@ mod tests {
         for (width, height) in [(MIN_WIDTH, MIN_HEIGHT), (990, 704), (1366, 768)] {
             for three in [false, true] {
                 for page in RECORD..=DICTATION {
-                    for busy in [false, true] {
+                    for (busy, expanded) in [(false, false), (true, false), (false, true)] {
                         let g = Geometry {
                             width,
                             height,
@@ -389,13 +436,17 @@ mod tests {
                                 copy: true,
                                 translation: true,
                                 export: !busy,
+                                review: !busy && matches!(page, RECORD | FILE),
+                                multi: true,
+                                expanded: expanded && matches!(page, RECORD | LIVE | FILE),
+                                archive: page == FILE && three,
                                 clear: !busy,
                             },
                         };
                         let mut rects = Vec::new();
                         for id in 1..=MIX_INFO {
                             if let Some((x, y, w, h)) = g.position(id) {
-                                let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP) {
+                                let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO) {
                                     30
                                 } else {
                                     h

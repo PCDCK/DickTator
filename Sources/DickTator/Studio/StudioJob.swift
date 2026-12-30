@@ -39,6 +39,9 @@ struct StudioLane: Identifiable, Equatable {
   @Published var input = ""
   @Published var snapshot = StudioSnapshot()
   @Published var history = [StudioSnapshot.Cue]()
+  @Published private(set) var expanded = false
+  @Published var query = "" { didSet { if oldValue != query { search() } } }
+  @Published private(set) var matches: [StudioSnapshot.Cue]?
   @Published var levels = [Int]()
   @Published var tracks = [StudioTrack]()
   @Published var running = false
@@ -47,9 +50,27 @@ struct StudioLane: Identifiable, Equatable {
   @Published var message = ""
   @Published var error = ""
   @Published var copied: Bool?
+  @Published private(set) var positionMs = 0
+  @Published private(set) var solo = -1
+  @Published private(set) var playing = false
+  @Published private(set) var playbackError = ""
 
   var stateChanged: () -> Void = {}
   var canStart: () -> Bool = { true }
+  var mayPlay: () -> Bool = { true }
+  var isProject: Bool { page == .file && file?.pathExtension.lowercased() == "dicktator" }
+  var fileLabel: String? {
+    guard let file else { return nil }
+    if isProject && file.lastPathComponent.lowercased() == "session.dicktator" {
+      let parent = file.deletingLastPathComponent().lastPathComponent
+      if !parent.isEmpty { return parent }
+    }
+    return file.lastPathComponent
+  }
+  var reviewable: Bool {
+    !running && snapshot.done && snapshot.durationMs > 0 && snapshot.restored?.audio != false &&
+      (page == .file || (page == .record && snapshot.folder != nil))
+  }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
   var hasTranslation: Bool { snapshot.recent.contains { !$0.translated.isEmpty } }
@@ -62,6 +83,7 @@ struct StudioLane: Identifiable, Equatable {
     if running && snapshot.paused { return "Пауза" }
     if running && session == nil && snapshot.durationMs == 0 { return "Подключаю…" }
     if running && page.streams { return page == .record ? "Идёт запись" : "Слушаю" }
+    if running && isProject { return "Открываю…" }
     if running { return page == .text ? "Перевожу…" : "Распознаю…" }
     if snapshot.done {
       if !error.isEmpty { return "Обработка прервана" }
@@ -72,10 +94,12 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   private var capture: StudioCapture?
+  private var player: StudioPlayback?
   private var session: StudioSession?
   private var timer: Timer?
   private var consent: UUID?
   private var copyTimer: Timer?
+  private var searchTask: Task<Void, Never>?
   private var closing = false
   private var suppressResults = false
   private var resources: URL?
@@ -133,7 +157,7 @@ struct StudioLane: Identifiable, Equatable {
 
   func chooseAudio() {
     let panel = NSOpenPanel()
-    panel.title = "Выбери аудиофайл"
+    panel.title = "Выбери аудио или проект DickTator"
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
     panel.allowedContentTypes = Self.extensions.compactMap { UTType(filenameExtension: $0) }
@@ -143,12 +167,12 @@ struct StudioLane: Identifiable, Equatable {
   }
   static let extensions = [
     "wav", "wave", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "oga", "opus",
-    "webm", "aiff", "aif", "caf", "mka", "mkv",
+    "webm", "aiff", "aif", "caf", "mka", "mkv", "dicktator",
   ]
   func selectAudio(_ url: URL) {
     guard !running, !saving else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
-      error = "Выбери поддерживаемый аудиофайл."
+      error = "Выбери поддерживаемый аудиофайл или проект DickTator."
       return
     }
     if url != file { clear() }
@@ -284,6 +308,7 @@ struct StudioLane: Identifiable, Equatable {
       }
       if state.finishing && !stopping { stop() }
       guard state.done else { return }
+      if let restored = state.restored { tracks = restored.tracks }
       if !suppressResults && state.count > 0 {
         history = try session.cues()
       }
@@ -334,10 +359,13 @@ struct StudioLane: Identifiable, Equatable {
       self.running = false
       self.closing = false
       if self.suppressResults { self.clear() }
+      else if self.snapshot.restored != nil { self.expand() }
       self.stateChanged()
     }
   }
   func suspend() {
+    pausePlayback()
+    collapse()
     input = ""
     file = nil
     // An export may already be writing a user-requested copy. Let it finish,
@@ -354,6 +382,11 @@ struct StudioLane: Identifiable, Equatable {
 
   func clear() {
     guard !running, !saving else { return }
+    pausePlayback()
+    collapse()
+    positionMs = 0
+    solo = -1
+    playbackError = ""
     copyTimer?.invalidate()
     copyTimer = nil
     session = nil
@@ -366,6 +399,78 @@ struct StudioLane: Identifiable, Equatable {
     suppressResults = false
     snapshot = StudioSnapshot()
   }
+
+  func expand() {
+    guard !running, snapshot.done, hasResult, page != .text else { return }
+    expanded = true
+  }
+
+  func collapse() {
+    expanded = false
+    query = ""
+  }
+
+  private func search() {
+    searchTask?.cancel()
+    searchTask = nil
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard expanded, !term.isEmpty, let session else {
+      matches = nil
+      return
+    }
+    searchTask = Task { [weak self] in
+      do {
+        try await Task.sleep(for: .milliseconds(120))
+        let found = try await Task.detached(priority: .userInitiated) {
+          try session.cues(matching: term)
+        }.value
+        guard !Task.isCancelled, self?.session === session else { return }
+        self?.matches = found
+      } catch {
+        guard !Task.isCancelled else { return }
+        self?.error = "Не удалось найти фразы в расшифровке."
+      }
+    }
+  }
+
+  func pausePlayback() {
+    guard let player else { return }
+    player.cancel()
+    self.player = nil
+    playing = false
+  }
+  func seek(_ ms: Int, play: Bool? = nil) {
+    guard reviewable else { return }
+    let resume = play ?? playing
+    pausePlayback()
+    positionMs = min(snapshot.durationMs, max(0, ms))
+    playbackError = ""
+    guard resume, let session else { return }
+    guard mayPlay() else {
+      playbackError = "Сначала останови запись или диктовку."
+      return
+    }
+    if positionMs == snapshot.durationMs { positionMs = 0 }
+    let runner = StudioPlayback()
+    player = runner
+    playing = true
+    runner.play(session: session, from: positionMs, track: solo) { [weak self, weak runner] ms in
+      guard let self, let runner, self.player === runner else { return }
+      self.positionMs = min(ms, self.snapshot.durationMs)
+    } done: { [weak self, weak runner] error in
+      guard let self, let runner, self.player === runner else { return }
+      self.player = nil
+      self.playing = false
+      if let error { self.playbackError = error }
+      else { self.positionMs = 0 }
+    }
+  }
+  func isolate(_ index: Int) {
+    guard index == -1 || tracks.indices.contains(index), solo != index else { return }
+    solo = index
+    seek(positionMs)
+  }
+  func dismissFeedback() { error = ""; playbackError = ""; message = "" }
 
   func copy(translated: Bool, board: NSPasteboard = .general) {
     guard let content = session?.text(translated: translated), !content.isEmpty else { return }

@@ -5,7 +5,9 @@ struct StudioResult: View {
   @Environment(\.colorScheme) private var theme
   private var p: PulsePalette { PulsePalette(theme) }
   private var isText: Bool { job.page == .text }
-  private var cues: [StudioSnapshot.Cue] { job.running ? job.snapshot.recent : job.history }
+  private var cues: [StudioSnapshot.Cue] {
+    job.running ? job.snapshot.recent : (job.matches ?? job.history)
+  }
   private var hasDraft: Bool { job.snapshot.meters.contains { !$0.draft.isEmpty } }
 
   var body: some View {
@@ -32,6 +34,23 @@ struct StudioResult: View {
             }.buttonStyle(PulseButton(compact: true)).disabled(job.saving)
               .help(isText ? "Экспорт оригинала и перевода в TXT" : "Экспорт TXT, SRT и WebVTT")
           }
+          if !isText && job.snapshot.done && job.hasResult {
+            if job.expanded {
+              Button(action: job.collapse) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                  .frame(width: 20, height: 24)
+              }
+              .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+              .help("Свернуть расшифровку · Esc").accessibilityLabel("Свернуть расшифровку")
+            } else {
+              Button(action: job.expand) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                  .frame(width: 20, height: 24)
+              }
+              .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
+              .help("Развернуть и найти фразу · ⌘F").accessibilityLabel("Развернуть и найти фразу")
+            }
+          }
           if job.snapshot.done {
             Button(action: job.clear) {
               Image(systemName: "xmark").frame(width: 18, height: 24)
@@ -42,6 +61,14 @@ struct StudioResult: View {
       }
       .padding(.horizontal, 17).frame(height: 47)
       Divider()
+      if job.expanded {
+        StudioSearch(job: job)
+        Divider()
+      }
+      if job.reviewable {
+        StudioReview(job: job)
+        Divider()
+      }
       if cues.isEmpty && !hasDraft {
         placeholder
       } else if isText {
@@ -71,6 +98,7 @@ struct StudioResult: View {
   }
   private var placeholder: some View {
     let hint: String = {
+      if job.matches != nil { return "Совпадений нет" }
       if job.snapshot.done { return "Нет распознанных фраз" }
       if job.snapshot.loading { return "Загружаю локальные модели…" }
       if job.snapshot.paused { return "На паузе" }
@@ -92,7 +120,8 @@ struct StudioResult: View {
     ScrollViewReader { scroller in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 15) {
-          ForEach(Array(cues.enumerated()), id: \.offset) { _, cue in
+          ForEach(cues.indices, id: \.self) { index in
+            let cue = cues[index]
             line(track: cue.track, time: cue.start, text: cue.original, translation: cue.translated)
           }
           ForEach(Array(job.snapshot.meters.enumerated()), id: \.offset) { i, meter in
@@ -111,14 +140,27 @@ struct StudioResult: View {
       .onChange(of: job.snapshot.meters.map(\.draft)) {
         if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
       }
+      .onChange(of: job.matches) {
+        if !cues.isEmpty { scroller.scrollTo(0, anchor: .top) }
+      }
     }
   }
 
   private func line(track: Int, time: Int?, text: String, translation: String) -> some View {
     HStack(alignment: .top, spacing: 14) {
-      Text(time.map(StudioSnapshot.timestamp) ?? "•••")
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .frame(width: 59, alignment: .leading).foregroundStyle(p.secondary).padding(.top, 3)
+      Group {
+        if let time, job.reviewable {
+          Button(StudioSnapshot.timestamp(time)) {
+            job.seek(time, play: true)
+          }.buttonStyle(.plain).foregroundStyle(p.accent)
+            .help("Слушать с этого момента")
+            .accessibilityLabel("Слушать с " + StudioSnapshot.timestamp(time))
+        } else {
+          Text(time.map(StudioSnapshot.timestamp) ?? "•••").foregroundStyle(p.secondary)
+        }
+      }
+      .font(.system(size: 11, weight: .medium, design: .monospaced))
+      .frame(width: 59, alignment: .leading).padding(.top, 3)
       VStack(alignment: .leading, spacing: 4) {
         if job.tracks.count > 1 && job.tracks.indices.contains(track) {
           Text(job.tracks[track].name).font(.system(size: 11, weight: .semibold)).foregroundStyle(p.accent)
@@ -129,6 +171,92 @@ struct StudioResult: View {
       .font(.system(size: 14)).lineSpacing(2)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+  }
+}
+
+private struct StudioSearch: View {
+  @ObservedObject var job: StudioJob
+  @Environment(\.colorScheme) private var scheme
+  @FocusState private var searching: Bool
+
+  var body: some View {
+    let p = PulsePalette(scheme)
+    HStack(spacing: 10) {
+      Image(systemName: "magnifyingglass").foregroundStyle(p.secondary)
+      TextField("Найти в тексте и переводе", text: $job.query)
+        .textFieldStyle(.plain).focused($searching).disableAutocorrection(true)
+        .accessibilityLabel("Найти в тексте и переводе")
+      if !job.query.isEmpty {
+        Button {
+          job.query = ""
+          searching = true
+        } label: {
+          Image(systemName: "xmark.circle.fill").foregroundStyle(p.secondary)
+        }.buttonStyle(.plain).accessibilityLabel("Очистить поиск")
+      }
+      Text("\(job.matches?.count ?? job.history.count) / \(job.history.count)")
+        .foregroundStyle(p.secondary).monospacedDigit()
+        .help("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.")
+    }
+    .font(.system(size: 13))
+    .padding(.horizontal, 17).frame(height: 42)
+    .onAppear { searching = true }
+  }
+}
+
+private struct StudioReview: View {
+  @ObservedObject var job: StudioJob
+  @Environment(\.colorScheme) private var scheme
+  @State private var target: Double?
+  @State private var resume = false
+
+  var body: some View {
+    let p = PulsePalette(scheme)
+    let duration = job.snapshot.durationMs
+    let current = Int(target ?? Double(job.positionMs))
+    HStack(spacing: 10) {
+      Button {
+        if job.playing { job.pausePlayback() }
+        else { job.seek(job.positionMs, play: true) }
+      } label: {
+        Image(systemName: job.playing ? "pause.fill" : "play.fill")
+          .frame(width: 30, height: 27)
+          .foregroundStyle(p.onAccent)
+          .background(p.accent, in: RoundedRectangle(cornerRadius: 8))
+      }.buttonStyle(.plain)
+        .accessibilityLabel(job.playing ? "Пауза воспроизведения" : "Слушать запись")
+        .help(job.playing ? "Пауза" : "Воспроизвести")
+      Text(StudioSnapshot.timestamp(current)).foregroundStyle(p.ink)
+      Slider(value: Binding(get: { target ?? Double(job.positionMs) }, set: { target = $0 }),
+             in: 0...Double(max(1, duration))) { editing in
+        if editing {
+          resume = job.playing
+          job.pausePlayback()
+        } else {
+          job.seek(Int(target ?? Double(job.positionMs)), play: resume)
+          target = nil
+        }
+      }
+      .tint(p.accent).accessibilityLabel("Позиция воспроизведения")
+      .accessibilityValue(StudioSnapshot.timestamp(current))
+      Text(StudioSnapshot.timestamp(duration)).foregroundStyle(p.secondary)
+      if job.tracks.count > 1 {
+        let name = job.tracks.indices.contains(job.solo) ? job.tracks[job.solo].name : "Все дорожки"
+        Menu {
+          Button("Все дорожки") { job.isolate(-1) }
+          Divider()
+          ForEach(Array(job.tracks.enumerated()), id: \.offset) { i, track in
+            Button(track.name) { job.isolate(i) }
+          }
+        } label: {
+          Text(name).lineLimit(1).truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton).frame(maxWidth: 154)
+        .accessibilityLabel("Слушать · " + name).help("Выбери дорожку для прослушивания")
+      }
+    }
+    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+    .padding(.horizontal, 16).frame(height: 42)
   }
 }
 

@@ -70,7 +70,7 @@ pub struct Wave {
     flushed: u32,
 }
 
-fn wave_name(track: usize, part: usize) -> String {
+pub(super) fn wave_name(track: usize, part: usize) -> String {
     let suffix = if part == 1 {
         String::new()
     } else {
@@ -233,14 +233,20 @@ fn subtitles(cues: &[Cue], tracks: &[Track], language: Language, vtt: bool) -> S
     out
 }
 
-fn write_file(folder: &Path, name: &str, data: &str) -> Result<()> {
+pub(super) fn write_file(folder: &Path, name: &str, data: &str) -> Result<()> {
     let mut file = create(&folder.join(name))?;
     file.write_all(data.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|_| SAVE)
 }
 
-pub fn save(folder: &Path, mode: Mode, tracks: &[Track], cues: &[Cue]) -> Result<()> {
+pub fn save(
+    folder: &Path,
+    mode: Mode,
+    tracks: &[Track],
+    cues: &[Cue],
+    duration_ms: u64,
+) -> Result<()> {
     if mode == Mode::Record {
         let mut names = String::new();
         for (i, track) in tracks.iter().enumerate() {
@@ -289,6 +295,9 @@ pub fn save(folder: &Path, mode: Mode, tracks: &[Track], cues: &[Cue]) -> Result
             }
         }
     }
+    if mode != Mode::Text {
+        super::archive::save(folder, mode, duration_ms, tracks, cues)?;
+    }
     Ok(())
 }
 
@@ -325,7 +334,7 @@ mod tests {
             },
         ];
         let folder = create_folder(&std::env::temp_dir()).unwrap();
-        save(&folder, Mode::Live, &tracks, &cues).unwrap();
+        save(&folder, Mode::Live, &tracks, &cues, 5000).unwrap();
         for ext in ["txt", "srt", "vtt"] {
             let read =
                 |name: &str| fs::read_to_string(folder.join(format!("{name}.{ext}"))).unwrap();
@@ -361,7 +370,7 @@ mod tests {
             name: "Mic".into(),
             language: "en".into(),
         }];
-        save(&folder, Mode::Record, &tracks, &[]).unwrap();
+        save(&folder, Mode::Record, &tracks, &[], 3_600_001).unwrap();
         let mut first = hound::WavReader::open(folder.join("track-01.wav")).unwrap();
         assert_eq!(first.duration(), 3600 * 8000);
         first.seek(first.duration() - 1).unwrap();

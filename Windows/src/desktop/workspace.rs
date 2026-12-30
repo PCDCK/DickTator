@@ -24,6 +24,7 @@ struct Choice {
 #[derive(Default)]
 struct Rendered {
     text: String,
+    interactive: bool,
     time: String,
     status: String,
     progress: String,
@@ -59,7 +60,12 @@ impl Workspace {
         self.jobs.iter().any(Project::busy)
     }
     pub fn timer_needed(&self) -> bool {
-        self.busy() || self.copied_at.is_some()
+        self.busy()
+            || self.copied_at.is_some()
+            || self
+                .jobs
+                .iter()
+                .any(|j| j.player.is_some() || j.search.pending.is_some())
     }
     pub fn streaming(&self) -> bool {
         self.jobs[..2].iter().any(|p| p.running)
@@ -80,8 +86,17 @@ impl Workspace {
         (self.page - RECORD) as usize
     }
 
+    pub fn stop_playback(&mut self, ui: &Ui) {
+        if self.jobs.iter().any(|job| job.player.is_some()) {
+            for job in &mut self.jobs {
+                job.pause_playback();
+            }
+            self.render(ui, true);
+        }
+    }
     pub fn stop_all(&mut self) {
         for job in &mut self.jobs {
+            job.pause_playback();
             job.stop();
         }
     }
@@ -91,6 +106,7 @@ impl Workspace {
         }
         ui.hide_captions();
         ui.title(TYPED, "");
+        ui.title(QUERY, "");
         ui.title(RESULT, "");
         self.rendered = Rendered::default();
         self.render(ui, true);
@@ -99,6 +115,11 @@ impl Workspace {
     pub fn select(&mut self, page: i32, ui: &Ui) {
         if !(RECORD..=DICTATION).contains(&page) {
             return;
+        }
+        if self.page != page {
+            for job in &mut self.jobs {
+                job.pause_playback();
+            }
         }
         self.page = page;
         if !self.rendered.text.is_empty() {
@@ -232,8 +253,73 @@ impl Workspace {
         let capturing = self.streaming();
         let job = &mut self.jobs[i];
         match id {
+            START | PROCESS if job.search.expanded => return,
             START | PROCESS if job.running => job.stop(),
             PAUSE => job.pause(),
+            EXPAND | FIND if !job.running && job.mode != Mode::Text && job.state.count > 0 => {
+                let expand = id == FIND || !job.search.expanded;
+                job.search.expanded = expand;
+                if !expand {
+                    job.search(String::new());
+                }
+                self.render(ui, true);
+                if expand {
+                    ui.focus_query();
+                } else {
+                    unsafe {
+                        SetFocus(GetDlgItem(ui.main, EXPAND));
+                    }
+                }
+                return;
+            }
+            QUERY if notification == EN_CHANGE && job.search.expanded => {
+                let term = ui.read(QUERY);
+                if term == job.search.query {
+                    return;
+                }
+                job.search(term);
+                if job.search.pending.is_some() {
+                    return;
+                }
+            }
+            RESET_QUERY if job.search.expanded => {
+                job.search(String::new());
+                self.render(ui, true);
+                ui.focus_query();
+                return;
+            }
+            PLAY | CUE if job.reviewable() && capturing => {
+                job.playback_error =
+                    "Чтобы прослушать запись, сначала останови захват звука.".into();
+            }
+            PLAY if job.reviewable() => {
+                if job.player.is_some() {
+                    job.pause_playback();
+                } else {
+                    job.seek(job.position, true);
+                }
+            }
+            SEEK if job.reviewable() => {
+                let position = job
+                    .state
+                    .duration_ms
+                    .saturating_mul(u64::from(notification.min(10_000)))
+                    / 10_000;
+                job.seek(position, job.player.is_some());
+            }
+            SOLO if notification == CBN_SELCHANGE && job.reviewable() => {
+                if let Some(index) = ui.selection(SOLO).filter(|&n| n <= job.tracks.len()) {
+                    job.solo = index.checked_sub(1);
+                    job.seek(job.position, job.player.is_some());
+                }
+            }
+            CUE if job.reviewable() => {
+                if let Some(ms) = job.result.timestamp_at(notification) {
+                    job.seek(ms, true);
+                } else {
+                    return;
+                }
+            }
             GAIN..=LAST_GAIN if job.capturing() => {
                 let lane = (id - GAIN) as usize;
                 if let Some(percent) = ui.gain(id, job.gain[lane]) {
@@ -266,6 +352,7 @@ impl Workspace {
                     } else {
                         String::new()
                     };
+                    job.pause_playback();
                     if let Err(e) = job.start(text, &self.mics) {
                         job.notice = e.into();
                     }
@@ -375,6 +462,20 @@ impl Workspace {
         }
         let i = self.index();
         for (index, job) in self.jobs.iter_mut().enumerate() {
+            if job
+                .search
+                .pending
+                .is_some_and(|when| Instant::now() >= when)
+            {
+                job.filter();
+                changed |= index == i;
+            }
+            if job.player.is_some() {
+                changed |= job.poll_player();
+                if index == i {
+                    ui.position(job.position, job.state.duration_ms);
+                }
+            }
             if job.busy() {
                 let before = job.screen(self.page);
                 let capturing = job.capturing();
@@ -476,9 +577,10 @@ impl Workspace {
                 cache.progress = progress;
             }
         }
-        if job.result.plain != cache.text {
+        if job.result.plain != cache.text || job.reviewable() != cache.interactive {
+            cache.interactive = job.reviewable();
             if !job.result.plain.is_empty() {
-                ui.result(&job.result, job.running);
+                ui.result(&job.result, job.running, cache.interactive);
             } else if !cache.text.is_empty() {
                 ui.title(RESULT, "");
             }
@@ -505,11 +607,24 @@ fn controls(ui: &Ui, job: &Project) {
             "Субтитры",
             "Речь видна сразу. Аудио на диск не записывается.",
         ),
-        Mode::File => ("Файлы", "Распознавание речи и перевод из локального файла."),
+        Mode::File => (
+            "Файлы",
+            "Открой аудио для распознавания или сохранённый проект.",
+        ),
         Mode::Text => ("Перевод", "Русский и английский в обе стороны, без сети."),
     };
     ui.title(TITLE, title);
-    ui.title(SUBTITLE, detail);
+    if mode == Mode::File
+        && job.search.expanded
+        && let Some(name) = job.file_label()
+    {
+        ui.title(
+            SUBTITLE,
+            &format!("{name}  ·  {}", timestamp(job.state.duration_ms)),
+        );
+    } else {
+        ui.title(SUBTITLE, detail);
+    }
     let idle = !job.busy();
     if mode.streams() {
         for n in 0..3 {
@@ -582,11 +697,15 @@ fn controls(ui: &Ui, job: &Project) {
         ui.enable(FOLDER, idle);
         ui.check(FLOAT, job.floating);
     } else {
-        let file = job
-            .file
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str());
+        let file = job.file_label();
+        ui.title(
+            LANGUAGE,
+            if job.archive() {
+                "Проект без повторного распознавания"
+            } else {
+                "Язык речи"
+            },
+        );
         ui.title(
             CHOOSE,
             file.unwrap_or("Перетащи файл или нажми, чтобы выбрать"),
@@ -607,6 +726,8 @@ fn controls(ui: &Ui, job: &Project) {
                 "Отмена"
             } else if mode == Mode::Text {
                 "Перевести"
+            } else if job.archive() {
+                "Открыть"
             } else {
                 "Распознать"
             },
@@ -629,7 +750,53 @@ fn controls(ui: &Ui, job: &Project) {
         },
     );
     ui.check(TRANSLATE, job.translate);
-    ui.title(MESSAGE, &job.notice);
+    ui.title(
+        EXPAND,
+        if job.search.expanded {
+            "Свернуть расшифровку"
+        } else {
+            "Развернуть и найти фразу"
+        },
+    );
+    if ui.read(QUERY) != job.search.query {
+        ui.title(QUERY, &job.search.query);
+    }
+    if job.search.expanded {
+        ui.title(
+            MATCHES,
+            &format!(
+                "{} / {}",
+                job.search.matches.unwrap_or(job.state.count),
+                job.state.count
+            ),
+        );
+        ui.enable(RESET_QUERY, !job.search.query.is_empty());
+    }
+    if job.reviewable() {
+        ui.title(
+            PLAY,
+            if job.player.is_some() {
+                "Пауза"
+            } else {
+                "Слушать"
+            },
+        );
+        ui.position(job.position, job.state.duration_ms);
+        if job.tracks.len() > 1 {
+            let mut names = vec!["Все дорожки"];
+            names.extend(job.tracks.iter().map(|track| track.name.as_str()));
+            ui.choices(SOLO, &names);
+            ui.select(SOLO, job.solo.map_or(0, |i| i + 1));
+        }
+    }
+    ui.title(
+        MESSAGE,
+        if job.playback_error.is_empty() {
+            &job.notice
+        } else {
+            &job.playback_error
+        },
+    );
     ui.title(
         HEADER,
         if mode == Mode::Text {
@@ -675,6 +842,8 @@ fn controls(ui: &Ui, job: &Project) {
             } else {
                 job.status()
             }
+        } else if job.search.matches.is_some() {
+            "Совпадений нет"
         } else if job.state.done {
             "Нет распознанных фраз"
         } else if mode == Mode::Text {

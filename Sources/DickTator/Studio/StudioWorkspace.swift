@@ -39,6 +39,10 @@ private final class StudioWindow: NSWindow {
     super.init()
     for job in jobs.values {
       job.stateChanged = { [weak self] in self?.sync() }
+      job.mayPlay = { [weak self] in
+        guard let self else { return false }
+        return !self.terminating && !self.suspended && !self.status.phase.busy && self.recording == nil
+      }
       job.canStart = { [weak self, page = job.page] in
         guard let self, !self.terminating, !self.suspended else { return false }
         return !page.streams || (!self.status.phase.busy && self.recording == nil)
@@ -47,6 +51,7 @@ private final class StudioWindow: NSWindow {
   }
 
   func select(_ page: StudioPage) {
+    if self.page != page { stopPlayback() }
     self.page = page
     if page == .dictation {
       status.refresh()
@@ -81,9 +86,11 @@ private final class StudioWindow: NSWindow {
   }
 
   func hide() {
+    stopPlayback()
     window?.orderOut(nil)
     status.testID = UUID()
   }
+  func stopPlayback() { for job in jobs.values { job.pausePlayback() } }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     hide()
     return false
@@ -135,6 +142,7 @@ private final class StudioWindow: NSWindow {
   }
   func resume() { suspended = false }
   func quit() -> NSApplication.TerminateReply {
+    stopPlayback()
     guard working else { return .terminateNow }
     terminating = true
     for job in jobs.values { job.stop() }

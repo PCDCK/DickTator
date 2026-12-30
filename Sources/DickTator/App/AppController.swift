@@ -46,6 +46,7 @@ import Core
     }
     keys.onAction = { [weak self] action in
       guard let self, self.studio.recording == nil else { return false }
+      self.studio.stopPlayback()
       return self.dictation.handle(action)
     }
     dictation.load { [weak self] _ in self?.checkPermissions() }

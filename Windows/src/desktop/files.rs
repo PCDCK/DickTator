@@ -42,11 +42,15 @@ pub fn choose(owner: RawWindow, folder: bool) -> Result<PathBuf> {
             picker.SetTitle(w!("Папка для сохранения"))?;
         } else {
             options |= FOS_FILEMUSTEXIST;
-            picker.SetTitle(w!("Выбери аудиофайл"))?;
+            picker.SetTitle(w!("Выбери аудио или проект DickTator"))?;
             picker.SetFileTypes(&[
                 COMDLG_FILTERSPEC {
-                    pszName: w!("Аудио"),
-                    pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.opus;*.webm;*.aif;*.aiff;*.caf;*.mka;*.mkv"),
+                    pszName: w!("Аудио и проекты DickTator"),
+                    pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.opus;*.webm;*.aif;*.aiff;*.caf;*.mka;*.mkv;*.dicktator"),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: w!("Проекты DickTator"),
+                    pszSpec: w!("*.dicktator"),
                 },
             ])?;
         }

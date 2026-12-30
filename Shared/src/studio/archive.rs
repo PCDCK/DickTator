@@ -1,0 +1,243 @@
+//! Portable result, deliberately separate from application settings. The
+//! manifest holds no filesystem paths. Audio always comes from fixed sibling
+//! WAV names generated here, never a URI or path embedded in a document.
+use super::{Clock, Control, Cue, Mode, Result, Snapshot, State, Studio, Track, export};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    time::Duration,
+};
+
+pub const NAME: &str = "session.dicktator";
+const VERSION: u32 = 1;
+const INVALID: &str = "Не удалось открыть проект. Проверь формат файла DickTator.";
+const LIMIT: u64 = 32 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document<T, C> {
+    version: u32,
+    audio: bool,
+    duration_ms: u64,
+    tracks: T,
+    cues: C,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Restored {
+    pub audio: bool,
+    pub tracks: Vec<Track>,
+}
+
+pub fn is_project(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("dicktator"))
+}
+
+pub(super) fn save(
+    folder: &Path,
+    mode: Mode,
+    duration_ms: u64,
+    tracks: &[Track],
+    cues: &[Cue],
+) -> Result<()> {
+    let data = Document {
+        version: VERSION,
+        audio: mode == Mode::Record,
+        duration_ms,
+        tracks,
+        cues,
+    };
+    let json = serde_json::to_string(&data).map_err(|_| "Не удалось сохранить проект.")?;
+    if json.len() as u64 > LIMIT {
+        return Err("Проект слишком большой. Текст и субтитры сохранены отдельно.");
+    }
+    export::write_file(folder, NAME, &json)
+}
+
+fn read(path: &Path) -> Result<Document<Vec<Track>, Vec<Cue>>> {
+    let file = File::open(path).map_err(|_| INVALID)?;
+    let meta = file.metadata().map_err(|_| INVALID)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(INVALID);
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| INVALID)?;
+    if data.len() as u64 > LIMIT {
+        return Err(INVALID);
+    }
+    let mut doc: Document<Vec<Track>, Vec<Cue>> =
+        serde_json::from_slice(&data).map_err(|_| INVALID)?;
+    if doc.version != VERSION {
+        return Err("Версия проекта не поддерживается. Проверь обновления DickTator.");
+    }
+    if doc.tracks.is_empty()
+        || doc.tracks.len() > 4
+        || doc
+            .tracks
+            .iter()
+            .any(|t| t.validate().is_err() || t.name.len() > 4096)
+        || doc.duration_ms > i64::MAX as u64
+        || doc.cues.iter().any(|cue| {
+            cue.track >= doc.tracks.len()
+                || cue.start > cue.end
+                || cue.end > doc.duration_ms + 60_000
+                || cue.original.contains('\0')
+                || cue.translated.contains('\0')
+        })
+    {
+        return Err(INVALID);
+    }
+    doc.cues.sort_by_key(|cue| (cue.start, cue.track));
+    Ok(doc)
+}
+
+pub(super) fn regular_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+impl Studio {
+    /// Call on the same background queue as start. No models, capture
+    /// workers or output devices are initialized just to open a project.
+    pub fn open_project(path: &Path) -> Result<Self> {
+        if !is_project(path) || !path.is_absolute() {
+            return Err(INVALID);
+        }
+        let folder = path.parent().ok_or(INVALID)?;
+        let doc = read(path)?;
+        let tracks = doc.tracks;
+        let audio = doc.audio
+            && (0..tracks.len())
+                .all(|track| regular_file(&folder.join(export::wave_name(track, 1))));
+        let mode = if audio { Mode::Record } else { Mode::Live };
+        let mut view = Snapshot {
+            done: true,
+            count: doc.cues.len(),
+            duration_ms: doc.duration_ms,
+            recent: doc.cues[doc.cues.len().saturating_sub(12)..].to_vec(),
+            folder: Some(folder.to_path_buf()),
+            restored: Some(Restored {
+                audio,
+                tracks: tracks.clone(),
+            }),
+            ..Default::default()
+        };
+        if doc.audio && !audio {
+            view.error =
+                "Открыт текст. Для прослушивания положи все дорожки WAV рядом с проектом.".into();
+        }
+        let control = Arc::new(Control {
+            state: Mutex::new(State {
+                view,
+                cues: doc.cues,
+            }),
+            stop: AtomicBool::new(true),
+            clock: Mutex::new(Clock {
+                start: None,
+                before: Duration::ZERO,
+            }),
+        });
+        let (tx, _) = mpsc::sync_channel(0);
+        Ok(Self {
+            control,
+            tx,
+            mode,
+            tracks,
+            gain: vec![],
+            input: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::export::{Wave, create_folder};
+    use std::fs;
+    fn example() -> (Vec<Track>, Vec<Cue>) {
+        (
+            vec![Track {
+                name: "Studio mic".into(),
+                language: "en".into(),
+            }],
+            vec![Cue {
+                track: 0,
+                start: 5,
+                end: 35,
+                original: "Hi".into(),
+                translated: "Привет".into(),
+            }],
+        )
+    }
+    #[test]
+    fn portable_after_move_without_absolute_paths_or_models() {
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let mut wav = Wave::new(&dir, 0, 48000, 1).unwrap();
+        wav.write(&[0.25; 4800]).unwrap();
+        wav.finish().unwrap();
+        let (tracks, cues) = example();
+        save(&dir, Mode::Record, 100, &tracks, &cues).unwrap();
+        let contents = fs::read_to_string(dir.join(NAME)).unwrap();
+        assert!(!contents.contains(&*dir.to_string_lossy()));
+        let moved = dir.join("Запись после переноса");
+        fs::create_dir(&moved).unwrap();
+        for name in [NAME, "track-01.wav"] {
+            fs::rename(dir.join(name), moved.join(name)).unwrap();
+        }
+        let file = moved.join(NAME);
+        {
+            let project = Studio::open_project(&file).unwrap();
+            assert!(project.snapshot().restored.unwrap().audio);
+            assert_eq!(project.cues_matching("прив"), cues);
+            let mut out = [0.; 960];
+            assert_eq!(
+                project
+                    .playback(15, Some(0))
+                    .unwrap()
+                    .read(&mut out)
+                    .unwrap(),
+                480
+            );
+            assert!((out[100] - 0.25).abs() < 0.002);
+            assert!(!project.feed(0, 48000, 1, &out));
+        }
+        fs::remove_file(moved.join("track-01.wav")).unwrap();
+        let project = Studio::open_project(&file).unwrap();
+        assert_eq!(project.cues(), cues);
+        assert!(!project.snapshot().restored.unwrap().audio);
+        assert!(project.playback(0, None).is_err());
+        assert!(!project.snapshot().error.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_without_audio_and_invalid_projects() {
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let (tracks, cues) = example();
+        save(&dir, Mode::Live, 100, &tracks, &cues).unwrap();
+        let file = dir.join(NAME);
+        let project = Studio::open_project(&file).unwrap();
+        assert_eq!(project.cues(), cues);
+        assert_eq!(project.text(true).trim(), "Привет");
+        assert!(project.snapshot().error.is_empty());
+        assert!(project.playback(0, None).is_err());
+        let json = fs::read_to_string(&file).unwrap();
+        for invalid in [
+            json.replace("\"track\":0", "\"track\":4"),
+            json.replace("\"version\":1", "\"version\":2"),
+            json.replace("\"start\":5", "\"start\":77"),
+            json.replace("\"language\":\"en\"", "\"language\":\"zz\""),
+            json.replace("\"audio\":false", "\"path\":\"dir\""),
+            "{".to_string(),
+        ] {
+            fs::write(&file, invalid).unwrap();
+            assert!(Studio::open_project(&file).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

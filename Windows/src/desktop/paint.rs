@@ -132,6 +132,8 @@ impl Colors {
             107..=112
             | 115
             | INPUT..=LAST_REMOVE
+            | PLAY..=RESET_QUERY
+            | FIND
             | HEADER..=RESULT
             | EMPTY
             | TYPED
@@ -210,7 +212,7 @@ pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
             dc,
             match id {
                 103 | 104 => p.mint,
-                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO => p.dim,
+                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO | MATCHES | FIND => p.dim,
                 ACTIVITY | CLOCK => WHITE,
                 MESSAGE => p.warning,
                 _ => p.ink,
@@ -280,6 +282,18 @@ impl Canvas {
                 RoundRect(self.0, x + v(a), y + v(b), x + v(c), y + v(d), v(4), v(4));
             };
             match id {
+                EXPAND if g.screen.expanded => {
+                    path(&[(-7, -2), (-2, -2), (-2, -7)]);
+                    path(&[(7, 2), (2, 2), (2, 7)]);
+                    path(&[(-7, -7), (-2, -2)]);
+                    path(&[(7, 7), (2, 2)]);
+                }
+                EXPAND => {
+                    path(&[(-7, -2), (-7, -7), (-2, -7)]);
+                    path(&[(7, 2), (7, 7), (2, 7)]);
+                    path(&[(-7, -7), (-2, -2)]);
+                    path(&[(7, 7), (2, 2)]);
+                }
                 RECORD => {
                     for (i, h) in [2, 5, 8, 4, 2].into_iter().enumerate() {
                         let a = i as i32 * 4 - 8;
@@ -390,7 +404,7 @@ pub fn background(hwnd: HWND) {
                     if focused { p.accent } else { p.line },
                 );
             }
-            RECORD | LIVE => {
+            RECORD | LIVE if !t.expanded => {
                 let signal = SIGNAL.get();
                 canvas.round(g.rect(x, 92, w, 99), v(16), PLUM, PLUM);
                 let color = if t.running && !signal.paused {
@@ -413,6 +427,19 @@ pub fn background(hwnd: HWND) {
         if t.page != DICTATION {
             card(g.result_y(), g.height - g.result_y() - 24);
             canvas.fill(g.rect(x + 1, g.result_y() + 46, w - 2, 1), p.line);
+            if t.expanded {
+                canvas.round(
+                    g.rect(x + 80, g.result_y() + 52, w - 310, 30),
+                    v(7),
+                    p.field,
+                    p.line,
+                );
+                canvas.fill(g.rect(x + 1, g.result_y() + 88, w - 2, 1), p.line);
+            }
+            if t.review {
+                let offset = if t.expanded { 130 } else { 88 };
+                canvas.fill(g.rect(x + 1, g.result_y() + offset, w - 2, 1), p.line);
+            }
         }
         EndPaint(hwnd, &ps);
     }
@@ -483,14 +510,48 @@ fn in_rail(id: i32) -> bool {
     (RECORD..=DICTATION).contains(&id) || id == 1 || id == 117
 }
 fn combo(id: i32) -> bool {
-    matches!(id, 108 | 110 | INPUT..=SECOND_APP)
+    matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO)
 }
 fn button(id: i32) -> bool {
     matches!(id,
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
-        | SOURCE_RU..=SWAP | CLEAR_TYPED
+        | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
     )
+}
+
+// Let the native trackbar own keyboard input, accessibility and hit testing.
+// Only replace its paint pass when Windows high contrast is off.
+fn draw_seek(hwnd: HWND, dc: HDC) {
+    let p = colors();
+    let g = layout::get();
+    let canvas = Canvas(dc);
+    let mut area = RECT::default();
+    let mut thumb = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut area);
+        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (&raw mut thumb) as isize);
+        canvas.fill(area, p.field);
+        let x = (thumb.left + thumb.right) / 2;
+        let y = (thumb.top + thumb.bottom) / 2;
+        let half = g.v(2);
+        let mut rail = RECT {
+            left: g.v(9),
+            top: y - half,
+            right: area.right - g.v(9),
+            bottom: y + half,
+        };
+        canvas.round(rail, half, p.line, p.line);
+        if x > rail.left {
+            rail.right = x;
+            canvas.round(rail, half, p.accent, p.accent);
+        }
+        let active = GetCapture() == hwnd || HOVER.get() == hwnd;
+        canvas.dot(x, y, g.v(if active { 7 } else { 6 }), p.accent);
+        if GetFocus() == hwnd {
+            DrawFocusRect(dc, &area);
+        }
+    }
 }
 
 fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
@@ -539,6 +600,11 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             }
             bounds.left += v(45);
             flags &= !DT_CENTER;
+        } else if id == EXPAND {
+            if hover || pressed {
+                canvas.round(area, v(6), p.selected, p.selected);
+            }
+            canvas.glyph(id, area.right / 2, area.bottom / 2, color);
         } else if is_combo {
             color = if enabled { p.ink } else { p.dim };
             let fill = if hover { p.rail } else { p.field };
@@ -692,15 +758,15 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             SetTextColor(dc, p.dim);
             DrawTextW(
                 dc,
-                wide("WAV, MP3, M4A, FLAC, OGG, Opus, WebM, AIFF").as_ptr(),
+                wide("WAV, MP3, M4A, FLAC, OGG, Opus, WebM, .dicktator").as_ptr(),
                 -1,
                 &mut detail,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-        } else if matches!(id, PROCESS | FOLDER | EXPORT | SWAP | 116 | 118) {
+        } else if matches!(id, PROCESS | PLAY | FOLDER | EXPORT | SWAP | 116 | 118) {
             let fill = if !enabled {
                 p.line
-            } else if id == PROCESS {
+            } else if matches!(id, PROCESS | PLAY) {
                 p.accent
             } else if hover || pressed {
                 p.selected
@@ -713,7 +779,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                 canvas.glyph(SWAP, v(19), area.bottom / 2, p.accent);
                 bounds.left += v(21);
             }
-            if id == PROCESS && enabled {
+            if matches!(id, PROCESS | PLAY) && enabled {
                 color = p.on_accent;
             }
             bounds.left += v(6);
@@ -726,7 +792,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
         if pressed {
             OffsetRect(&mut bounds, 0, 1);
         }
-        if len > 0 && id != PAUSE && !(CAP_PAUSE..=CAP_CLOSE).contains(&id) {
+        if len > 0 && !matches!(id, PAUSE | EXPAND | CAP_PAUSE..=CAP_CLOSE) {
             DrawTextW(dc, text.as_ptr(), -1, &mut bounds, flags);
         }
         if focused {
@@ -752,7 +818,11 @@ unsafe extern "system" fn native_control(
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
-                    draw_control(hwnd, dc, data as i32);
+                    if data as i32 == SEEK {
+                        draw_seek(hwnd, dc);
+                    } else {
+                        draw_control(hwnd, dc, data as i32);
+                    }
                     EndPaint(hwnd, &ps);
                     return 0;
                 }
@@ -858,6 +928,7 @@ impl Fonts {
                     | ACTIVITY
                     | REFRESH
                     | ADD
+                    | POSITION
                     | COPY_ORIGINAL..=CLEAR_RESULT
                     | REMOVE..=LAST_REMOVE
                     | GAIN..=MIX_INFO
@@ -871,11 +942,12 @@ impl Fonts {
                     | 303
                     | START
                     | PROCESS
+                    | PLAY
                     | FIRST_LANG..=LAST_LANG
                     | SOURCE_RU..=SOURCE_EN => 1,
                     _ => 0,
                 };
-                if button(id) || combo(id) {
+                if button(id) || combo(id) || id == SEEK {
                     SetWindowSubclass(child, Some(native_control), 1, id as usize);
                 }
                 SendMessageW(child, WM_SETFONT, fonts[index] as usize, 0);

@@ -81,6 +81,16 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 PostMessageW(hwnd, ACTION, w, l);
                 1
             }
+            WM_HSCROLL
+                if l != 0
+                    && GetDlgCtrlID(l as HWND) == SEEK
+                    && (w & 0xffff) as u32 == TB_ENDTRACK =>
+            {
+                // TBM_GETPOS is WM_USER. Read it directly to cover keyboard input too.
+                let fraction = SendMessageW(l as HWND, WM_USER, 0, 0).clamp(0, 10_000);
+                PostMessageW(hwnd, ACTION, SEEK as usize | ((fraction as usize) << 16), 0);
+                1
+            }
             WM_HOTKEY if w == super::CANCEL as usize => {
                 super::interrupt();
                 1
@@ -284,6 +294,10 @@ pub struct Ui {
 impl Ui {
     pub fn create() -> Option<Self> {
         unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            });
             let app = GetModuleHandleW(null_mut());
             let main = CreateDialogParamW(app, 100 as _, null_mut(), Some(dialog), 0);
             let overlay = CreateDialogParamW(app, 200 as _, null_mut(), Some(banner), 0);
@@ -297,6 +311,17 @@ impl Ui {
                 return None;
             }
             TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
+            SendDlgItemMessageW(main, SEEK, TBM_SETRANGEMAX, 0, 10_000);
+            SendDlgItemMessageW(main, SEEK, TBM_SETLINESIZE, 0, 100);
+            SendDlgItemMessageW(main, SEEK, TBM_SETPAGESIZE, 0, 500);
+            SendDlgItemMessageW(main, QUERY, EM_SETLIMITTEXT, 256, 0);
+            SendDlgItemMessageW(
+                main,
+                QUERY,
+                EM_SETCUEBANNER,
+                1,
+                w!("Найти в тексте и переводе") as isize,
+            );
             WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
             DragAcceptFiles(main, 1);
             let mut ui = Self {
@@ -329,6 +354,8 @@ impl Ui {
                 (TEXT, "Перевод"),
                 (DICTATION, "Диктовка"),
                 (TITLE, "Запись"),
+                (FIND, "Поиск"),
+                (RESET_QUERY, "Сбросить"),
                 (
                     SUBTITLE,
                     "Для каждого источника создаётся отдельная дорожка WAV.",
@@ -448,6 +475,21 @@ impl Ui {
         label(self.main, 104, text);
     }
 
+    pub fn position(&self, position: u64, duration: u64) {
+        use super::project::timestamp;
+        let text = format!("{} / {}", timestamp(position), timestamp(duration));
+        if self.read(POSITION) != text {
+            self.title(POSITION, &text);
+        }
+        unsafe {
+            let slider = GetDlgItem(self.main, SEEK);
+            let fraction = (position.saturating_mul(10_000) / duration.max(1)) as isize;
+            if GetCapture() != slider && SendMessageW(slider, WM_USER, 0, 0) != fraction {
+                SendMessageW(slider, TBM_SETPOS, 1, fraction);
+            }
+        }
+    }
+
     pub fn choices(&self, id: i32, items: &[&str]) {
         unsafe {
             SendDlgItemMessageW(self.main, id, CB_RESETCONTENT, 0, 0);
@@ -562,7 +604,15 @@ impl Ui {
         }
     }
 
-    pub fn result(&self, text: &Transcript, tail: bool) {
+    pub fn focus_query(&self) {
+        unsafe {
+            let field = GetDlgItem(self.main, QUERY);
+            SetFocus(field);
+            SendMessageW(field, EM_SETSEL, 0, -1);
+        }
+    }
+
+    pub fn result(&self, text: &Transcript, tail: bool, interactive: bool) {
         unsafe {
             let edit = GetDlgItem(self.main, RESULT);
             let mut start = 0u32;
@@ -576,7 +626,7 @@ impl Ui {
             let scroll = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
             let selecting = GetFocus() == edit && start != end;
             SendMessageW(edit, WM_SETREDRAW, 0, 0);
-            if !self.rich || !text.stream(edit) {
+            if !self.rich || !text.stream(edit, interactive) {
                 self.title(RESULT, &text.plain.replace('\n', "\r\n"));
             }
             if selecting {

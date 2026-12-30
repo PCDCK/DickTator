@@ -73,6 +73,27 @@ fn main() {
             imported.text(true).trim()
         );
         assert!(imported.text(false).to_lowercase().contains("привет"));
+        let mut data = [0.; 4096];
+        for start in [0, imported.snapshot().duration_ms / 2] {
+            let mut player = imported.playback(start, None).unwrap();
+            let mut frames = 0;
+            let mut peak = 0f32;
+            loop {
+                let n = player.read(&mut data).unwrap();
+                if n == 0 {
+                    break;
+                }
+                frames += n;
+                peak = data.iter().fold(peak, |prev, v| prev.max(v.abs()));
+            }
+            assert!(peak > 0.01 && peak <= 1.);
+            let expected = imported.snapshot().duration_ms - start;
+            println!(
+                "Review {start} ms · {} ms decoded · expected {expected}",
+                frames / 48
+            );
+            assert!((frames as u64 / 48).abs_diff(expected) < 100);
+        }
         return;
     }
     let mut russian = load(&folder.join("ru.pcm"));
@@ -104,9 +125,40 @@ fn main() {
     wait(&record);
     assert!(draft, "no live translation");
     let state = record.snapshot();
+    let mut mixed = record.playback(250, None).unwrap();
+    let mut a = record.playback(250, Some(0)).unwrap();
+    let mut b = record.playback(250, Some(1)).unwrap();
+    assert!(record.playback(250, Some(2)).is_err());
+    let mut buffers = [[0.; 4096]; 3];
+    loop {
+        let count = mixed.read(&mut buffers[0]).unwrap();
+        assert_eq!(count, a.read(&mut buffers[1]).unwrap());
+        assert_eq!(count, b.read(&mut buffers[2]).unwrap());
+        if count == 0 {
+            break;
+        }
+        for i in 0..count * 2 {
+            assert_eq!(buffers[0][i], (buffers[1][i] + buffers[2][i]) * 0.5);
+        }
+    }
     assert!(state.meters.iter().all(|m| m.active));
     assert!(!record.feed(0, 16000, 1, &[1.; 800]));
     let dir = state.folder.unwrap();
+    let reopened = Studio::open_project(&dir.join("session.dicktator")).unwrap();
+    assert_eq!(reopened.cues(), record.cues());
+    assert_eq!(reopened.snapshot().duration_ms, state.duration_ms);
+    assert_eq!(reopened.snapshot().restored.unwrap().tracks.len(), 2);
+    let mut restored = reopened.playback(250, Some(1)).unwrap();
+    assert_eq!(restored.read(&mut buffers[0]).unwrap(), 2048);
+    assert_eq!(
+        record
+            .playback(250, Some(1))
+            .unwrap()
+            .read(&mut buffers[1])
+            .unwrap(),
+        2048
+    );
+    assert_eq!(buffers[0], buffers[1]);
     println!(
         "Captured {} ms and {} cues in {}",
         state.duration_ms,
@@ -175,6 +227,7 @@ fn main() {
     live.stop();
     wait(&live);
     assert!(live.snapshot().folder.is_none());
+    assert!(live.playback(0, None).is_err());
     println!(
         "OK · pause, stereo, simultaneous speech, translation, live privacy, reimport and export"
     );

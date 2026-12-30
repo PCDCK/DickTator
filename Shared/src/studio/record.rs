@@ -175,6 +175,7 @@ pub(super) fn collect(
     for src in sources.iter().flatten() {
         duration = duration.max(src.duration());
     }
+    control.lock().view.duration_ms = duration.as_millis() as u64;
     for (i, src) in sources.into_iter().enumerate() {
         // Keep the same timeline even if a selected app never played any sound.
         let mut src = match src {

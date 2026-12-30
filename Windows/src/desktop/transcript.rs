@@ -1,9 +1,18 @@
 //! Selectable, accessible transcript. Keep a plain version for comparison
 //! and as a fallback on systems without the native Rich Edit control.
-use super::{layout::RESULT, paint::transcript_colors, project::timestamp};
+use super::{
+    layout::{self, CUE, RESULT},
+    paint::transcript_colors,
+    project::timestamp,
+    ui::ACTION,
+};
 use dicktator_core::studio::{Cue, Meter, Mode, Track};
 use std::{fmt::Write, ptr, sync::OnceLock};
 use windows::Win32::UI::Controls::RichEdit::*;
+use windows_sys::Win32::UI::{
+    Controls::EM_GETSEL,
+    Shell::{DefSubclassProc, SetWindowSubclass},
+};
 use windows_sys::{
     Win32::{Foundation::HWND, System::LibraryLoader::*, UI::WindowsAndMessaging::*},
     core::w,
@@ -24,6 +33,8 @@ enum Part {
 pub struct Transcript {
     pub plain: String,
     parts: Vec<(Part, usize)>,
+    markers: Vec<(u32, u64)>,
+    units: u32,
 }
 
 impl Transcript {
@@ -53,11 +64,24 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.plain.clear();
         self.parts.clear();
+        self.markers.clear();
+        self.units = 0;
+    }
+    pub fn timestamp_at(&self, offset: u32) -> Option<u64> {
+        let end = self.markers.partition_point(|&(pos, _)| pos <= offset);
+        let &(pos, time) = self.markers.get(end.checked_sub(1)?)?;
+        (offset - pos <= 8).then_some(time)
     }
 
     fn push(&mut self, part: Part, text: &str) {
         self.plain.push_str(text);
         self.parts.push((part, self.plain.len()));
+        // Rich Edit counts a paragraph separator as one UTF-16 unit.
+        self.units += if matches!(part, Part::Break) {
+            1
+        } else {
+            text.encode_utf16().count() as u32
+        };
     }
 
     fn line(
@@ -70,6 +94,9 @@ impl Transcript {
     ) {
         if !self.plain.is_empty() {
             self.push(Part::Break, "\n\n");
+        }
+        if let Some(ms) = start {
+            self.markers.push((self.units, ms));
         }
         let time = start.map(timestamp).unwrap_or_else(|| "•••".into());
         self.push(Part::Time, &format!("{time}\t"));
@@ -89,10 +116,8 @@ impl Transcript {
         }
     }
 
-    fn rtf(&self, colors: [u32; 5]) -> String {
-        let mut out = String::from(
-            r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Segoe UI;}{\f1 Consolas;}}{\colortbl ;",
-        );
+    fn rtf(&self, colors: [u32; 5], interactive: bool) -> String {
+        let mut out = String::from(r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Segoe UI;}}{\colortbl ;");
         for value in &colors[1..] {
             let [r, g, b, _] = value.to_le_bytes();
             let _ = write!(out, r"\red{r}\green{g}\blue{b};");
@@ -103,7 +128,8 @@ impl Transcript {
             let text = &self.plain[index..end];
             index = end;
             out.push_str(match part {
-                Part::Time => r"\pard\li1110\fi-1110\tx1110\sa145\f1\fs17\b0\cf2 ",
+                Part::Time if interactive => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf3 ",
+                Part::Time => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf2 ",
                 Part::Speaker => r"\f0\fs18\b\cf3 ",
                 Part::Original => r"\f0\fs22\b0\cf1 ",
                 Part::Draft => r"\f0\fs22\b0\cf2 ",
@@ -129,8 +155,8 @@ impl Transcript {
         out
     }
 
-    pub fn stream(&self, control: HWND) -> bool {
-        let input = self.rtf(transcript_colors());
+    pub fn stream(&self, control: HWND, interactive: bool) -> bool {
+        let input = self.rtf(transcript_colors(), interactive);
         let mut cursor = input.as_bytes();
         let mut stream = EDITSTREAM {
             dwCookie: (&raw mut cursor) as usize,
@@ -184,6 +210,40 @@ unsafe extern "system" fn read(cookie: usize, dst: *mut u8, length: i32, copied:
     0
 }
 
+unsafe extern "system" fn click_time(
+    edit: HWND,
+    msg: u32,
+    w: usize,
+    l: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    unsafe {
+        let ret = DefSubclassProc(edit, msg, w, l);
+        if msg == WM_LBUTTONUP
+            && layout::get().screen.review
+            && (0..layout::get().v(62)).contains(&(l as i16 as i32))
+        {
+            let (mut from, mut to) = (0u32, 0u32);
+            SendMessageW(
+                edit,
+                EM_GETSEL,
+                (&raw mut from) as usize,
+                (&raw mut to) as isize,
+            );
+            if from == to {
+                PostMessageW(
+                    GetParent(edit),
+                    ACTION,
+                    CUE as usize | ((from as usize) << 16),
+                    0,
+                );
+            }
+        }
+        ret
+    }
+}
+
 pub fn install(parent: HWND) -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
     // Keep the library loaded for the lifetime of its registered window class.
@@ -227,6 +287,7 @@ pub fn install(parent: HWND) -> bool {
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
         );
         DestroyWindow(previous);
+        SetWindowSubclass(edit, Some(click_time), 1, 0);
         SendMessageW(edit, EM_AUTOURLDETECT, 0, 0);
         SendMessageW(edit, EM_SETUNDOLIMIT, 0, 0);
         SendMessageW(edit, EM_EXLIMITTEXT, 0, i32::MAX as isize);
@@ -244,6 +305,20 @@ pub fn style(parent: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_indices_match_rich_edit_utf16_and_paragraphs() {
+        let mut t = Transcript::default();
+        t.line(&[], 0, Some(555), "🙂 да", "yes");
+        t.line(&[], 0, Some(8900), "ok", "ок");
+        assert_eq!(t.timestamp_at(0), Some(555));
+        assert_eq!(t.timestamp_at(9), None);
+        let offset = "00:00:00\t🙂 да\nyes\n".encode_utf16().count() as u32;
+        assert_eq!(t.timestamp_at(offset), Some(8900));
+        assert_eq!(t.timestamp_at(offset + 7), Some(8900));
+        t.clear();
+        assert_eq!(t.timestamp_at(offset), None);
+    }
 
     #[test]
     fn escapes_entire_input_including_backslashes_and_surrogates() {

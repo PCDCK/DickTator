@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commctrl.h>
 1 RT_MANIFEST "app.manifest"
 1 ICON "DickTator.ico"
 
@@ -105,7 +106,16 @@ BEGIN
     PRESS(451)
     PRESS(452)
     PRESS(453)
+    PRESS(446)
     PRESS(454)
+    LABEL(458)
+    CONTROL "", 447, "Edit", ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
+    LABEL(448)
+    PRESS(449)
+    PRESS(441)
+    LABEL(443)
+    CONTROL "", 442, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
+    CHOICE(444)
     CONTROL "", 455, "Edit", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
     CTEXT "", 457, 0, 0, 1, 1, SS_CENTERIMAGE | SS_NOPREFIX
 

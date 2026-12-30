@@ -4,6 +4,7 @@ mod files;
 mod layout;
 mod loopback;
 mod paint;
+mod playback;
 mod project;
 mod session;
 mod settings;
@@ -41,6 +42,7 @@ thread_local! {
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
     static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+    static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
 }
 
 fn interrupt() {
@@ -54,6 +56,11 @@ fn interrupt() {
 fn suspend() {
     interrupt();
     SUSPENDED.set(true);
+    PLAYBACK_STOP.with_borrow(|flag| {
+        if let Some(stop) = flag {
+            stop.store(true, Ordering::Release);
+        }
+    });
     CAPTURE_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
             stop.store(true, Ordering::Release);
@@ -261,6 +268,7 @@ impl App {
         {
             return;
         }
+        self.studio.stop_playback(&self.ui);
         let key = KEYS[self.prefs.key].1;
         let language = self.prefs.language;
         let Some(recording) =
@@ -446,6 +454,7 @@ impl App {
             IDCANCEL if matches!(self.phase, Phase::Active(_)) => self.reset(),
             _ if matches!(self.phase, Phase::Active(_)) => {}
             IDOK | IDCANCEL => {
+                self.studio.stop_playback(&self.ui);
                 if self.tray {
                     unsafe {
                         ShowWindow(self.ui.main, SW_HIDE);
@@ -516,8 +525,18 @@ impl App {
             && !matches!(self.phase, Phase::Active(_))
             && !self.quitting
             && unsafe { IsChild(self.ui.main, msg.hwnd) } != 0
-            && down(VK_CONTROL)
         {
+            if msg.wParam == VK_ESCAPE as usize && layout::get().screen.expanded {
+                self.action(layout::EXPAND, 0);
+                return true;
+            }
+            if !down(VK_CONTROL) {
+                return false;
+            }
+            if msg.wParam == 0x46 && self.studio.page != DICTATION {
+                self.action(layout::FIND, 0);
+                return true;
+            }
             if (0x31..=0x35).contains(&msg.wParam) {
                 self.action(RECORD + (msg.wParam - 0x31) as i32, 0);
                 return true;
@@ -533,7 +552,12 @@ impl App {
                 );
                 return true;
             }
-            if msg.wParam == 0x41 && unsafe { GetDlgCtrlID(msg.hwnd) } == TYPED {
+            if msg.wParam == 0x41
+                && matches!(
+                    unsafe { GetDlgCtrlID(msg.hwnd) },
+                    TYPED | layout::QUERY | layout::RESULT
+                )
+            {
                 unsafe {
                     SendMessageW(msg.hwnd, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
                 }

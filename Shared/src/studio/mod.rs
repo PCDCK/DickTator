@@ -1,12 +1,17 @@
 //! One bounded, local session. Platform audio adapters own their capture
 //! objects. The writer owns WAV handles, the speech worker owns all ML state.
+mod archive;
 mod audio;
 #[cfg(feature = "c-api")]
 mod bridge;
 mod document;
 mod export;
+mod playback;
 mod record;
 mod speech;
+
+pub use archive::{Restored, is_project};
+pub use playback::Playback;
 
 use crate::{Files, LANGUAGES, Models};
 use serde::{Deserialize, Serialize};
@@ -43,10 +48,22 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Track {
     pub name: String,
     pub language: String,
+}
+
+impl Track {
+    fn validate(&self) -> Result<()> {
+        if !LANGUAGES.contains(&self.language.as_str()) {
+            return Err("Выбери язык речи");
+        }
+        if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err("Проверь название источника");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -69,12 +86,7 @@ impl Config {
             return Err("Выбери источник звука");
         }
         for track in &self.tracks {
-            if !LANGUAGES.contains(&track.language.as_str()) {
-                return Err("Выбери язык речи");
-            }
-            if track.name.trim().is_empty() || track.name.chars().any(char::is_control) {
-                return Err("Проверь название источника");
-            }
+            track.validate()?;
         }
         match self.mode {
             Mode::Record if self.output.as_deref().is_none_or(|p| !p.is_absolute()) => {
@@ -136,13 +148,29 @@ pub struct Assets {
     pub translations: PathBuf,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Cue {
     pub track: usize,
     pub start: u64,
     pub end: u64,
     pub original: String,
     pub translated: String,
+}
+
+// Search both sides of a phrase. The timestamp and track always refer back
+// to the original recording, even when the other phrases are hidden.
+fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
+    let normalize = |value: &str| value.to_lowercase().replace('ё', "е");
+    let query = normalize(query.trim());
+    if query.is_empty() {
+        return cues.to_vec();
+    }
+    cues.iter()
+        .filter(|cue| {
+            normalize(&cue.original).contains(&query) || normalize(&cue.translated).contains(&query)
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -165,6 +193,8 @@ pub struct Snapshot {
     pub recent: Vec<Cue>,
     pub count: usize,
     pub folder: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<Restored>,
     pub error: String,
 }
 
@@ -230,6 +260,7 @@ pub struct Studio {
     mode: Mode,
     tracks: Vec<Track>,
     gain: Vec<AtomicU16>,
+    input: Option<PathBuf>,
 }
 
 fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
@@ -246,6 +277,11 @@ fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
 impl Studio {
     pub fn start(config: Config, assets: Assets) -> Result<Self> {
         config.validate()?;
+        if config.mode == Mode::File
+            && let Some(file) = config.input.as_deref().filter(|p| is_project(p))
+        {
+            return Self::open_project(file);
+        }
         let state = State {
             view: Snapshot {
                 loading: true,
@@ -264,6 +300,7 @@ impl Studio {
         });
         let (tx, rx) = mpsc::sync_channel(512);
         let mode = config.mode;
+        let input = config.input.clone();
         let tracks = config.tracks.clone();
         let worker = control.clone();
         thread::Builder::new()
@@ -284,8 +321,9 @@ impl Studio {
                 {
                     // A slow destination must not block status polls or the stop button.
                     let cues = state.cues.clone();
+                    let duration_ms = state.view.duration_ms;
                     drop(state);
-                    let result = export::save(&dir, mode, &config.tracks, &cues);
+                    let result = export::save(&dir, mode, &config.tracks, &cues, duration_ms);
                     state = worker.lock();
                     if let Err(error) = result {
                         state.view.error = error.into();
@@ -306,6 +344,7 @@ impl Studio {
             mode,
             gain: tracks.iter().map(|_| AtomicU16::new(100)).collect(),
             tracks,
+            input,
         })
     }
 
@@ -384,7 +423,7 @@ impl Studio {
         let clock = self.control.time();
         view.finishing = self.stopping() && !view.done;
         if self.mode.streams() {
-            view.duration_ms = clock.duration().as_millis() as u64;
+            view.duration_ms = view.duration_ms.max(clock.duration().as_millis() as u64);
             view.paused = clock.start.is_none() && !self.stopping();
         }
         view
@@ -406,12 +445,16 @@ impl Studio {
     pub fn cues(&self) -> Vec<Cue> {
         self.control.lock().cues.clone()
     }
+    pub fn cues_matching(&self, query: &str) -> Vec<Cue> {
+        filtered(&self.control.lock().cues, query)
+    }
     pub fn export(&self, parent: &Path) -> Result<PathBuf> {
         let state = self.control.lock();
         if !state.view.done || state.cues.is_empty() {
             return Err("Нет готового текста");
         }
         let cues = state.cues.clone();
+        let duration_ms = state.view.duration_ms;
         drop(state);
         let folder = export::create_folder(parent)?;
         let mode = if self.mode == Mode::Record {
@@ -419,7 +462,7 @@ impl Studio {
         } else {
             self.mode
         };
-        export::save(&folder, mode, &self.tracks, &cues)?;
+        export::save(&folder, mode, &self.tracks, &cues, duration_ms)?;
         if self.mode != Mode::Record {
             self.control.lock().view.folder = Some(folder.clone());
         }
@@ -435,6 +478,31 @@ impl Drop for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_keeps_original_timeline_and_accepts_both_languages() {
+        let cues = [
+            Cue {
+                track: 0,
+                start: 500,
+                end: 1_900,
+                original: "Как дела?".into(),
+                translated: "How are you?".into(),
+            },
+            Cue {
+                track: 1,
+                start: 8_000,
+                end: 11_000,
+                original: "Everything is fine.".into(),
+                translated: "Всё хорошо.".into(),
+            },
+        ];
+        assert_eq!(filtered(&cues, "  "), cues);
+        for query in ["все", " ВСЁ ", "thing IS"] {
+            assert_eq!(filtered(&cues, query), cues[1..]);
+        }
+        assert!(filtered(&cues, "missing").is_empty());
+    }
 
     #[test]
     fn mix_preserves_frame_count_and_clamps_boosted_audio() {

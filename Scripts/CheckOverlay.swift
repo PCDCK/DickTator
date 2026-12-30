@@ -209,6 +209,38 @@ import SwiftUI
     precondition(files.file != nil && files.error.isEmpty)
     files.suspend()
     precondition(files.file == nil)
+    let fromWindows = ProcessInfo.processInfo.environment["DICKTATOR_TEST_PROJECT"]
+    let manifest = temp.appendingPathComponent("session.dicktator")
+    let synthetic = """
+    {"version":1,"audio":false,"duration_ms":4100,"tracks":[
+      {"name":"Микрофон","language":"ru"},{"name":"Player","language":"en"}],
+      "cues":[{"track":0,"start":40,"end":650,"original":"Привет","translated":"Hello"},
+              {"track":1,"start":2000,"end":3800,"original":"Good weather","translated":"Хорошая погода"}]}
+    """
+    try synthetic.write(to: manifest, atomically: true, encoding: .utf8)
+    files.selectAudio(fromWindows.map { URL(fileURLWithPath: $0) } ?? manifest)
+    precondition(files.isProject)
+    files.start()
+    let deadline = Date().addingTimeInterval(10)
+    while files.running && Date() < deadline { wait(0.05) }
+    precondition(files.expanded && files.tracks.count == 2 && files.error.isEmpty, files.error)
+    precondition(files.reviewable == (fromWindows != nil))
+    let total = files.history.count
+    files.query = "Неверное слово"
+    files.query = "WeAtHeR"
+    while files.matches == nil && Date() < deadline { wait(0.05) }
+    precondition(files.matches?.count == 1 && files.history.count == total)
+    let cue = files.matches![0]
+    if fromWindows != nil {
+      files.isolate(cue.track)
+      files.seek(cue.start)
+      precondition(files.solo == cue.track && files.positionMs == cue.start)
+    }
+    files.query = "погод"
+    files.suspend()
+    wait(0.25)
+    precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
+    print("Portable project, search, selection and suspend OK · \(total) phrases")
     let mic = StudioSource.microphone("")
     precondition((try? StudioSource.validate([mic, mic])) == nil)
     precondition((try? StudioSource.validate([.system, .system])) == nil)
@@ -273,6 +305,19 @@ import SwiftUI
     try render(view, theme + "-studio-small", small.width, small.height)
     job.running = false
     job.error = ""
+    job.snapshot.done = true
+    job.snapshot.folder = "/tmp/studio-test"
+    job.history = job.snapshot.recent
+    try render(view, theme + "-studio-review", small.width, small.height)
+    job.seek(2310)
+    job.isolate(1)
+    precondition(job.positionMs == 2310 && !job.playing && job.solo == 1)
+    job.expand()
+    precondition(job.expanded)
+    try render(view, theme + "-studio-search", small.width, small.height)
+    job.clear()
+    precondition(!job.expanded && job.query.isEmpty && job.matches == nil)
+    precondition(!job.reviewable && job.positionMs == 0 && job.solo == -1)
     for page in [StudioPage.live, .file, .text, .dictation] {
       workspace.page = page
       if page == .text {

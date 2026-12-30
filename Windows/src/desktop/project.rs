@@ -1,5 +1,5 @@
 use super::{
-    audio::Source, files, layout::*, paint::Signal, session::Session, settings,
+    audio::Source, files, layout::*, paint::Signal, playback::Player, session::Session, settings,
     transcript::Transcript,
 };
 use crate::recognition::{LANGUAGES, suffix};
@@ -8,9 +8,18 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 
 type Saved = Result<PathBuf, &'static str>;
+
+#[derive(Default)]
+pub struct Search {
+    pub expanded: bool,
+    pub query: String,
+    pub matches: Option<usize>,
+    pub pending: Option<Instant>,
+}
 
 pub struct Project {
     pub mode: Mode,
@@ -18,6 +27,10 @@ pub struct Project {
     pub languages: [usize; 3],
     pub gain: [u16; 3],
     pub muted: [bool; 3],
+    pub player: Option<Player>,
+    pub position: u64,
+    pub solo: Option<usize>,
+    pub playback_error: String,
     pub three: bool,
     pub translate: bool,
     pub floating: bool,
@@ -31,6 +44,7 @@ pub struct Project {
     pub notice: String,
     pub signal: Signal,
     pub result: Transcript,
+    pub search: Search,
     pub copied: Option<bool>,
     pub save: Option<Receiver<Saved>>,
     discard: bool,
@@ -74,6 +88,10 @@ impl Project {
             languages,
             gain: [100; 3],
             muted: [false; 3],
+            player: None,
+            position: 0,
+            solo: None,
+            playback_error: String::new(),
             three: false,
             translate,
             floating: mode == Mode::Live,
@@ -87,6 +105,7 @@ impl Project {
             notice: String::new(),
             signal: Signal::default(),
             result: Transcript::default(),
+            search: Search::default(),
             copied: None,
             save: None,
             discard: false,
@@ -95,6 +114,79 @@ impl Project {
 
     pub fn busy(&self) -> bool {
         self.running || self.save.is_some()
+    }
+    pub fn archive(&self) -> bool {
+        self.mode == Mode::File
+            && self
+                .file
+                .as_deref()
+                .is_some_and(dicktator_core::studio::is_project)
+    }
+    pub fn file_label(&self) -> Option<&str> {
+        let path = self.file.as_deref()?;
+        let name = path.file_name()?.to_str()?;
+        if name.eq_ignore_ascii_case("session.dicktator")
+            && let Some(parent) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        {
+            return Some(parent);
+        }
+        Some(name)
+    }
+    pub fn reviewable(&self) -> bool {
+        self.state.done
+            && !self.running
+            && self.state.duration_ms > 0
+            && self.state.restored.as_ref().is_none_or(|info| info.audio)
+            && (self.mode == Mode::File
+                || (self.mode == Mode::Record && self.state.folder.is_some()))
+    }
+    pub fn pause_playback(&mut self) {
+        if let Some(player) = self.player.take() {
+            self.position = player.position().min(self.state.duration_ms);
+            super::PLAYBACK_STOP.replace(None);
+        }
+    }
+    pub fn seek(&mut self, position: u64, play: bool) {
+        self.pause_playback();
+        if !self.reviewable() {
+            return;
+        }
+        self.position = position.min(self.state.duration_ms);
+        self.playback_error.clear();
+        if !play {
+            return;
+        }
+        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) else {
+            return;
+        };
+        if self.position == self.state.duration_ms {
+            self.position = 0;
+        }
+        match Player::start(studio, self.position, self.solo) {
+            Ok(player) => {
+                super::PLAYBACK_STOP.replace(Some(player.stop.clone()));
+                self.player = Some(player);
+            }
+            Err(message) => self.playback_error = message.into(),
+        }
+    }
+    pub fn poll_player(&mut self) -> bool {
+        let Some(player) = self.player.as_ref() else {
+            return false;
+        };
+        self.position = player.position().min(self.state.duration_ms);
+        let Some(result) = player.finished() else {
+            return false;
+        };
+        self.pause_playback();
+        match result {
+            Ok(()) => self.position = 0,
+            Err(error) => self.playback_error = error.into(),
+        }
+        true
     }
     pub fn capturing(&self) -> bool {
         self.running
@@ -120,6 +212,24 @@ impl Project {
     pub fn translated(&self) -> bool {
         self.state.recent.iter().any(|c| !c.translated.is_empty())
     }
+    pub fn search(&mut self, query: String) {
+        if query == self.search.query {
+            return;
+        }
+        self.search.query = query;
+        self.search.pending = Some(Instant::now() + Duration::from_millis(110));
+        if self.search.query.is_empty() {
+            self.filter();
+        }
+    }
+    pub fn filter(&mut self) {
+        self.search.pending = None;
+        if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) {
+            let cues = studio.cues_matching(&self.search.query);
+            self.search.matches = (!self.search.query.trim().is_empty()).then_some(cues.len());
+            self.result = Transcript::from_cues(self.mode, &self.tracks, &cues, &[]);
+        }
+    }
     pub fn status(&self) -> &'static str {
         if self.stopping || self.state.finishing {
             return "Завершаю…";
@@ -139,6 +249,7 @@ impl Project {
             return match self.mode {
                 Mode::Record => "Идёт запись",
                 Mode::Live => "Слушаю",
+                Mode::File if self.archive() => "Открываю…",
                 Mode::File => "Распознаю…",
                 Mode::Text => "Перевожу…",
             };
@@ -172,8 +283,12 @@ impl Project {
             copy: self.state.count > 0,
             translation: self.translated(),
             export: !self.running && (self.state.count > 0 || self.state.folder.is_some()),
+            review: self.reviewable(),
+            expanded: self.search.expanded,
+            archive: self.archive(),
+            multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
-            message: !self.notice.is_empty(),
+            message: !self.notice.is_empty() || !self.playback_error.is_empty(),
         }
     }
 
@@ -277,6 +392,8 @@ impl Project {
         }
     }
     pub fn suspend(&mut self) {
+        self.pause_playback();
+        self.search = Search::default();
         self.file = None;
         if self.busy() {
             self.discard = true;
@@ -290,7 +407,12 @@ impl Project {
         if self.busy() {
             return;
         }
+        self.pause_playback();
+        self.position = 0;
+        self.solo = None;
+        self.playback_error.clear();
         self.session = None;
+        self.search = Search::default();
         self.stopping = false;
         self.state = Snapshot::default();
         self.signal = Signal::default();
@@ -391,6 +513,10 @@ impl Project {
             if self.discard {
                 self.clear();
                 return;
+            }
+            if let Some(info) = &state.restored {
+                self.tracks.clone_from(&info.tracks);
+                self.search.expanded = state.count > 0;
             }
             self.result = Transcript::from_cues(self.mode, &self.tracks, &studio.cues(), &[]);
             if !state.error.is_empty() {

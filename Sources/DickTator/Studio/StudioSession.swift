@@ -30,7 +30,7 @@ struct StudioError: LocalizedError {
   init(_ reason: String) { errorDescription = reason }
 }
 
-struct StudioTrack: Encodable {
+struct StudioTrack: Codable, Equatable {
   let name: String
   let language: String
 }
@@ -45,6 +45,10 @@ struct StudioConfig: Encodable {
 }
 
 struct StudioSnapshot: Decodable, Equatable {
+  struct Restored: Decodable, Equatable {
+    let audio: Bool
+    let tracks: [StudioTrack]
+  }
   struct Meter: Decodable, Equatable {
     var level = 0
     var active = false
@@ -65,6 +69,7 @@ struct StudioSnapshot: Decodable, Equatable {
   var recent: [Cue] = []
   var count = 0
   var folder: String?
+  var restored: Restored?
   var error = ""
 
   static func timestamp(_ ms: Int) -> String {
@@ -105,8 +110,8 @@ final class StudioSession: @unchecked Sendable {
   }
 
   func text(translated: Bool) -> String { Self.take(studio_text(handle, translated)) }
-  func cues() throws -> [StudioSnapshot.Cue] {
-    let json = Self.take(studio_cues(handle))
+  func cues(matching query: String = "") throws -> [StudioSnapshot.Cue] {
+    let json = Self.take(studio_cues(handle, query))
     return try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
   }
 
@@ -116,6 +121,29 @@ final class StudioSession: @unchecked Sendable {
 
   func pause(_ paused: Bool) { studio_pause(handle, paused) }
   func gain(_ percent: UInt16, track: Int) -> Bool { studio_set_gain(handle, track, percent) }
+  func playback(at ms: Int, track: Int) throws -> StudioPlayer {
+    var error: UnsafeMutablePointer<CChar>?
+    guard ms >= 0, let index = Int32(exactly: track),
+      let reader = studio_player_new(handle, UInt64(ms), index, &error) else {
+      let message = Self.take(error)
+      throw StudioError(message.isEmpty ? "Не удалось открыть запись." : message)
+    }
+    return StudioPlayer(reader)
+  }
   func stop() { studio_stop(handle, nil) }
   func fail(_ reason: String) { studio_stop(handle, reason) }
+}
+
+// One worker owns this reader. Counts *frames* of stereo, unlike feed()
+// which receives the total number of interleaved samples.
+final class StudioPlayer {
+  private let handle: OpaquePointer
+  fileprivate init(_ handle: OpaquePointer) { self.handle = handle }
+  deinit { studio_player_free(handle) }
+  func read(into samples: inout [Float]) throws -> Int {
+    let count = samples.count
+    let frames = studio_player_read(handle, &samples, count)
+    guard frames >= 0 else { throw StudioError("Не удалось прочитать запись.") }
+    return Int(frames)
+  }
 }

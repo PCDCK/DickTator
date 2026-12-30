@@ -1,6 +1,6 @@
 //! Shared ownership stays in Swift. Multiple audio queues may call feed on
 //! the same handle. The Rust handle's public API requires shared access only.
-use super::{Assets, Config, SpeechModel, Studio};
+use super::{Assets, Config, Playback, SpeechModel, Studio};
 use std::{
     ffi::{CStr, CString, c_char},
     path::Path,
@@ -80,11 +80,14 @@ unsafe extern "C" fn studio_snapshot(handle: *const Studio) -> *mut c_char {
     serde_json::to_vec(&s.snapshot()).map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn studio_cues(handle: *const Studio) -> *mut c_char {
+unsafe extern "C" fn studio_cues(handle: *const Studio, query: *const c_char) -> *mut c_char {
     let Some(s) = (unsafe { handle.as_ref() }) else {
         return ptr::null_mut();
     };
-    serde_json::to_vec(&s.cues()).map_or(ptr::null_mut(), owned)
+    let Some(query) = (unsafe { utf8(query) }) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(&s.cues_matching(query)).map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_text(handle: *const Studio, translated: bool) -> *mut c_char {
@@ -102,6 +105,53 @@ unsafe extern "C" fn studio_export(handle: *const Studio, folder: *const c_char)
         .err()
         .map_or(ptr::null_mut(), owned)
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_player_new(
+    handle: *const Studio,
+    start_ms: u64,
+    track: i32,
+    error: *mut *mut c_char,
+) -> *mut Playback {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let track = if track == -1 {
+        None
+    } else {
+        Some(track as usize)
+    };
+    match studio.playback(start_ms, track) {
+        Ok(player) => Box::into_raw(Box::new(player)),
+        Err(e) => {
+            if let Some(out) = unsafe { error.as_mut() } {
+                *out = owned(e);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_player_read(
+    player: *mut Playback,
+    buffer: *mut f32,
+    samples: usize,
+) -> i32 {
+    if player.is_null() || buffer.is_null() || samples > 65536 {
+        return -1;
+    }
+    // SAFETY: the playback queue is the sole owner and supplies samples
+    // writable floats. The player retains no pointer into Swift memory.
+    unsafe { (*player).read(slice::from_raw_parts_mut(buffer, samples)) }.map_or(-1, |n| n as i32)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_player_free(player: *mut Playback) {
+    if !player.is_null() {
+        drop(unsafe { Box::from_raw(player) });
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_set_gain(handle: *const Studio, track: usize, percent: u16) -> bool {
     unsafe { handle.as_ref() }.is_some_and(|s| s.set_gain(track, percent))

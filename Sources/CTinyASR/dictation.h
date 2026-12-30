@@ -19,7 +19,7 @@ studio_handle *studio_start(const char *config, const char *resources, char **er
 bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,
                  const float *pcm, size_t count);
 char *studio_snapshot(const studio_handle *);
-char *studio_cues(const studio_handle *);
+char *studio_cues(const studio_handle *, const char *query);
 char *studio_text(const studio_handle *, bool translated);
 char *studio_export(const studio_handle *, const char *folder);
 bool studio_set_gain(const studio_handle *, size_t track, uint16_t percent);
@@ -27,3 +27,11 @@ void studio_pause(const studio_handle *, bool paused);
 void studio_stop(const studio_handle *, const char *error);
 void studio_free(studio_handle *);
 void studio_string_free(char *value);
+
+// Independent, single-owner reader for completed recordings and files.
+// Track -1 plays the mix. Read returns frames of stereo 48 kHz float PCM,
+// zero at end, or -1 on error. The capacity is specified in samples.
+typedef struct studio_player studio_player;
+studio_player *studio_player_new(const studio_handle *, uint64_t start_ms, int32_t track, char **error);
+int32_t studio_player_read(studio_player *, float *buffer, size_t samples);
+void studio_player_free(studio_player *);

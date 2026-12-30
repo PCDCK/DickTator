@@ -123,7 +123,11 @@ struct StudioDesk: View {
     switch job.page {
     case .record: return "Для каждого источника создаётся отдельная дорожка WAV."
     case .live: return "Речь видна сразу. Аудио на диск не записывается."
-    case .file: return "Распознавание речи и перевод из локального файла."
+    case .file:
+      if job.expanded, let name = job.fileLabel {
+        return name + "  ·  " + StudioSnapshot.timestamp(job.snapshot.durationMs)
+      }
+      return "Открой аудио для распознавания или сохранённый проект."
     case .text: return "Русский и английский в обе стороны, без сети."
     case .dictation: return ""
     }
@@ -136,9 +140,10 @@ struct StudioDesk: View {
         VStack(alignment: .leading, spacing: 5) {
           Text(job.page.title).font(.system(size: 27, weight: .bold)).tracking(-0.65)
           Text(subtitle).font(.system(size: 13)).foregroundStyle(p.secondary)
+            .lineLimit(1).truncationMode(.middle)
         }
         Spacer(minLength: 0)
-        if job.page == .record {
+        if job.page == .record && !job.expanded {
           Button(action: job.setOutputFolder) {
             Label(job.output.lastPathComponent.isEmpty ? "Папка" : job.output.lastPathComponent,
                   systemImage: "folder")
@@ -149,12 +154,14 @@ struct StudioDesk: View {
           .accessibilityLabel("Папка записи · " + job.output.lastPathComponent)
         }
       }
-      if job.page.streams {
-        StudioTransport(job: job)
-        StudioMixer(job: job)
-      } else if job.page == .file { fileInput }
-      else { textInput }
-      if !job.error.isEmpty || !job.message.isEmpty {
+      if !job.expanded {
+        if job.page.streams {
+          StudioTransport(job: job)
+          StudioMixer(job: job)
+        } else if job.page == .file { fileInput }
+        else { textInput }
+      }
+      if !job.error.isEmpty || !job.message.isEmpty || !job.playbackError.isEmpty {
         feedback
       }
       StudioResult(job: job)
@@ -166,14 +173,14 @@ struct StudioDesk: View {
   private var feedback: some View {
     HStack(spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill")
-      Text(job.error.isEmpty ? job.message : job.error)
+      Text(job.playbackError.isEmpty ? (job.error.isEmpty ? job.message : job.error) : job.playbackError)
         .fixedSize(horizontal: false, vertical: true).font(.system(size: 12, weight: .medium))
       Spacer(minLength: 0)
       if job.error.contains("микрофон") && !PermissionManager.microphone {
         Button("Настройки", action: PermissionManager.requestMic)
           .buttonStyle(PulseButton(compact: true))
       }
-      Button { job.error = ""; job.message = "" } label: {
+      Button(action: job.dismissFeedback) {
         Image(systemName: "xmark").frame(width: 18, height: 18)
       }
       .buttonStyle(.plain).accessibilityLabel("Закрыть сообщение")
@@ -187,9 +194,9 @@ struct StudioDesk: View {
         VStack(spacing: 8) {
           Image(systemName: job.file == nil ? "tray.and.arrow.down" : "waveform.badge.checkmark")
             .font(.system(size: 28, weight: .medium)).foregroundStyle(p.accent).frame(height: 34)
-          Text(job.file?.lastPathComponent ?? "Перетащи файл или нажми, чтобы выбрать")
+          Text(job.fileLabel ?? "Перетащи файл или нажми, чтобы выбрать")
             .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-          Text(job.file == nil ? "WAV, MP3, M4A, FLAC, OGG, Opus, WebM и другие" : "Выбрать другой файл")
+          Text(job.file == nil ? "WAV, MP3, M4A, FLAC, OGG, Opus, WebM, .dicktator" : "Выбрать другой файл")
             .foregroundStyle(p.secondary)
         }
         .frame(maxWidth: .infinity).padding(20)
@@ -208,10 +215,15 @@ struct StudioDesk: View {
         return true
       } isTargeted: { targeting = $0 }
       HStack(spacing: 14) {
-        Text("Язык речи").fontWeight(.medium)
-        StudioLanguage(language: $job.language).disabled(locked)
-        Toggle("Перевод", isOn: $job.translate).toggleStyle(.switch).controlSize(.small)
-          .disabled(locked)
+        if job.isProject {
+          Label("Проект DickTator", systemImage: "waveform.path")
+          Text("Без повторного распознавания").foregroundStyle(p.secondary)
+        } else {
+          Text("Язык речи").fontWeight(.medium)
+          StudioLanguage(language: $job.language).disabled(locked)
+          Toggle("Перевод", isOn: $job.translate).toggleStyle(.switch).controlSize(.small)
+            .disabled(locked)
+        }
         Spacer()
         action
       }
@@ -264,7 +276,7 @@ struct StudioDesk: View {
         Button("Отмена", action: job.stop).buttonStyle(PulseButton()).disabled(job.stopping)
       }
     } else {
-      Button(job.page == .file ? "Распознать" : "Перевести", action: job.start)
+      Button(job.page == .file ? (job.isProject ? "Открыть" : "Распознать") : "Перевести", action: job.start)
         .buttonStyle(PulseButton(primary: true))
         .disabled(job.saving || (job.page == .file ? job.file == nil
           : job.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))

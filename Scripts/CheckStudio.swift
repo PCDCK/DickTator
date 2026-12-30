@@ -106,6 +106,17 @@ import Foundation
       precondition(sample == [Float(0.125), 0, 0.5][i / frameCount])
     }
     precondition(b.filter { $0 == 0.25 }.count == 3 * frameCount)
+    let player = try session.playback(at: 150, track: -1)
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+    var output = [Float](repeating: 0, count: 4800)
+    let buffer = try StudioPlayback.next(player, format, pcm: &output)!
+    precondition(buffer.frameLength == 2400)
+    precondition(buffer.floatChannelData![0][100] == 0.125 && buffer.floatChannelData![1][100] == 0.125)
+    let solo = try session.playback(at: 250, track: 0)
+    let separate = try StudioPlayback.next(solo, format, pcm: &output)!
+    precondition(separate.floatChannelData![0][100] == 0.5)
+    precondition((try? session.playback(at: 100, track: 2)) == nil)
+    print("Stereo review OK · seek, solo and mix through the native player buffers")
     print("Mixer OK · 50%, mute and 200%, second track unchanged")
   }
 
@@ -131,6 +142,9 @@ import Foundation
       let state = try wait(session)
       let cues = try session.cues()
       precondition(state.count == 1 && state.folder == nil && state.recent == cues)
+      let matching = try session.cues(matching: "  " + key.uppercased())
+      let empty = try session.cues(matching: "missing-phrase-0000")
+      precondition(matching == cues && empty.isEmpty)
       precondition(session.text(translated: true).lowercased().contains(key))
       try session.save(to: temp)
       let result = try session.snapshot()
@@ -158,6 +172,16 @@ import Foundation
     let pair = try AVAudioFile(forReading: folder.appendingPathComponent("track-02.wav"))
     precondition(mono.processingFormat.channelCount == 1 && pair.processingFormat.channelCount == 2)
     precondition(mono.length == pair.length && mono.length >= 8000)
+    let archive = StudioConfig(mode: "file", tracks: [ru], translate: false,
+                               input: folder.appendingPathComponent("session.dicktator").path)
+    let opened = try StudioSession(archive, resources: folder)
+    let restored = try opened.snapshot()
+    let original = try session.cues()
+    let replay = try opened.cues()
+    precondition(restored.done && restored.restored?.tracks == [ru, en] && restored.restored?.audio == true)
+    precondition(original == replay && restored.durationMs == result.durationMs)
+    _ = try opened.playback(at: 15, track: 1)
+    print("Project OK · speech, tracks and seek without loading models")
     if hasSpeech {
       let cues = try session.cues()
       precondition(Set(cues.map(\.track)) == [0, 1])
