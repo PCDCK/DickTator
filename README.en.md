@@ -1,0 +1,69 @@
+[Русский](README.md) · **English**
+
+<p align="center">
+  <img src="Design/Icons/Hint-Series/52-Pulse-Straight/AppIcon.png" alt="" width="104" height="104">
+</p>
+
+<h1 align="center">DickTator</h1>
+
+<p align="center">Fast, offline dictation in Russian and English for Mac</p>
+
+<p align="center">
+  <strong><a href="https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg">Download DickTator.dmg</a></strong> ·
+  <a href="https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256">SHA-256</a> ·
+  <a href="https://github.com/elaylama/DickTator/releases/latest">Release notes</a>
+</p>
+
+<p align="center">macOS 14+ · Apple silicon (M1 or later) · 37 MiB</p>
+
+Click in a text field, hold **right ⌥ Option** and speak. A live preview appears as you talk. Release the key to insert the text at your cursor. Press **Esc** while holding the key to cancel.
+
+![DickTator setup and live dictation in light and dark mode](Design/Interface.png)
+
+## Why DickTator
+
+- **Fast feedback.** On an M4 Pro, the first draft was ready in about **0.56 seconds** in both languages. That’s the median in a [recognition benchmark](TESTING.md#распознавание) with 51 Russian and 10 English synthetic phrases. The figure excludes microphone startup and text insertion.
+- **Works offline.** The app includes everything it needs for dictation. No account, subscription or internet connection required.
+- **Private by design.** Speech is processed in memory on your Mac. DickTator saves no audio files or dictation history.
+- **You decide when to send.** Replace selected text in a document or draft a chat reply. DickTator never presses Enter for you.
+- **Fits your setup.** Choose the shortcut, microphone, dictation language and launch-at-login option from the menu bar. The interface is in Russian. You select the dictation language manually.
+
+## Installation
+
+1. Download [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) and [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). If both files are in Downloads, run the command below in Terminal. Look for `DickTator.dmg: OK`. Stop if the checksum fails.
+2. Open the disk image and drag **DickTator** to **Applications**. Eject the image and launch DickTator from Applications. Look for the microphone in the menu bar at the top of the screen.
+3. Click **Разрешить** (Allow) next to the microphone and confirm the macOS prompt. Click **Настроить** (Set up) next to Accessibility. This permission enables the global shortcut and text insertion. [Choose which apps to allow](#permissions).
+4. Russian is the default. To dictate in English, click the menu bar microphone and choose **Язык → Английский** (Language → English). Choose **Русский** to switch back.
+5. Click the test field, hold **right ⌥ Option**, say “Hello, how are you?” and release. Click **Готово** (Done) once the app has both permissions and finishes loading.
+
+```sh
+cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
+```
+
+> **First launch.** Version 0.2 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
+
+### Permissions
+
+Go to **System Settings → Privacy & Security → Accessibility** and enable **DickTator**. If it’s missing, click **+** and select DickTator in Applications.
+
+If macOS 27.3 or later shows **System & App Protection Override**, open the settings for **DickTator**. Click **+** inside its panel to add just the apps you want to dictate into. Start with TextEdit, for example, and choose **Ask First** or **At Any Time**. [Apple explains what these permissions allow](https://support.apple.com/en-us/149699). The global shortcut has yet to be verified with app-specific access. Dictation does not require Full Disk Access or Screen Recording.
+
+## If text doesn’t appear
+
+- **Текст готов** (Text ready) — click **Скопировать** (Copy) within 30 seconds and paste manually.
+- **Проверь вставку** (Check insertion) — check the field first. DickTator avoids retrying automatically so you don’t get duplicate text.
+- If the shortcut doesn’t respond, check permissions, microphone selection and conflicting shortcuts. Click the menu bar microphone and choose **Проверить диктовку…** (Test dictation).
+
+In some editors DickTator briefly uses the system clipboard to paste. Third-party clipboard managers may retain that text. Check names, amounts and dates before sending.
+
+**Updates.** Quit from the menu bar with **Завершить DickTator**, replace the app with the [latest release](https://github.com/elaylama/DickTator/releases/latest) and check permissions. macOS may ask again after an ad hoc signed build is replaced. To uninstall, quit, revoke permissions and move the app from Applications to the Trash.
+
+## Source and license
+
+I built DickTator using [Telegram Messenger’s TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) and the Rust library from the [original dkaraush/tinyasr repository](https://github.com/dkaraush/tinyasr). DickTator is an independent macOS app.
+
+DickTator and TinyASR are available under the [Apache License 2.0](LICENSE). Voice activity detection uses [Silero VAD](https://github.com/snakers4/silero-vad) under the [MIT License](Resources/Licenses/Silero-MIT.txt). [Component versions and credits](Resources/Licenses/NOTICE.txt).
+
+Building from source requires Xcode and Rust. Run `./Build.command` in the project root. Changes to `main` go through pull requests.
+
+[Build and contribute](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.md) · [Test results](TESTING.md) · [Roadmap](ROADMAP.md)

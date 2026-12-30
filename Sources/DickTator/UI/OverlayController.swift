@@ -1,0 +1,239 @@
+import AppKit
+import SwiftUI
+
+/// Fit the most recent words without changing the transcript that will be inserted.
+enum DraftLayout {
+  static let font = NSFont.systemFont(ofSize: 15)
+  static let maxHeight = ceil(NSLayoutManager().defaultLineHeight(for: font)) * 3
+
+  static func height(_ text: String, width: CGFloat) -> CGFloat {
+    let bounds = (text as NSString).boundingRect(
+      with: NSSize(width: width, height: 500),
+      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+    return ceil(bounds.height)
+  }
+
+  static func suffix(_ text: String, width: CGFloat) -> String {
+    guard height(text, width: width) > maxHeight else { return text }
+
+    // Measure logarithmically many suffixes, even if the draft has hundreds of short words.
+    let words = text.split(whereSeparator: \.isWhitespace)
+    guard let last = words.last else { return "" }
+    var low = 1
+    var high = words.count
+    var best: String?
+    while low < high {
+      let mid = low + (high - low) / 2
+      let candidate = "… " + text[words[mid].startIndex...]
+      if height(candidate, width: width) <= maxHeight {
+        best = candidate
+        high = mid
+      } else {
+        low = mid + 1
+      }
+    }
+    if let best { return best }
+
+    // An unusually long last word or URL must still end at the last complete character.
+    var tail = String(last.suffix(48))
+    while !tail.isEmpty && height("…" + tail, width: width) > maxHeight {
+      tail = String(tail.suffix(tail.count / 2))
+    }
+    return "…" + tail
+  }
+}
+
+private final class Meter: ObservableObject {
+  @Published var levels: [Float] = [0, 0, 0]
+  @Published var phase: PulseStatus = .listening
+  @Published var language = ""
+  @Published var text = ""
+  var manual: Bool { phase == .manual || phase == .verify }
+  var copy: () -> Void = {}
+  var dismiss: () -> Void = {}
+}
+
+private struct OverlayView: View {
+  @ObservedObject var meter: Meter
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var palette: PulsePalette { PulsePalette(scheme) }
+
+  @ViewBuilder private var indicator: some View {
+    switch meter.phase {
+    case .listening: PulseWave(levels: meter.levels)
+    case .processing:
+      Image(systemName: "waveform")
+        .foregroundStyle(palette.accent)
+        .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
+    case .manual: Image(systemName: "doc.on.clipboard.fill").foregroundStyle(palette.mint)
+    case .verify: Image(systemName: "questionmark.circle.fill").foregroundStyle(palette.warning)
+    default: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(palette.warning)
+    }
+  }
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        indicator.accessibilityHidden(true)
+        Text(
+          meter.phase == .microphoneError ? "Проверь микрофон и доступ к нему" : meter.phase.title
+        )
+        .font(.system(size: 13, weight: .semibold))
+        .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        if meter.manual {
+          Button("Скопировать", action: meter.copy).buttonStyle(
+            PulseButton(primary: true, compact: true))
+          Button(action: meter.dismiss) {
+            Image(systemName: "xmark.circle.fill")
+              .font(.system(size: 16)).frame(width: 22, height: 26).contentShape(Rectangle())
+          }
+          .buttonStyle(.plain).foregroundStyle(palette.secondary).accessibilityLabel("Закрыть")
+        } else if !meter.language.isEmpty {
+          Text(meter.language)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .foregroundStyle(palette.secondary)
+        }
+      }.frame(height: 26)
+      if !meter.text.isEmpty {
+        if meter.manual {
+          ScrollView { Text(meter.text).frame(maxWidth: .infinity, alignment: .leading) }
+            .scrollBounceBehavior(.basedOnSize)
+        } else {
+          Text(meter.text).lineLimit(3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+    }
+    .foregroundStyle(palette.ink)
+    .font(.system(size: 15)).lineSpacing(2)
+    .padding(.horizontal, 17).padding(.vertical, 11)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    .background(palette.surface.opacity(reduceTransparency ? 1 : 0.88), in: shape)
+    .background(.regularMaterial, in: shape)
+    .overlay(
+      shape.strokeBorder(
+        palette.secondary.opacity(contrast == .increased ? 0.8 : 0.25), lineWidth: 1)
+    )
+    .padding(1)
+  }
+}
+final class OverlayController {
+  private let meter = Meter()
+  private let panel: NSPanel
+  private var screen: NSScreen?
+  private var animationID = UUID()
+  private var lastDraft: String?
+
+  init() {
+    panel = NSPanel(
+      contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = true
+    panel.level = .statusBar
+    panel.isOpaque = false
+    panel.hasShadow = true
+    panel.backgroundColor = .clear
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+    panel.animationBehavior = .none
+    panel.isReleasedWhenClosed = false
+    let host = NSHostingView(rootView: OverlayView(meter: meter))
+    host.sizingOptions = []
+    panel.contentView = host
+  }
+  func begin(_ code: String) {
+    reset()
+    meter.language = code.uppercased()
+    screen = NSScreen.main ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+    layout()
+  }
+  func volume(_ value: Float) {
+    meter.levels = [min(1, max(0, value)), meter.levels[0], meter.levels[1]]
+  }
+  func draft(_ text: String) {
+    guard lastDraft != text else { return }
+    lastDraft = text
+    let visible = (screen ?? NSScreen.main)?.visibleFrame.width ?? 450
+    let width = min(visible - 30, 420) - 46
+    let suffix = DraftLayout.suffix(text, width: width)
+    guard meter.text != suffix else { return }
+    meter.text = suffix
+    layout()
+  }
+  func processing() {
+    meter.phase = .processing
+    layout()
+  }
+  func manual(
+    _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void
+  ) {
+    reset()
+    meter.phase = uncertain ? .verify : .manual
+    meter.text = text
+    meter.copy = copy
+    meter.dismiss = dismiss
+    layout()
+  }
+  func microphoneError() {
+    reset()
+    meter.phase = .microphoneError
+    layout()
+  }
+  private func reset() {
+    animationID = UUID()
+    lastDraft = nil
+    meter.levels = [0, 0, 0]
+    meter.phase = .listening
+    meter.language = ""
+    meter.text = ""
+    meter.copy = {}
+    meter.dismiss = {}
+  }
+  private func layout() {
+    guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
+    let compact = meter.text.isEmpty && !meter.manual
+    // Both languages and the longer processing title must fit without resizing mid-session.
+    let width: CGFloat = min(
+      visible.width - 30, compact ? (meter.phase == .microphoneError ? 315 : 212) : 420)
+    let contentHeight = compact ? 0 : DraftLayout.height(meter.text, width: width - 40)
+    let height: CGFloat =
+      compact ? 50 : 61 + min(meter.manual ? 125 : 64, ceil(contentHeight * 1.17))
+    let frame = NSRect(
+      x: visible.midX - width / 2, y: visible.minY + 30, width: width, height: height)
+    panel.ignoresMouseEvents = !meter.manual
+    if panel.frame != frame.integral { panel.setFrame(frame.integral, display: true) }
+    if !panel.isVisible || panel.alphaValue < 1 {
+      panel.alphaValue = 0
+      panel.orderFrontRegardless()
+      NSAnimationContext.runAnimationGroup {
+        $0.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.075
+        panel.animator().alphaValue = 1
+      }
+    }
+  }
+  func hide(immediate: Bool = false) {
+    let id = UUID()
+    animationID = id
+    panel.ignoresMouseEvents = true
+    let finish = { [weak self] in
+      guard let self, self.animationID == id else { return }
+      self.panel.orderOut(nil)
+      self.reset()
+    }
+    if immediate {
+      finish()
+      return
+    }
+    NSAnimationContext.runAnimationGroup(
+      {
+        $0.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.1
+        panel.animator().alphaValue = 0
+      }, completionHandler: finish)
+  }
+}

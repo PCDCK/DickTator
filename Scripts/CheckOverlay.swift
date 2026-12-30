@@ -1,0 +1,329 @@
+import AppKit
+import SwiftUI
+
+/// Only this test process changes its appearance. Capture its own views, never the desktop.
+@main @MainActor struct OverlayCheck {
+  static let output = URL(fileURLWithPath: ".build/ui/pulse", isDirectory: true)
+  static func wait(_ d: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(d)) }
+
+  @discardableResult
+  static func capture(_ view: NSView, _ name: String) throws -> NSBitmapImageRep {
+    view.layoutSubtreeIfNeeded()
+    view.displayIfNeeded()
+    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+    else { fatalError("Missing bitmap: \(name)") }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    guard let image = rep.representation(using: .png, properties: [:]) else { fatalError(name) }
+    try image.write(to: output.appendingPathComponent(name + ".png"))
+    return rep
+  }
+
+  @discardableResult
+  static func render<V: View>(
+    _ view: V, _ name: String, _ width: CGFloat,
+    _ height: CGFloat? = nil, focusInput: Bool = false
+  ) throws -> NSBitmapImageRep {
+    let host = NSHostingView(rootView: view)
+    let size = NSSize(width: width, height: height ?? host.fittingSize.height)
+    let window = NSWindow(
+      contentRect: .init(origin: .zero, size: size), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.backgroundColor = PulsePalette.window
+    window.appearance = NSApp.appearance
+    window.contentView = host
+    host.frame.size = size
+    wait(0.06)
+    if focusInput {
+      // Traverse this offscreen window only. No global keyboard event or foreground activation.
+      func editor(in node: NSView) -> NSView? {
+        if node is NSTextView || node is NSTextField { return node }
+        for child in node.subviews {
+          if let input = editor(in: child) { return input }
+        }
+        return nil
+      }
+      guard let input = editor(in: host), window.makeFirstResponder(input)
+      else { fatalError("Missing test editor: \(name)") }
+      wait(0.18)
+      precondition(window.firstResponder is NSTextView || window.firstResponder === input)
+    }
+    let rep = try capture(host, name)
+    window.close()
+    return rep
+  }
+
+  static func contrast(_ scheme: ColorScheme, _ name: String) throws {
+    let p = PulsePalette(scheme)
+    func luminance(_ color: NSColor) -> Double {
+      let rgb = color.usingColorSpace(.sRGB)!
+      func linear(_ v: CGFloat) -> Double {
+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+      }
+      return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722
+        * linear(rgb.blueComponent)
+    }
+    var pairs = [
+      (p.ink, p.surface), (p.accent, p.surface), (p.mint, p.surface), (p.warning, p.surface),
+      (p.onAccent, p.accent), (p.secondary, p.surface), (p.secondary, p.field),
+    ].map { (NSColor($0.0), NSColor($0.1)) }
+    // Sample actual fills after SwiftUI composites the normal, hovered, pressed and disabled states.
+    let buttons = VStack(spacing: 0) {
+      ForEach([false, true], id: \.self) { primary in
+        HStack(spacing: 0) {
+          ForEach(0..<4) { state in
+            Text(primary ? "Готово" : "Настроить")
+              .modifier(
+                PulseButtonFace(
+                  primary: primary, compact: false,
+                  pressed: state == 2, hovering: state == 1 || state == 2)
+              )
+              .disabled(state == 3)
+              .frame(width: 116, height: 46)
+          }
+        }
+      }
+    }.background(p.surface)
+    let samples = try render(buttons, name + "-buttons", 464, 92)
+    let scale = samples.pixelsWide / 464
+    for row in 0..<2 {
+      var previous: NSColor?
+      for column in 0..<4 {
+        let fill = samples.colorAt(x: (116 * column + 14) * scale, y: (46 * row + 23) * scale)!
+        let text = column == 3 ? p.secondary : (row == 0 ? p.accent : p.onAccent)
+        pairs.append((NSColor(text), fill))
+        precondition(fill != previous)
+        previous = fill
+      }
+    }
+    let ratios = pairs.map { a, b in
+      let x = luminance(a)
+      let y = luminance(b)
+      return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+    }
+    print(scheme, "contrast", ratios.map { String(format: "%.2f", $0) })
+    precondition(ratios.allSatisfy { $0 >= 4.5 })
+  }
+
+  static func checkMenu() {
+    let status = WelcomeStatus()
+    let settings = SettingsStore()
+    let controller = MenuBarController(settings, status: status)
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    for phase in [PulseStatus.ready, .listening, .processing, .manual] {
+      status.phase = phase
+      controller.menuNeedsUpdate(menu)
+      let choices = menu.items.filter { $0.submenu != nil }
+      precondition(choices.count == 3 && choices.allSatisfy { $0.isEnabled == !phase.busy })
+      precondition(choices[0].submenu?.items.map(\.title) == ["Русский", "Английский"])
+      for (choice, value) in zip(
+        choices, [settings.language.rawValue, settings.shortcut.rawValue, settings.device])
+      {
+        let selected = choice.submenu!.items.filter { $0.state == .on }
+        precondition(selected.count == 1 && selected.first?.representedObject as? String == value)
+      }
+    }
+    print("menu selections and availability OK")
+  }
+
+  static func comparison() throws {
+    func snapshot(_ name: String, _ width: CGFloat) -> some View {
+      let url = output.appendingPathComponent(name + ".png")
+      let image = NSImage(contentsOf: url)!
+      return Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(width: width)
+    }
+    let preview = HStack(spacing: 28) {
+      ForEach(["light", "dark"], id: \.self) { theme in
+        VStack(spacing: 24) {
+          snapshot(theme == "light" ? "light-setup" : "dark-ready", 468)
+            .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+            .shadow(color: .black.opacity(0.16), radius: 11, y: 6)
+          snapshot(theme + "-listening", 420)
+            .shadow(color: .black.opacity(0.15), radius: 9, y: 4)
+        }
+      }
+    }
+    .padding(32)
+    .background(Color(red: 0.87, green: 0.86, blue: 0.92))
+    try render(preview, "Preview", 1028)
+  }
+
+  /// Main-thread work through the actual SwiftUI panel. Excludes speech, GPU and compositor time.
+  static func measureDrafts() {
+    let overlay = OverlayController()
+    overlay.begin("ru")
+    defer { overlay.hide(immediate: true) }
+    wait(0.12)
+    guard let panel = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible }),
+      let host = panel.contentView
+    else { fatalError("Missing overlay") }
+    let phrase = "Перенесём встречу на завтра и обсудим новую версию приложения. "
+    let long = String(repeating: phrase, count: 5)
+    let cases = [
+      ("short", "Добрый день! "), ("long", long),
+      ("many-words", String(repeating: "а я и ты мы ", count: 25)), ("unchanged", long),
+    ]
+    for (name, prefix) in cases {
+      var update = [Double]()
+      var display = [Double]()
+      for i in 0..<65 {
+        let draft = prefix + (name == "unchanged" ? "Завтра" : "Вариант \(i)")
+        autoreleasepool {
+          let start = DispatchTime.now().uptimeNanoseconds
+          overlay.draft(draft)
+          let changed = DispatchTime.now().uptimeNanoseconds
+          host.layoutSubtreeIfNeeded()
+          panel.displayIfNeeded()
+          let end = DispatchTime.now().uptimeNanoseconds
+          if i >= 5 {
+            update.append(Double(changed - start) / 1e6)
+            display.append(Double(end - start) / 1e6)
+          }
+        }
+        wait(0.001)
+      }
+      func summary(_ samples: [Double]) -> String {
+        let values = samples.sorted()
+        return [0.50, 0.95].map { q in
+          String(format: "%.3f", values[Int(ceil(Double(values.count) * q)) - 1])
+        }.joined(separator: "/")
+      }
+      print(
+        name, "n=\(display.count) ms p50/p95 update=\(summary(update)) display=\(summary(display))")
+    }
+    precondition(!panel.isKeyWindow)
+  }
+
+  static func checkDrafts() {
+    let phrases = [
+      "Добрый день! Давай проверим, как переносится текст на новую строку. ",
+      "The updated release is ready. Let's check the latest build today. ",
+      "A B C I a b c d e f g h i j k l m n o p ",
+    ]
+    for width: CGFloat in [260, 374] {
+      for phrase in phrases {
+        for count in [1, 2, 5, 9] {
+          let text = String(repeating: phrase, count: count) + "Это конец."
+          let suffix = DraftLayout.suffix(text, width: width)
+          precondition(suffix.hasSuffix("Это конец."))
+          precondition(DraftLayout.height(suffix, width: width) <= DraftLayout.maxHeight)
+          if DraftLayout.height(text, width: width) <= DraftLayout.maxHeight {
+            precondition(suffix == text)
+          } else {
+            // Independent linear scan from the end checks that the previous word did not fit.
+            let words = text.split(separator: " ")
+            var expected = ""
+            for start in words.indices.dropFirst().reversed() {
+              let candidate = "… " + text[words[start].startIndex...]
+              if DraftLayout.height(candidate, width: width) > DraftLayout.maxHeight { break }
+              expected = candidate
+            }
+            precondition(suffix == expected)
+          }
+        }
+      }
+      let word = String(repeating: "W", count: 600) + "e\u{301}🌍"
+      let suffix = DraftLayout.suffix(word, width: width)
+      precondition(
+        suffix.hasSuffix("é🌍") && DraftLayout.height(suffix, width: width) <= DraftLayout.maxHeight)
+    }
+    print("draft suffixes OK")
+  }
+
+  static func main() throws {
+    let a = NSApplication.shared
+    a.setActivationPolicy(.accessory)
+    if CommandLine.arguments.contains("--measure") {
+      measureDrafts()
+      return
+    }
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    precondition(PulseArt.menu.isTemplate && PulseArt.menu.size == NSSize(width: 18, height: 18))
+    precondition(Set(PulseArt.menu.representations.map(\.pixelsWide)).isSuperset(of: [18, 36]))
+    precondition(PulseArt.icon.representations.contains { $0.pixelsWide == 1024 })
+    checkDrafts()
+    checkMenu()
+    let overlay = OverlayController()
+    let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+      a.appearance = NSAppearance(named: appearance)
+      try contrast(name == "light" ? .light : .dark, name)
+      func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
+      let t = now()
+      overlay.begin("ru")
+      guard let panel = a.windows.compactMap({ $0 as? NSPanel }).first(where: { $0.isVisible }),
+        let host = panel.contentView
+      else { fatalError("Missing overlay") }
+      panel.displayIfNeeded()
+      print("order/first display", now() - t, "ms")
+      func check(_ state: String) throws {
+        wait(0.14)
+        precondition(!panel.isKeyWindow && !panel.canBecomeMain)
+        precondition(panel.isVisible && host.bounds.width > 0 && host.bounds.height >= 48)
+        try capture(host, name + "-" + state)
+      }
+      try check("compact")
+      overlay.begin("en")
+      overlay.processing()
+      try check("compact-processing")
+      overlay.begin("ru")
+      for n: Float in [0.63, 0.83, 0.97] { overlay.volume(n) }
+      overlay.draft("Давай перенесём встречу на завтра и обсудим новую версию приложения.")
+      try check("listening")
+      overlay.draft(String(repeating: "Новая версия готова к проверке. ", count: 10) + "Это конец.")
+      try check("long")
+      overlay.processing()
+      try check("processing")
+      overlay.manual("Давай обсудим это завтра.", uncertain: false, copy: {}, dismiss: {})
+      precondition(!panel.ignoresMouseEvents)
+      try check("manual")
+      overlay.manual("Давай обсудим это завтра.", uncertain: true, copy: {}, dismiss: {})
+      try check("verify")
+      overlay.microphoneError()
+      precondition(panel.ignoresMouseEvents)
+      try check("error")
+      overlay.hide(immediate: true)
+      precondition(!panel.isVisible)
+      print(
+        name, "overlay hidden, focus unchanged",
+        owner == NSWorkspace.shared.frontmostApplication?.processIdentifier)
+      let status = WelcomeStatus()
+      status.mic = false
+      status.ax = false
+      status.phase = .ready
+      status.key = "правый ⌥"
+      precondition(status.display == .permissions && !status.canFinish)
+      let setup = try render(WelcomeView(status: status), name + "-setup", 468)
+      status.mic = true
+      try render(WelcomeView(status: status), name + "-partial", 468)
+      status.ax = true
+      precondition(status.canFinish)
+      try render(WelcomeView(status: status), name + "-ready", 468)
+      try render(
+        PulseMenuHeader(status: status).background(Color(nsColor: .windowBackgroundColor)),
+        name + "-header", 270, 54)
+      try render(
+        Image(nsImage: PulseArt.menu).renderingMode(.template)
+          .frame(width: 32, height: 24).background(Color(nsColor: .windowBackgroundColor)),
+        name + "-template", 32, 24)
+      status.phase = .listening
+      precondition(status.phase.busy && !status.canFinish)
+      let held = try render(WelcomeView(status: status), name + "-held", 468)
+      let focused = try render(
+        WelcomeView(status: status).environment(\.controlActiveState, .key),
+        name + "-focused", 468, focusInput: true)
+      // The left edge of the editor should change even if the shortcut is already highlighted.
+      let x = 28 * held.pixelsWide / 468
+      let y = 3 * held.pixelsHigh / 4
+      precondition(held.colorAt(x: x, y: y) != focused.colorAt(x: x, y: y))
+      status.phase = .modelError
+      precondition(!status.canFinish)
+      let failure = try render(WelcomeView(status: status), name + "-model", 468)
+      precondition(failure.size.height >= setup.size.height + 35)
+      status.phase = .loading
+      try render(WelcomeView(status: status), name + "-loading", 468)
+    }
+    try comparison()
+  }
+}
