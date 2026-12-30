@@ -4,6 +4,7 @@ import Core
 final class AppController: NSObject, NSApplicationDelegate {
   private let settings = SettingsStore()
   private lazy var menu = MenuBarController(settings, status: welcome.status)
+  @MainActor private lazy var updates = UpdateController(status: welcome.status)
   private lazy var dictation = DictationController(settings)
   private lazy var keys = HotkeyManager(settings)
   private let welcome = WelcomeController()
@@ -13,6 +14,7 @@ final class AppController: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
     menu.showSetup = { [weak self] in self?.showWelcome() }
+    menu.checkUpdates = { [weak self] in self?.updates.show() }
     menu.changed = { [weak self] in
       guard let self else { return }
       self.welcome.status.key = self.settings.shortcut.title.lowercased()

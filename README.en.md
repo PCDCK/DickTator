@@ -28,6 +28,8 @@ Click in a text field, hold **right ⌥ Option** and speak. A live preview appea
 - **You decide when to send.** Replace selected text in a document or draft a chat reply. DickTator never presses Enter for you.
 - **Fits your setup.** Choose the shortcut, microphone, dictation language and launch-at-login option from the menu bar. The interface is in Russian. You select the dictation language manually.
 
+Already using DickTator? [How to update](#updates).
+
 ## Installation
 
 1. Download [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) and [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). If both files are in Downloads, run the command below in Terminal. Look for `DickTator.dmg: OK`. Stop if the checksum fails.
@@ -40,7 +42,7 @@ Click in a text field, hold **right ⌥ Option** and speak. A live preview appea
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 ```
 
-> **First launch.** Version 0.2 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
+> **First launch.** Version 0.3 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
 
 ### Permissions
 
@@ -56,7 +58,19 @@ If macOS 27.3 or later shows **System & App Protection Override**, open the sett
 
 In some editors DickTator briefly uses the system clipboard to paste. Third-party clipboard managers may retain that text. Check names, amounts and dates before sending.
 
-**Updates.** Quit from the menu bar with **Завершить DickTator**, replace the app with the [latest release](https://github.com/elaylama/DickTator/releases/latest) and check permissions. macOS may ask again after an ad hoc signed build is replaced. To uninstall, quit, revoke permissions and move the app from Applications to the Trash.
+## Updates
+
+**Using 0.2?** [Download the current DMG](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) once, quit DickTator and [install](#installation) it over the old copy. Version 0.2 has no built-in update checker.
+
+**Starting with 0.3**, use the menu bar microphone.
+
+1. Choose **Проверить обновления…** (Check for updates). DickTator checks for a newer stable GitHub release.
+2. Click **Скачать DMG** (Download DMG). The file appears in Downloads once its size and SHA-256 have been verified. You can cancel the transfer.
+3. Click **Открыть DMG и выйти** (Open DMG and quit). In Finder, drag DickTator into Applications, confirm replacement and relaunch. macOS may ask for permissions again.
+
+Checks run only when requested. GitHub receives a standard network request, including your IP address. DickTator sends no audio, text or preferences. Dictation works offline. If GitHub is unavailable, try again later or visit [Releases](https://github.com/elaylama/DickTator/releases).
+
+**Uninstalling.** Quit, revoke permissions and move the app from Applications to the Trash.
 
 ## Source and license
 

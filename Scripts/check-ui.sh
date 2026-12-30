@@ -10,6 +10,6 @@ swiftc -O -parse-as-library -I Sources/CTinyASR -I .build/ui .build/ui/Core.o Ve
 artwork="Design/Icons/Hint-Series/52-Pulse-Straight"
 cp "$artwork"/{DickTator.icns,MenuTemplate.png,MenuTemplate@2x.png} .build/ui/
 swiftc -O -parse-as-library -I Sources/CTinyASR -I .build/ui .build/ui/Core.o Vendor/lib/libtinyasr.a \
-  Scripts/CheckOverlay.swift Sources/DickTator/UI/*.swift Sources/DickTator/Settings/*.swift \
+  Scripts/CheckOverlay.swift Sources/DickTator/UI/*.swift Sources/DickTator/Updates/*.swift Sources/DickTator/Settings/*.swift \
   Sources/DickTator/Audio/Microphones.swift -o .build/ui/CheckOverlay
 .build/ui/CheckOverlay "$@"
