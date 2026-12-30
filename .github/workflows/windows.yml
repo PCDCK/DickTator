@@ -2,12 +2,13 @@ name: Windows
 
 on:
   push:
-    branches: [main, 'windows/**']
+    branches: [main, 'windows/**', 'studio/**']
     paths:
       - 'Windows/**'
       - 'Shared/**'
       - 'Vendor/tinyasr/**'
       - 'Resources/Models.lock'
+      - 'Resources/Translations.lock'
       - 'Resources/Licenses/**'
       - 'Design/Icons/**'
       - '.github/workflows/windows.yml'
@@ -17,6 +18,7 @@ on:
       - 'Shared/**'
       - 'Vendor/tinyasr/**'
       - 'Resources/Models.lock'
+      - 'Resources/Translations.lock'
       - 'Resources/Licenses/**'
       - 'Design/Icons/**'
       - '.github/workflows/windows.yml'

@@ -1,0 +1,398 @@
+//! Native controls are laid out in 96-dpi logical pixels. The same geometry
+//! also drives the painted surfaces and the minimum window size.
+use std::{cell::Cell, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+
+pub const RECORD: i32 = 400;
+pub const LIVE: i32 = 401;
+pub const FILE: i32 = 402;
+pub const TEXT: i32 = 403;
+pub const DICTATION: i32 = 404;
+pub const TITLE: i32 = 410;
+pub const SUBTITLE: i32 = 411;
+pub const FOLDER: i32 = 412;
+pub const ACTIVITY: i32 = 413;
+pub const CLOCK: i32 = 414;
+pub const WAVE: i32 = 415;
+pub const START: i32 = 416;
+pub const PAUSE: i32 = 417;
+pub const SOURCES: i32 = 420;
+pub const REFRESH: i32 = 421;
+pub const ADD: i32 = 422;
+pub const INPUT: i32 = 423;
+pub const FIRST_APP: i32 = 424;
+pub const SECOND_APP: i32 = 425;
+pub const METER: i32 = 426;
+pub const LAST_METER: i32 = 428;
+pub const FIRST_LANG: i32 = 430;
+pub const LAST_LANG: i32 = 435;
+pub const REMOVE: i32 = 436;
+pub const LAST_REMOVE: i32 = 438;
+pub const TRANSLATE: i32 = 439;
+pub const FLOAT: i32 = 440;
+pub const HEADER: i32 = 450;
+pub const COPY_ORIGINAL: i32 = 451;
+pub const COPY_TRANSLATED: i32 = 452;
+pub const EXPORT: i32 = 453;
+pub const CLEAR_RESULT: i32 = 454;
+pub const RESULT: i32 = 455;
+pub const MESSAGE: i32 = 456;
+pub const EMPTY: i32 = 457;
+pub const CHOOSE: i32 = 460;
+pub const LANGUAGE: i32 = 461;
+pub const SOURCE_RU: i32 = 462;
+pub const SOURCE_EN: i32 = 463;
+pub const PROCESS: i32 = 464;
+pub const SWAP: i32 = 465;
+pub const TYPED: i32 = 466;
+pub const CLEAR_TYPED: i32 = 467;
+pub const PROGRESS: i32 = 468;
+pub const TRAY_STOP: i32 = 480;
+pub const TRAY_PAUSE: i32 = 481;
+pub const CAP_PAUSE: i32 = 503;
+pub const CAP_STOP: i32 = 504;
+pub const CAP_CLOSE: i32 = 505;
+
+pub const RAIL: i32 = 200;
+pub const LEFT: i32 = RAIL + 28;
+pub const MIN_WIDTH: i32 = 872;
+pub const MIN_HEIGHT: i32 = 636;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub page: i32,
+    pub three: bool,
+    pub running: bool,
+    pub lanes: [bool; 3],
+    pub result: bool,
+    pub copy: bool,
+    pub translation: bool,
+    pub export: bool,
+    pub clear: bool,
+    pub message: bool,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            page: RECORD,
+            three: false,
+            running: false,
+            lanes: [true, false, false],
+            result: false,
+            copy: false,
+            translation: false,
+            export: false,
+            clear: false,
+            message: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Geometry {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: i32,
+    pub screen: Screen,
+}
+
+thread_local! {
+    static CURRENT: Cell<Geometry> = Cell::new(Geometry::default());
+}
+
+pub fn get() -> Geometry {
+    CURRENT.get()
+}
+
+pub fn scale(n: i32, dpi: i32) -> i32 {
+    (n * dpi + 48) / 96
+}
+
+pub fn work_area(window: HWND) -> RECT {
+    unsafe {
+        let screen = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(screen, &mut monitor);
+        monitor.rcWork
+    }
+}
+
+pub fn dpi(window: HWND) -> i32 {
+    let work = work_area(window);
+    let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
+    // Leave space for non-client chrome on smaller displays and at high scale.
+    dpi.min((work.right - work.left - 18) * 96 / MIN_WIDTH)
+        .min((work.bottom - work.top - scale(42, dpi)) * 96 / MIN_HEIGHT)
+        .max(60)
+}
+
+pub fn frame(window: HWND, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let d = dpi(window);
+        let mut rect = RECT {
+            right: scale(w, d),
+            bottom: scale(h, d),
+            ..Default::default()
+        };
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            GetWindowLongW(window, GWL_STYLE) as u32,
+            0,
+            GetWindowLongW(window, GWL_EXSTYLE) as u32,
+            GetDpiForWindow(window),
+        );
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+}
+
+pub fn center(window: HWND) {
+    unsafe {
+        let work = work_area(window);
+        let (w, h) = frame(window, 990, 704);
+        let w = w.min(work.right - work.left);
+        let h = h.min(work.bottom - work.top);
+        SetWindowPos(
+            window,
+            null_mut(),
+            (work.left + work.right - w) / 2,
+            (work.top + work.bottom - h) / 2,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+impl Geometry {
+    pub fn v(self, n: i32) -> i32 {
+        scale(n, self.dpi)
+    }
+    pub fn rect(self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.v(x),
+            top: self.v(y),
+            right: self.v(x + w),
+            bottom: self.v(y + h),
+        }
+    }
+    pub fn right(self) -> i32 {
+        self.width - 28
+    }
+    pub fn width(self) -> i32 {
+        self.right() - LEFT
+    }
+    pub fn rows(self) -> i32 {
+        if self.screen.three { 3 } else { 2 }
+    }
+    pub fn typed_height(self) -> i32 {
+        (self.height / 3).clamp(140, 308)
+    }
+    pub fn result_y(self) -> i32 {
+        let base = match self.screen.page {
+            FILE => 285,
+            TEXT => 158 + self.typed_height(),
+            _ => 289 + self.rows() * 49,
+        };
+        base + if self.screen.message { 32 } else { 0 }
+    }
+    // Returning None hides a control. Never hide/re-show an unchanged input
+    // when results update, so caret and keyboard state survive UI refreshes.
+    fn position(self, id: i32) -> Option<(i32, i32, i32, i32)> {
+        let t = self.screen;
+        let x = LEFT;
+        let r = self.right();
+        let w = self.width();
+        let h = self.height;
+        let stream = matches!(t.page, RECORD | LIVE);
+        let result = self.result_y();
+        let bottom = h - 24;
+        let row = |n: i32| 246 + 49 * n;
+        let toggle = row(self.rows()) - 1;
+        let group = match id {
+            INPUT..=SECOND_APP => id - INPUT,
+            METER..=LAST_METER => id - METER,
+            FIRST_LANG..=LAST_LANG => (id - FIRST_LANG) / 2,
+            REMOVE..=LAST_REMOVE => id - REMOVE,
+            _ => 0,
+        };
+        let lane = stream && group < self.rows();
+        let offset = if t.page == FILE { 232 } else { 93 };
+        let show = match id {
+            101 => (20, 25, 40, 40),
+            102 => (71, 25, 126, 40),
+            RECORD..=DICTATION => (
+                13,
+                92 + (id - RECORD) * 47 + if id == DICTATION { 18 } else { 0 },
+                RAIL - 26,
+                41,
+            ),
+            103 => (43, h - 126, RAIL - 50, 29),
+            1 => (13, h - 79, RAIL - 26, 31),
+            117 => (13, h - 44, RAIL - 26, 31),
+            TITLE => (x, 17, w - 184, 38),
+            SUBTITLE if t.page != DICTATION => {
+                (x, 55, w - if t.page == RECORD { 148 } else { 0 }, 22)
+            }
+            104 if t.page == DICTATION => (x, 54, w, 22),
+            302 | 303 if t.page == DICTATION => (r - 91 + 46 * (id - 302), 24, 43, 29),
+            107 | 109 if t.page == DICTATION => (x + 49, 104 + 54 * ((id - 107) / 2), 160, 35),
+            108 | 110 if t.page == DICTATION => {
+                (x + 226, 104 + 54 * ((id - 108) / 2), w - 247, 215)
+            }
+            111 | 112 if t.page == DICTATION => (x + 19, 207 + 53 * (id - 111), w - 38, 40),
+            113 if t.page == DICTATION => (x, 333, w - 118, 31),
+            118 if t.page == DICTATION => (r - 98, 333, 98, 29),
+            114 if t.page == DICTATION => (x, 373, w, 26),
+            115 if t.page == DICTATION => (x + 15, 423, w - 30, h - 540),
+            116 if t.page == DICTATION => (x, h - 75, 200, 33),
+            _ if t.page == DICTATION => return None,
+            FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
+            ACTIVITY if stream => (x + 36, 108, 165, 20),
+            CLOCK if stream => (x + 21, 127, 161, 46),
+            WAVE if stream => (x + 188, 108, w - 392, 66),
+            START if stream => (
+                r - if t.running { 121 } else { 153 },
+                121,
+                if t.running { 99 } else { 131 },
+                41,
+            ),
+            PAUSE if stream && t.running => (r - 174, 121, 41, 41),
+            SOURCES if stream => (x, 203, 166, 29),
+            REFRESH if stream => (r - if t.three { 109 } else { 265 }, 203, 109, 29),
+            ADD if stream && !t.three => (r - 154, 203, 154, 29),
+            INPUT..=SECOND_APP if lane => (x + 41, row(group), w - 346, 235),
+            METER..=LAST_METER if lane => (r - 287, row(group) + 4, 118, 23),
+            FIRST_LANG..=LAST_LANG if lane && t.lanes[group as usize] => {
+                (r - 149 + (id % 2) * 43, row(group), 41, 29)
+            }
+            REMOVE..=LAST_REMOVE if lane && !t.running && (group != 1 || t.lanes[1]) => {
+                (r - 52, row(group), 37, 29)
+            }
+            TRANSLATE if stream => (x, toggle, 206, 31),
+            FLOAT if stream => (x + 232, toggle, 186, 31),
+            CHOOSE if t.page == FILE => (x, 92, w, 126),
+            LANGUAGE if t.page == FILE => (x, offset, 85, 34),
+            SOURCE_RU | SOURCE_EN if t.page == FILE => {
+                (x + 92 + (id - SOURCE_RU) * 43, offset + 3, 41, 29)
+            }
+            TRANSLATE if t.page == FILE => (x + 190, offset, 124, 34),
+            SWAP if t.page == TEXT => (x, offset, 240, 34),
+            CLEAR_TYPED if t.page == TEXT => (r - 238, offset, 90, 34),
+            TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
+            PROCESS if !stream => (r - 139, offset, 139, 34),
+            PROGRESS if !stream => (r - 293, offset, 146, 34),
+            MESSAGE if t.message => (x, result - 31, w, 24),
+            HEADER => (x + 16, result + 6, 155, 34),
+            COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 384, result + 8, 91, 30),
+            COPY_TRANSLATED if t.translation => (r - 292, result + 8, 106, 30),
+            EXPORT if t.export => (r - 183, result + 8, 134, 30),
+            CLEAR_RESULT if t.clear => (r - 44, result + 8, 33, 30),
+            RESULT if t.result => (x + 16, result + 58, w - 32, bottom - result - 71),
+            EMPTY if !t.result => (x + 16, result + 49, w - 32, bottom - result - 57),
+            _ => return None,
+        };
+        Some(show)
+    }
+}
+
+pub fn apply(window: HWND, screen: Screen, force: bool) {
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(window, &mut client);
+        let dpi = dpi(window);
+        let width = ((client.right * 96 + dpi / 2) / dpi).max(MIN_WIDTH);
+        let height = ((client.bottom * 96 + dpi / 2) / dpi).max(MIN_HEIGHT);
+        let old = get();
+        if !force
+            && old.screen == screen
+            && old.width == width
+            && old.height == height
+            && old.dpi == dpi
+        {
+            return;
+        }
+        let g = Geometry {
+            width,
+            height,
+            dpi,
+            screen,
+        };
+        CURRENT.set(g);
+        let mut item = GetWindow(window, GW_CHILD);
+        while !item.is_null() {
+            let id = GetDlgCtrlID(item);
+            if let Some((x, y, w, h)) = g.position(id) {
+                SetWindowPos(
+                    item,
+                    null_mut(),
+                    g.v(x),
+                    g.v(y),
+                    g.v(w).max(1),
+                    g.v(h).max(1),
+                    SWP_NOCOPYBITS | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+                InvalidateRect(item, null_mut(), 0);
+            } else if GetWindowLongW(item, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                ShowWindow(item, SW_HIDE);
+            }
+            item = GetWindow(item, GW_HWNDNEXT);
+        }
+        InvalidateRect(window, null_mut(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_fit_at_minimum_size() {
+        for page in RECORD..=DICTATION {
+            for busy in [false, true] {
+                let g = Geometry {
+                    width: MIN_WIDTH,
+                    height: MIN_HEIGHT,
+                    dpi: 96,
+                    screen: Screen {
+                        page,
+                        three: true,
+                        message: true,
+                        running: busy,
+                        lanes: [true; 3],
+                        result: true,
+                        copy: true,
+                        translation: true,
+                        export: !busy,
+                        clear: !busy,
+                    },
+                };
+                for id in 1..=468 {
+                    if let Some((x, y, w, h)) = g.position(id) {
+                        let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP) {
+                            30
+                        } else {
+                            h
+                        };
+                        assert!(
+                            w > 0
+                                && h > 0
+                                && x >= 0
+                                && y >= 0
+                                && x + w <= g.width
+                                && y + h <= g.height,
+                            "page={page} id={id} rect={x} {y} {w} {h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

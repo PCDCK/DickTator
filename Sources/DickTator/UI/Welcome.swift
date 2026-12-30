@@ -28,6 +28,7 @@ struct WelcomeView: View {
   static let width: CGFloat = 500
   @ObservedObject var status: WelcomeStatus
   @ObservedObject var settings: SettingsStore
+  var embedded = false
   @State private var test = ""
   @FocusState private var focused: Bool
   @Environment(\.controlActiveState) private var activity
@@ -77,18 +78,21 @@ struct WelcomeView: View {
     .foregroundStyle(palette.ink)
     .tint(palette.accent)
     .padding(.horizontal, 26).padding(.bottom, 23).padding(.top, 5)
-    .frame(width: Self.width)
+    .frame(width: embedded ? nil : Self.width)
+    .frame(maxWidth: embedded ? 640 : nil)
     .background(palette.surface.ignoresSafeArea())
     .onChange(of: status.testID) { test = "" }
   }
 
   private var heading: some View {
     HStack(spacing: 10) {
-      Image(nsImage: PulseArt.icon)
-        .resizable().interpolation(.high).frame(width: 68, height: 68)
-        .accessibilityHidden(true)
+      if !embedded {
+        Image(nsImage: PulseArt.icon)
+          .resizable().interpolation(.high).frame(width: 68, height: 68)
+          .accessibilityHidden(true)
+      }
       VStack(alignment: .leading, spacing: 5) {
-        Text("DickTator").font(.system(size: 25, weight: .bold)).tracking(-0.6)
+        Text(embedded ? "Диктовка" : "DickTator").font(.system(size: 25, weight: .bold)).tracking(-0.6)
         let unavailable = disconnected && status.display == .ready
         HStack(spacing: 6) {
           Circle().frame(width: 7, height: 7).accessibilityHidden(true)
@@ -123,7 +127,7 @@ struct WelcomeView: View {
       .accessibilityElement(children: .contain)
       .accessibilityLabel("Язык речи")
     }
-    .padding(.leading, -6)
+    .padding(.leading, embedded ? 0 : -6)
   }
 
   private var preferences: some View {
@@ -265,46 +269,4 @@ struct WelcomeView: View {
       }
     }
   }
-}
-
-final class WelcomeController: NSObject, NSWindowDelegate {
-  let status = WelcomeStatus()
-  private let settings: SettingsStore
-  private var window: NSWindow?
-
-  init(_ settings: SettingsStore) { self.settings = settings }
-
-  func refresh() {
-    status.refresh()
-    if window?.isVisible == true { refreshInputs() }
-  }
-  private func refreshInputs() {
-    let inputs = Microphone.available()
-    if status.inputs != inputs { status.inputs = inputs }
-  }
-  func clearTest() { status.testID = UUID() }
-
-  func show() {
-    status.refresh()
-    refreshInputs()
-    if window == nil {
-      let host = NSHostingController(rootView: WelcomeView(status: status, settings: settings))
-      host.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
-      let w = NSWindow(contentViewController: host)
-      w.styleMask = [.titled, .closable]
-      w.title = "DickTator"
-      w.titleVisibility = .hidden
-      w.titlebarAppearsTransparent = true
-      w.backgroundColor = PulsePalette.window
-      w.isReleasedWhenClosed = false
-      w.isRestorable = false
-      w.delegate = self
-      w.center()
-      window = w
-    }
-    NSApp.activate(ignoringOtherApps: true)
-    window?.makeKeyAndOrderFront(nil)
-  }
-  func close() { window?.close() }
-  func windowWillClose(_ notification: Notification) { window = nil }
 }

@@ -1,0 +1,223 @@
+use super::{
+    Control, Result,
+    audio::{self, Resampler},
+    export::Wave,
+};
+use std::{
+    path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    time::Duration,
+};
+
+pub(super) struct Packet {
+    pub track: usize,
+    pub rate: u32,
+    pub channels: usize,
+    pub samples: Vec<f32>,
+    pub end: Duration,
+}
+pub(super) struct Block {
+    pub track: usize,
+    pub pcm: Vec<f32>,
+}
+
+struct Source {
+    index: usize,
+    frames: u64,
+    filter: Resampler,
+    wav: Option<Wave>,
+    pending: Vec<f32>,
+}
+
+impl Source {
+    fn new(index: usize, rate: u32, channels: usize, folder: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            index,
+            frames: 0,
+            filter: Resampler::new(rate, channels)?,
+            wav: folder
+                .map(|dir| Wave::new(dir, index, rate, channels))
+                .transpose()?,
+            pending: Vec::new(),
+        })
+    }
+    fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.frames as f64 / self.filter.rate as f64)
+    }
+    fn write(
+        &mut self,
+        samples: &[f32],
+        end: bool,
+        speech: &SyncSender<Block>,
+        behind: &mut bool,
+    ) -> Result<()> {
+        if let Some(wav) = &mut self.wav {
+            wav.write(samples)?;
+            if end {
+                wav.finish()?;
+            }
+        }
+        self.frames += (samples.len() / self.filter.channels) as u64;
+        if !*behind {
+            self.pending.extend(self.filter.convert(samples, end));
+            if (end || self.pending.len() >= 800) && !self.pending.is_empty() {
+                let block = Block {
+                    track: self.index,
+                    pcm: std::mem::take(&mut self.pending),
+                };
+                // Keep the source files even if speech inference can't keep up.
+                if speech.try_send(block).is_err() {
+                    *behind = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pad(
+        &mut self,
+        until: Duration,
+        speech: &SyncSender<Block>,
+        behind: &mut bool,
+    ) -> Result<()> {
+        let target = (until.as_secs_f64() * self.filter.rate as f64).round() as u64;
+        let mut gap = target.saturating_sub(self.frames);
+        let silence = [0.; 8192];
+        while gap > 0 {
+            let n = gap.min(4096);
+            self.write(
+                &silence[..n as usize * self.filter.channels],
+                false,
+                speech,
+                behind,
+            )?;
+            gap -= n;
+        }
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        packet: Packet,
+        speech: &SyncSender<Block>,
+        behind: &mut bool,
+    ) -> Result<()> {
+        if packet.rate != self.filter.rate || packet.channels != self.filter.channels {
+            return Err("Формат источника изменился. Запусти запись заново.");
+        }
+        let frames = packet.samples.len() / packet.channels;
+        let start = packet
+            .end
+            .saturating_sub(Duration::from_secs_f64(frames as f64 / packet.rate as f64));
+        // WASAPI loopback can deliver no packets at all while an app is idle.
+        // Align the first packet and real gaps. Ignore ordinary scheduler jitter.
+        if self.frames == 0 || start > self.duration() + Duration::from_millis(120) {
+            self.pad(start, speech, behind)?;
+        }
+        self.write(&packet.samples, false, speech, behind)
+    }
+}
+
+pub(super) fn collect(
+    control: &Control,
+    count: usize,
+    folder: Option<&Path>,
+    rx: Receiver<Packet>,
+    speech: SyncSender<Block>,
+) -> Result<()> {
+    let mut sources: Vec<Option<Source>> = (0..count).map(|_| None).collect();
+    let mut behind = false;
+    let mut checked = Duration::ZERO;
+    loop {
+        let packet = match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(packet) => Some(packet),
+            Err(RecvTimeoutError::Timeout) if !control.stopped() => None,
+            Err(_) => break,
+        };
+        // Idle loopback devices can go minutes between packets. Advance their
+        // clocks with silence so speech can finalize and no burst of buffered
+        // silence overwhelms inference at stop. Leave room for scheduling jitter.
+        let now = packet
+            .as_ref()
+            .map_or_else(|| control.time().duration(), |p| p.end);
+        if now >= checked + Duration::from_millis(100) {
+            checked = now;
+            let target = now.saturating_sub(Duration::from_millis(200));
+            for source in sources.iter_mut().flatten() {
+                if source.duration() < target {
+                    control.lock().view.meters[source.index].level = 0;
+                    source.pad(target, &speech, &mut behind)?;
+                }
+            }
+        }
+        let Some(packet) = packet else { continue };
+        let index = packet.track;
+        let peak = packet
+            .samples
+            .iter()
+            .fold(0f32, |p, v| p.max(audio::sample(*v).abs()));
+        {
+            let mut state = control.lock();
+            let meter = &mut state.view.meters[index];
+            meter.level = (100. * peak.sqrt()).round() as u8;
+            meter.active |= peak > 1e-5;
+        }
+        let source = match &mut sources[index] {
+            Some(s) => s,
+            slot => slot.insert(Source::new(index, packet.rate, packet.channels, folder)?),
+        };
+        source.accept(packet, &speech, &mut behind)?;
+        if behind && folder.is_none() {
+            return Err("Распознавание не успевает за звуком");
+        }
+    }
+    let mut duration = control.time().duration();
+    for src in sources.iter().flatten() {
+        duration = duration.max(src.duration());
+    }
+    for (i, src) in sources.into_iter().enumerate() {
+        // Keep the same timeline even if a selected app never played any sound.
+        let mut src = match src {
+            Some(s) => s,
+            None if folder.is_some() => Source::new(i, 48000, 2, folder)?,
+            None => continue,
+        };
+        src.pad(duration, &speech, &mut behind)?;
+        src.write(&[], true, &speech, &mut behind)?;
+    }
+    if behind {
+        return Err("Дорожки записаны. Обработай их в «Файлах» для полной расшифровки.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tracks_preserve_leading_silence_and_are_aligned() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut src = Source::new(1, 48000, 2, None).unwrap();
+        let mut behind = false;
+        src.accept(
+            Packet {
+                track: 1,
+                channels: 2,
+                rate: 48000,
+                samples: vec![0.5; 9600],
+                end: Duration::from_millis(350),
+            },
+            &tx,
+            &mut behind,
+        )
+        .unwrap();
+        src.pad(Duration::from_secs(1), &tx, &mut behind).unwrap();
+        src.write(&[], true, &tx, &mut behind).unwrap();
+        assert!(!behind);
+        let data: Vec<f32> = rx.try_iter().flat_map(|chunk| chunk.pcm).collect();
+        assert_eq!(data.len(), 16000);
+        assert!(data[..3950].iter().all(|v| *v == 0.));
+        assert!((data[4100] - 0.5).abs() < 0.001);
+        assert!(data[5700..].iter().all(|v| *v == 0.));
+    }
+}

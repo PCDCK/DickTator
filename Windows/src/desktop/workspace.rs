@@ -1,0 +1,648 @@
+//! Per-tab state is independent. One stream group may use capture devices,
+//! while translation and import can each run concurrently without opening one.
+use super::{
+    audio::{self, Device, Source},
+    files,
+    layout::{self, *},
+    loopback, paint,
+    project::{Project, timestamp},
+    settings, target,
+    ui::Ui,
+};
+use dicktator_core::studio::Mode;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+
+struct Choice {
+    source: Option<Source>,
+    label: String,
+}
+
+#[derive(Default)]
+struct Rendered {
+    text: String,
+    time: String,
+    status: String,
+    progress: String,
+    caption: Option<(String, String, bool)>,
+}
+
+pub struct Workspace {
+    pub page: i32,
+    jobs: [Project; 4],
+    mics: Vec<Device>,
+    apps: Vec<loopback::Application>,
+    choices: [Vec<Choice>; 3],
+    rendered: Rendered,
+    copied_at: Option<Instant>,
+}
+
+impl Workspace {
+    pub fn new(ui: &Ui) -> Self {
+        let mut s = Self {
+            page: RECORD,
+            jobs: [Mode::Record, Mode::Live, Mode::File, Mode::Text].map(Project::new),
+            mics: vec![],
+            apps: vec![],
+            choices: Default::default(),
+            rendered: Rendered::default(),
+            copied_at: None,
+        };
+        s.refresh(ui);
+        s
+    }
+
+    pub fn busy(&self) -> bool {
+        self.jobs.iter().any(Project::busy)
+    }
+    pub fn timer_needed(&self) -> bool {
+        self.busy() || self.copied_at.is_some()
+    }
+    pub fn streaming(&self) -> bool {
+        self.jobs[..2].iter().any(|p| p.running)
+    }
+    fn active(&self) -> Option<usize> {
+        self.jobs.iter().position(|p| p.running)
+    }
+    pub fn paused(&self) -> bool {
+        self.active().is_some_and(|i| self.jobs[i].state.paused)
+    }
+    pub fn status(&self) -> Option<&'static str> {
+        self.active().map(|i| self.jobs[i].status())
+    }
+    fn index(&self) -> usize {
+        (self.page - RECORD) as usize
+    }
+
+    pub fn stop_all(&mut self) {
+        for job in &mut self.jobs {
+            job.stop();
+        }
+    }
+    pub fn suspend(&mut self, ui: &Ui) {
+        for job in &mut self.jobs {
+            job.suspend();
+        }
+        ui.hide_captions();
+        ui.title(TYPED, "");
+        ui.title(RESULT, "");
+        self.rendered = Rendered::default();
+        self.render(ui, true);
+    }
+
+    pub fn select(&mut self, page: i32, ui: &Ui) {
+        if !(RECORD..=DICTATION).contains(&page) {
+            return;
+        }
+        self.page = page;
+        self.rendered.text.clear();
+        if matches!(page, RECORD | LIVE) && !self.jobs[self.index()].running {
+            self.refresh(ui);
+        } else {
+            self.render(ui, true);
+        }
+        let field = match page {
+            TEXT => TYPED,
+            DICTATION => super::ui::TEST,
+            _ => page,
+        };
+        unsafe {
+            SetFocus(GetDlgItem(ui.main, field));
+        }
+    }
+
+    fn refresh(&mut self, ui: &Ui) {
+        self.mics = audio::devices().unwrap_or_default();
+        self.apps = loopback::applications().unwrap_or_default();
+        self.render(ui, true);
+    }
+
+    fn populate(&mut self, ui: &Ui) {
+        let job = &self.jobs[self.index()];
+        if !job.mode.streams() {
+            return;
+        }
+        for n in 0..3 {
+            let list = &mut self.choices[n];
+            list.clear();
+            if n == 0 {
+                list.push(Choice {
+                    source: None,
+                    label: "Микрофон выключен".into(),
+                });
+                list.push(Choice {
+                    source: Some(Source::Mic(String::new())),
+                    label: "Системный микрофон".into(),
+                });
+                list.extend(self.mics.iter().map(|m| Choice {
+                    source: Some(Source::Mic(m.id.clone())),
+                    label: m.name.clone(),
+                }));
+            } else {
+                let hint = if !loopback::supported() {
+                    "Системный звук выключен"
+                } else if self.apps.is_empty() {
+                    "Включи звук и обнови список"
+                } else {
+                    "Выбрать приложение"
+                };
+                list.push(Choice {
+                    source: None,
+                    label: hint.into(),
+                });
+                list.extend(self.apps.iter().map(|app| Choice {
+                    source: Some(Source::Application(app.clone())),
+                    label: app.name.clone(),
+                }));
+                if n == 1 {
+                    list.push(Choice {
+                        source: Some(Source::Speakers),
+                        label: "Весь звук Windows".into(),
+                    });
+                }
+            }
+            let current = &job.source[n];
+            let i = list
+                .iter()
+                .position(|item| &item.source == current)
+                .unwrap_or_else(|| {
+                    let name = match current {
+                        Some(Source::Application(a)) => format!("Недоступно · {}", a.name),
+                        _ => "Источник недоступен".into(),
+                    };
+                    list.push(Choice {
+                        source: current.clone(),
+                        label: name,
+                    });
+                    list.len() - 1
+                });
+            let id = INPUT + n as i32;
+            ui.choices(
+                id,
+                &list.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            );
+            ui.select(id, i);
+        }
+    }
+
+    pub fn file(&mut self, file: PathBuf, ui: &Ui) {
+        let job = &mut self.jobs[(FILE - RECORD) as usize];
+        if !job.busy() {
+            if job.file.as_ref() != Some(&file) {
+                job.clear();
+            }
+            job.file = Some(file);
+        }
+        self.select(FILE, ui);
+    }
+
+    pub fn action(&mut self, ui: &Ui, id: i32, notification: u32) {
+        match id {
+            RECORD..=DICTATION => {
+                self.select(id, ui);
+                return;
+            }
+            TRAY_STOP | TRAY_PAUSE | CAP_PAUSE | CAP_STOP | CAP_CLOSE => {
+                if let Some(i) = self.active() {
+                    let job = &mut self.jobs[i];
+                    match id {
+                        CAP_PAUSE | TRAY_PAUSE => job.pause(),
+                        CAP_CLOSE => job.floating = false,
+                        _ => job.stop(),
+                    }
+                    self.render(ui, true);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.page == DICTATION {
+            return;
+        }
+        let i = self.index();
+        let capturing = self.streaming();
+        let job = &mut self.jobs[i];
+        match id {
+            START | PROCESS if job.running => job.stop(),
+            PAUSE => job.pause(),
+            FLOAT => job.floating = ui.checked(FLOAT),
+            COPY_ORIGINAL | COPY_TRANSLATED => {
+                let translated = id == COPY_TRANSLATED;
+                if let Some(text) = job.text(translated) {
+                    if target::copy(ui.main, &text) {
+                        job.copied = Some(translated);
+                        self.copied_at = Some(Instant::now());
+                    } else {
+                        job.notice = "Буфер обмена занят. Попробуй ещё раз.".into();
+                    }
+                }
+            }
+            _ if job.busy() => return,
+            START | PROCESS => {
+                if job.mode.streams() && capturing {
+                    job.notice = "Сначала останови запись на другой вкладке.".into();
+                } else {
+                    let text = if job.mode == Mode::Text {
+                        ui.read(TYPED)
+                    } else {
+                        String::new()
+                    };
+                    if let Err(e) = job.start(text, &self.mics) {
+                        job.notice = e.into();
+                    }
+                    if job.running && job.mode.streams() {
+                        let token = job.session.as_ref().map(|s| s.stop.clone());
+                        super::CAPTURE_STOP.replace(token);
+                    }
+                }
+            }
+            REFRESH => {
+                self.refresh(ui);
+                return;
+            }
+            ADD => {
+                job.three = true;
+                self.refresh(ui);
+                return;
+            }
+            INPUT..=SECOND_APP if notification == CBN_SELCHANGE => {
+                let lane = (id - INPUT) as usize;
+                if let Some(choice) = ui.selection(id).and_then(|n| self.choices[lane].get(n)) {
+                    job.source[lane] = choice.source.clone();
+                    if choice.source == Some(Source::Speakers) {
+                        job.source[2] = None;
+                        job.three = false;
+                    }
+                    job.notice.clear();
+                }
+            }
+            FIRST_LANG..=LAST_LANG => {
+                job.languages[((id - FIRST_LANG) / 2) as usize] = (id % 2) as usize;
+            }
+            REMOVE..=LAST_REMOVE => {
+                let lane = (id - REMOVE) as usize;
+                job.source[lane] = if lane == 0 && job.source[0].is_none() {
+                    Some(Source::Mic(String::new()))
+                } else {
+                    None
+                };
+                if lane == 2 {
+                    job.three = false;
+                }
+                job.notice.clear();
+            }
+            FOLDER => {
+                if let Ok(path) = files::choose(ui.main, true) {
+                    if let Some(s) = path.to_str() {
+                        settings::write("StudioDirectory", s);
+                    }
+                    job.folder = Some(path);
+                    job.notice.clear();
+                }
+            }
+            EXPORT => {
+                if let Some(dir) = &job.state.folder {
+                    if !files::open_folder(ui.main, dir) {
+                        job.notice = "Не удалось открыть папку.".into();
+                    }
+                } else if let Ok(path) = files::choose(ui.main, true) {
+                    job.export(path);
+                }
+            }
+            TRANSLATE => job.translate = ui.checked(TRANSLATE),
+            CHOOSE => {
+                if let Ok(file) = files::choose(ui.main, false) {
+                    self.file(file, ui);
+                    return;
+                }
+            }
+            SOURCE_RU | SOURCE_EN => job.languages[0] = (id == SOURCE_EN) as usize,
+            SWAP => {
+                let translation = job.text(true);
+                job.languages[0] ^= 1;
+                job.clear();
+                if let Some(text) = translation {
+                    ui.title(TYPED, text.trim_end());
+                }
+            }
+            CLEAR_TYPED => {
+                job.clear();
+                ui.title(TYPED, "");
+            }
+            TYPED if notification == EN_CHANGE && self.page == TEXT => {
+                if !job.state.done && job.notice.is_empty() {
+                    return;
+                }
+                job.clear();
+            }
+            CLEAR_RESULT => job.clear(),
+            _ => return,
+        }
+        self.render(ui, true);
+    }
+
+    pub fn tick(&mut self, ui: &Ui) {
+        let mut changed = false;
+        let mut repaint = false;
+        if self
+            .copied_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1700))
+        {
+            for job in &mut self.jobs {
+                job.copied = None;
+            }
+            self.copied_at = None;
+            changed = true;
+        }
+        let i = self.index();
+        for (index, job) in self.jobs.iter_mut().enumerate() {
+            if job.busy() {
+                let before = job.screen(self.page);
+                job.tick();
+                if !job.busy() || (index == i && before != job.screen(self.page)) {
+                    changed = true;
+                }
+                if index == i || job.mode.streams() {
+                    repaint = true;
+                }
+            }
+        }
+        if changed || repaint {
+            self.render(ui, changed);
+        }
+    }
+
+    fn overlay(&mut self, ui: &Ui) {
+        let stream = self.jobs[..2].iter().find(|j| j.running);
+        if stream.is_none() {
+            super::CAPTURE_STOP.replace(None);
+        }
+        let caption = stream.filter(|j| j.floating && !j.stopping).map(|j| {
+            let (a, b) = j.captions();
+            (a, b, j.state.paused)
+        });
+        if caption != self.rendered.caption {
+            if let Some((a, b, paused)) = &caption {
+                ui.captions(a, b, *paused);
+            } else {
+                ui.hide_captions();
+            }
+            self.rendered.caption = caption;
+        }
+    }
+
+    fn render(&mut self, ui: &Ui, full: bool) {
+        self.overlay(ui);
+        let active = self.active().map_or(0, |i| RECORD + i as i32);
+        if self.page == DICTATION {
+            if full {
+                ui.title(TITLE, "Диктовка");
+                layout::apply(
+                    ui.main,
+                    Screen {
+                        page: DICTATION,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                paint::update_signal(
+                    ui.main,
+                    paint::Signal {
+                        active,
+                        ..Default::default()
+                    },
+                );
+                ui.refresh_editor();
+            }
+            return;
+        }
+        if full {
+            self.populate(ui);
+        }
+        let job = &self.jobs[self.index()];
+        if full {
+            controls(ui, job);
+        }
+        let cache = &mut self.rendered;
+        if job.mode.streams() {
+            let time = timestamp(job.state.duration_ms);
+            if full || time != cache.time {
+                ui.title(CLOCK, &time);
+                cache.time = time;
+            }
+            let status = job.status();
+            if full || cache.status != status {
+                ui.title(ACTIVITY, status);
+                cache.status = status.into();
+            }
+        } else {
+            let progress = if job.running {
+                job.state
+                    .progress
+                    .map_or_else(|| job.status().into(), |v| format!("{v}%"))
+            } else {
+                String::new()
+            };
+            if full || cache.progress != progress {
+                ui.title(PROGRESS, &progress);
+                cache.progress = progress;
+            }
+        }
+        if full || job.result != cache.text {
+            if !job.result.is_empty() {
+                ui.result(&job.result, job.running);
+            } else if !cache.text.is_empty() {
+                ui.title(RESULT, "");
+            }
+            cache.text.clone_from(&job.result);
+        }
+        let screen = job.screen(self.page);
+        layout::apply(ui.main, screen, false);
+        let signal = paint::Signal {
+            active,
+            ..job.signal
+        };
+        paint::update_signal(ui.main, signal);
+    }
+}
+
+fn controls(ui: &Ui, job: &Project) {
+    let mode = job.mode;
+    let (title, detail) = match mode {
+        Mode::Record => (
+            "Запись",
+            "Для каждого источника создаётся отдельная дорожка WAV.",
+        ),
+        Mode::Live => (
+            "Субтитры",
+            "Речь видна сразу. Аудио на диск не записывается.",
+        ),
+        Mode::File => ("Файлы", "Распознавание речи и перевод из локального файла."),
+        Mode::Text => ("Перевод", "Русский и английский в обе стороны, без сети."),
+    };
+    ui.title(TITLE, title);
+    ui.title(SUBTITLE, detail);
+    let idle = !job.busy();
+    if mode.streams() {
+        for n in 0..3 {
+            let index = n as usize;
+            ui.enable(INPUT + n, idle);
+            for lang in 0..2 {
+                let id = FIRST_LANG + 2 * n + lang;
+                ui.check(id, job.languages[index] == lang as usize);
+                ui.enable(id, idle && job.source[index].is_some());
+            }
+            ui.enable(REMOVE + n, idle && (n != 1 || job.source[index].is_some()));
+        }
+        ui.title(
+            REMOVE,
+            if job.source[0].is_some() {
+                "Выкл."
+            } else {
+                "Вкл."
+            },
+        );
+        let folder = job
+            .folder
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Папка записи");
+        ui.title(FOLDER, folder);
+        ui.title(
+            START,
+            if job.running {
+                "Стоп"
+            } else if mode == Mode::Record {
+                "Записать"
+            } else {
+                "Начать"
+            },
+        );
+        ui.enable(START, !job.stopping);
+        ui.title(
+            PAUSE,
+            if job.state.paused {
+                "Продолжить"
+            } else {
+                "Пауза"
+            },
+        );
+        ui.enable(PAUSE, !job.stopping);
+        ui.enable(REFRESH, idle);
+        ui.enable(
+            ADD,
+            idle && loopback::supported() && job.source[1] != Some(Source::Speakers),
+        );
+        ui.enable(FOLDER, idle);
+        ui.check(FLOAT, job.floating);
+    } else {
+        let file = job
+            .file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        ui.title(
+            CHOOSE,
+            file.unwrap_or("Перетащи файл или нажми, чтобы выбрать"),
+        );
+        ui.check(SOURCE_RU, job.languages[0] == 0);
+        ui.check(SOURCE_EN, job.languages[0] == 1);
+        ui.title(
+            SWAP,
+            if job.languages[0] == 0 {
+                "С русского на английский"
+            } else {
+                "С английского на русский"
+            },
+        );
+        ui.title(
+            PROCESS,
+            if job.running {
+                "Отмена"
+            } else if mode == Mode::Text {
+                "Перевести"
+            } else {
+                "Распознать"
+            },
+        );
+        ui.enable(
+            PROCESS,
+            !job.stopping && job.save.is_none() && (mode == Mode::Text || job.file.is_some()),
+        );
+        for id in [CHOOSE, SOURCE_RU, SOURCE_EN, SWAP, CLEAR_TYPED, TYPED] {
+            ui.enable(id, idle);
+        }
+    }
+    ui.enable(TRANSLATE, idle);
+    ui.title(
+        TRANSLATE,
+        if mode == Mode::File {
+            "Перевод"
+        } else {
+            "Перевод RU / EN"
+        },
+    );
+    ui.check(TRANSLATE, job.translate);
+    ui.title(MESSAGE, &job.notice);
+    ui.title(
+        HEADER,
+        if mode == Mode::Text {
+            "Перевод"
+        } else {
+            "Расшифровка"
+        },
+    );
+    ui.title(
+        COPY_ORIGINAL,
+        if job.copied == Some(false) {
+            "Готово"
+        } else {
+            "Текст"
+        },
+    );
+    ui.title(
+        COPY_TRANSLATED,
+        if job.copied == Some(true) {
+            "Готово"
+        } else if mode == Mode::Text {
+            "Скопировать"
+        } else {
+            "Перевод"
+        },
+    );
+    ui.title(
+        EXPORT,
+        if job.save.is_some() {
+            "Сохраняю…"
+        } else if job.state.folder.is_some() {
+            "Открыть папку"
+        } else {
+            "Сохранить"
+        },
+    );
+    ui.enable(EXPORT, idle);
+    ui.title(
+        EMPTY,
+        if job.running {
+            if mode.streams() {
+                "Ожидаю речь…"
+            } else {
+                job.status()
+            }
+        } else if job.state.done {
+            "Нет распознанных фраз"
+        } else if mode == Mode::Text {
+            "Здесь появится перевод"
+        } else if mode == Mode::File {
+            "После обработки можно сохранить текст и субтитры"
+        } else if job.translate {
+            "Здесь появятся речь и перевод"
+        } else {
+            "Здесь появится текст"
+        },
+    );
+}

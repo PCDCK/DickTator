@@ -110,3 +110,10 @@ pub fn set_startup(enabled: bool) -> bool {
     };
     status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
 }
+
+pub fn read(key: &str) -> Option<String> {
+    get(PREFS, key)
+}
+pub fn write(key: &str, value: &str) {
+    let _ = set(PREFS, key, value);
+}

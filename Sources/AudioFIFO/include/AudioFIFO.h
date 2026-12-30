@@ -8,6 +8,8 @@ AudioFIFO *fifo_create(unsigned channels);
 void fifo_destroy(AudioFIFO *q);
 void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames);
 unsigned fifo_read(AudioFIFO *q, AudioBufferList *destination);
+// Destination must hold capacityFrames * min(channels, 2) floats.
+unsigned fifo_read_pcm(AudioFIFO *q, float *out, unsigned capacityFrames);
 bool fifo_failed(AudioFIFO *q);
 void fifo_cancel(AudioFIFO *q);
 bool fifo_cancelled(AudioFIFO *q);

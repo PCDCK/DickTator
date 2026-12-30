@@ -1,45 +1,77 @@
-DickTator для Windows x64 · 0.3.0-preview.1
+DickTator для Windows x64 · 0.4.0-preview.1
 
-Распакуй архив в постоянную папку и открой DickTator.exe.
-Установка, права администратора и подключение к интернету не нужны.
+Распакуй весь ZIP в одну папку и открой DickTator.exe. Оставь рядом папки
+Translations и Licenses. Интернет, установщик и права администратора не нужны.
 Это предварительная сборка без подписи Authenticode.
 
-1. Дождись надписи «Можно диктовать». Язык по умолчанию — русский.
-2. Поставь курсор в поле проверки. Зажми F8, дождись «Слушаю» и скажи фразу.
-3. Отпусти F8, чтобы вставить текст. Для отмены нажми Esc во время записи.
-4. Нажми «В трей» и попробуй диктовку в пустом документе Блокнота.
-   Клик по значку открывает настройки. Правый клик открывает меню.
+Запись и субтитры
+1. Выбери микрофон или отключи его. Чтобы записать приложение, запусти в нём
+   звук, нажми «Обновить» и выбери нужный процесс. Можно добавить ещё один.
+   Для изоляции процесса и его дочерних процессов нужна сборка Windows 20348
+   или новее. Выбор «Весь звук Windows» захватывает устройство вывода по
+   умолчанию целиком. Этот вариант нужно выбрать явно.
+2. Для каждого источника укажи язык речи, RU или EN. Включи перевод, если
+   нужен второй язык. До старта проверь разрешения и согласие участников.
+3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
+   Нажми «Записать». Наблюдай за уровнем каждой дорожки. Пауза исключает
+   отрезок из результата. После «Стоп» дождись завершения обработки.
+4. В отдельной папке сеанса появятся WAV для каждого источника, tracks.txt
+   со списком дорожек и, если распознана речь, TXT, SRT и VTT. Дорожки длиннее
+   часа разбиваются на части. Перед записью проверь свободное место.
+5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
+   титров. Сохрани нужный текст перед новой сессией или выходом.
 
-Настройки
-• Язык речи, клавиша F8, F9 или F10 и микрофон выбираются в окне приложения.
-• «Доступ к микрофону» открывает системные разрешения для приложений.
-• Сними «Вставлять текст автоматически», если хочешь копировать каждую фразу вручную.
-• Для запуска при входе отметь соответствующий пункт. Перед переносом или
-  удалением файла отключи его и заверши приложение через меню трея.
+Файлы и перевод
+• Перетащи локальный аудиофайл в окно или выбери его через «Файлы». Выбери
+  язык речи и нажми «Распознать». Программа читает основную аудиодорожку.
+  Поддержка зависит от кодека, в том числе в M4A, MP4 и OGG.
+• Во вкладке «Перевод» задай направление, введи текст и нажми «Перевести».
+  Кнопка направления меняет языки местами и переносит готовый перевод во ввод.
+• Можно скопировать текст или сохранить результат на диск. Буфер обмена может
+  синхронизироваться средствами Windows. Проверяй важные имена и числа.
 
-Если текст не появился
-• «Текст готов» — фраза доступна для копирования 30 секунд.
-• «Проверь вставку» — сначала проверь редактор, чтобы избежать дубля.
-• Копирование по кнопке заменяет текущее содержимое буфера обмена.
-  История буфера и сторонние менеджеры могут сохранить фразу.
-• Если клавиша занята другой программой, выбери другую. Если нет звука,
-  проверь выбранное устройство и доступ классических приложений к микрофону.
+Диктовка
+• Выбери язык, клавишу F8, F9 или F10 и микрофон. Поставь курсор в поле,
+  удерживай клавишу, дождись «Слушаю», произнеси фразу и отпусти. Esc отменяет.
+  Останови запись и субтитры, прежде чем использовать диктовку.
+• Если фокус или доступность поля нельзя подтвердить, скопируй текст вручную
+  в течение 30 секунд. Если видишь «Проверь вставку», сначала проверь поле.
+  Можно отключить автовставку. Диктовка не сохраняет аудиофайлы.
+• «Доступ к микрофону» открывает системные разрешения. Если клавиша занята,
+  выбери другую. Перед переносом программы отключи запуск при входе.
 
-На экране видна только последняя часть длинной фразы. При вставке и копировании
-используется весь результат. Перед отправкой проверь текст и имена.
-Приложение не нажимает Enter, не сохраняет аудио и не ведёт историю диктовки.
-TinyASR и Silero VAD встроены в исполняемый файл. Язык переключается вручную.
+Управление
+Ctrl+1…5 меняет вкладки. Ctrl+Enter запускает или останавливает обработку.
+Закрытие окна сворачивает приложение в трей. Во время записи в меню значка
+есть пауза и остановка. Блокировка сеанса останавливает захват. Заверши
+приложение через «Выйти» и дождись закрытия файлов перед извлечением диска.
 
-DickTator for Windows x64 · 0.3.0-preview.1
+DickTator for Windows x64 · 0.4.0-preview.1
 
-Extract the archive and run DickTator.exe. This unsigned preview works offline.
-Choose Английский for English speech. Focus the test field or a text editor,
-hold F8, wait for Слушаю, speak and release. Esc cancels. Use В трей to keep
-dictating with the window hidden. Click the tray icon to return to settings.
-If you see Текст готов, use Скопировать within 30 seconds. If you see
-Проверь вставку, check the editor before copying to avoid duplicates.
-Copy replaces the clipboard. Turn off launch at login before moving or deleting
-the executable. Review your text before sending it.
+Extract the entire ZIP and keep Translations and Licenses beside DickTator.exe.
+This unsigned preview runs locally without an installer or administrator rights.
 
-https://github.com/elaylama/DickTator
-See LICENSE.txt and Licenses for credits and license terms.
+• Запись (Record). Select the microphone or switch it off. Play sound in an
+  application, refresh and select its process. Each input has its own RU/EN
+  spoken language and an optional translation to the other language. Up to two
+  application process trees can be recorded on build 20348 or later. Explicit
+  whole-system capture uses the default playback endpoint. Check consent and
+  disk space before starting. The default location is Music\DickTator.
+• Записать starts a recording. Pause removes the interval. Стоп finishes it.
+  Each session has a new folder with separate hourly WAV tracks, tracks.txt,
+  and TXT, SRT and WebVTT files if speech was detected.
+• Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
+  floating caption panel. Save text before starting over or quitting.
+• Файлы (Files). Drop or select local audio, choose the language and press
+  Распознать. The default audio track is decoded. Support depends on the codec.
+• Перевод (Translate). Choose the direction, enter text and press Перевести.
+  Swapping languages reuses the last result as input. Copy or save the output.
+  Clipboard history or sync can retain copied text. Check important details.
+• Диктовка (Dictation). Stop other capture sessions first. Choose F8, F9 or
+  F10, hold to speak and release to insert. Esc cancels. Turn off automatic
+  insertion for manual copying. If the target is uncertain, copy the result
+  within 30 seconds. Check the editor first to avoid inserting twice.
+• Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
+  Closing the window keeps the app running in the tray. Right-click its icon
+  to pause, stop or quit. A session lock stops capture. Wait for pending writes
+  before removing the drive. Disable launch at login before moving the app.

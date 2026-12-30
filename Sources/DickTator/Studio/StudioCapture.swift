@@ -1,0 +1,309 @@
+import AVFoundation
+import AudioFIFO
+import AudioToolbox
+import CoreAudio
+import Foundation
+
+private let noInput = StudioError("Микрофон недоступен. Проверь подключение и доступ к микрофону.")
+private let noTap = StudioError(
+  "Нет доступа к звуку. Проверь разрешение на запись системного аудио и перезапусти DickTator.")
+private let changed = StudioError("Источник звука изменился. Обнови список и запусти запись заново.")
+
+// One single-producer FIFO per input. Neither the AVAudioEngine tap nor
+// Core Audio's I/O proc allocates, calls the ML engine or waits on the disk.
+final class StudioPipe: @unchecked Sendable {
+  private let ring: OpaquePointer
+  private let signal: DispatchSourceUserDataAdd
+  private let queue = DispatchQueue(label: "DickTator.studio.pcm", qos: .userInitiated)
+  private let rate: UInt32
+  private let channels: Int
+  private let index: Int
+  private var session: StudioSession?
+  private var samples = [Float](repeating: 0, count: 8192 * 2)
+  var received: UInt32 { fifo_count(ring) }
+
+  init(index: Int, rate: Double, channels: UInt32) throws {
+    guard rate.isFinite, (8000...192000).contains(rate), let ring = fifo_create(channels)
+    else { throw StudioError("Выбери источник звука с частотой от 8 до 192 кГц.") }
+    self.ring = ring
+    self.index = index
+    self.rate = UInt32(rate.rounded())
+    self.channels = Int(min(2, channels))
+    signal = DispatchSource.makeUserDataAddSource(queue: queue)
+    signal.setEventHandler { [weak self] in self?.drain() }
+    signal.activate()
+  }
+  deinit {
+    signal.cancel()
+    fifo_destroy(ring)
+  }
+  func attach(_ session: StudioSession) {
+    queue.sync {
+      self.session = session
+      _ = session.feed(index, rate: rate, channels: channels, pcm: samples, count: 0)
+    }
+  }
+  func push(_ audio: UnsafePointer<AudioBufferList>, frames: UInt32) {
+    fifo_push(ring, audio, frames)
+    signal.add(data: 1)
+  }
+  func finish() {
+    signal.cancel()
+    queue.sync {
+      drain()
+      session = nil
+    }
+  }
+  private func drain() {
+    guard let session else { return }
+    while !fifo_failed(ring) {
+      let frames = Int(fifo_read_pcm(ring, &samples, 8192))
+      if frames == 0 { break }
+      guard session.feed(index, rate: rate, channels: channels, pcm: samples, count: frames * channels)
+      else { return }
+    }
+    if fifo_failed(ring) {
+      fifo_cancel(ring)
+      session.fail("Не удалось принять звук вовремя. Проверь частоту и нагрузку на Mac.")
+    }
+  }
+}
+
+private protocol StudioInput: AnyObject {
+  func start(_ session: StudioSession) throws
+  func check() throws
+  func stop()
+}
+
+private final class StudioMicrophone: StudioInput {
+  private let device = AVAudioEngine()
+  private let pipe: StudioPipe
+  private var installed = false
+  private var observer: NSObjectProtocol?
+  private var last: UInt32 = 0
+
+  init(_ uid: String, index: Int) throws {
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw noInput }
+    let input = device.inputNode
+    if !uid.isEmpty {
+      guard let mic = Microphone.available().first(where: { $0.uid == uid }),
+        let unit = input.audioUnit
+      else { throw noInput }
+      var selected = mic.id
+      guard AudioUnitSetProperty(
+        unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &selected,
+        UInt32(MemoryLayout.size(ofValue: selected))) == noErr
+      else { throw noInput }
+    }
+    let format = input.outputFormat(forBus: 0)
+    guard format.commonFormat == .pcmFormatFloat32, format.channelCount > 0 else { throw noInput }
+    pipe = try StudioPipe(index: index, rate: format.sampleRate, channels: format.channelCount)
+  }
+
+  func start(_ session: StudioSession) throws {
+    pipe.attach(session)
+    device.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [pipe] buffer, _ in
+      pipe.push(buffer.audioBufferList, frames: buffer.frameLength)
+    }
+    installed = true
+    device.prepare()
+    do { try device.start() } catch { throw noInput }
+    observer = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: device, queue: nil
+    ) { [weak session] _ in session?.fail(changed.localizedDescription) }
+  }
+
+  func check() throws {
+    let count = pipe.received
+    guard count != last, device.isRunning,
+      AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    else { throw noInput }
+    last = count
+  }
+  func stop() {
+    if let observer { NotificationCenter.default.removeObserver(observer) }
+    observer = nil
+    device.stop()
+    if installed { device.inputNode.removeTap(onBus: 0) }
+    installed = false
+    pipe.finish()
+  }
+}
+
+@available(macOS 14.2, *)
+private final class StudioTap: StudioInput {
+  private let process: OutputProcess?
+  private var tap: AudioObjectID = 0
+  private var device: AudioDeviceID = 0
+  private var proc: AudioDeviceIOProcID?
+  private var pipe: StudioPipe?
+  private var format = AudioStreamBasicDescription()
+  private var started = false
+  private let queue = DispatchQueue(label: "DickTator.studio.tap", qos: .userInteractive)
+
+  init(_ selected: OutputProcess?, index: Int) throws {
+    process = selected
+    do {
+      let desc: CATapDescription
+      if let selected {
+        guard selected.exists else { throw changed }
+        desc = CATapDescription(stereoMixdownOfProcesses: [selected.id])
+      } else {
+        desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+      }
+      desc.uuid = UUID()
+      desc.name = "DickTator \(index + 1)"
+      desc.isPrivate = true
+      desc.muteBehavior = .unmuted
+      if #available(macOS 26.0, *) { desc.isProcessRestoreEnabled = false }
+      guard AudioHardwareCreateProcessTap(desc, &tap) == noErr else { throw noTap }
+      format = try tapFormat()
+      guard format.mFormatID == kAudioFormatLinearPCM,
+        format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+        format.mBitsPerChannel == 32, format.mBytesPerFrame > 0
+      else { throw changed }
+
+      let description: [String: Any] = [
+        kAudioAggregateDeviceNameKey: desc.name,
+        kAudioAggregateDeviceUIDKey: "DickTator.Tap.\(UUID().uuidString)",
+        kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceIsStackedKey: false,
+        kAudioAggregateDeviceTapAutoStartKey: false,
+        kAudioAggregateDeviceTapListKey: [
+          [kAudioSubTapUIDKey: desc.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]
+        ],
+      ]
+      guard AudioHardwareCreateAggregateDevice(description as CFDictionary, &device) == noErr
+      else { throw noTap }
+      let pipe = try StudioPipe(
+        index: index, rate: format.mSampleRate, channels: format.mChannelsPerFrame)
+      self.pipe = pipe
+      let stride = format.mBytesPerFrame
+      let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, data, _, _, _ in
+        guard data.pointee.mNumberBuffers > 0, data.pointee.mBuffers.mData != nil else { return }
+        let frames = data.pointee.mBuffers.mDataByteSize / stride
+        if frames > 0 { pipe.push(data, frames: frames) }
+      }
+      guard status == noErr, proc != nil else { throw noTap }
+    } catch {
+      stop()
+      throw error
+    }
+  }
+
+  private func tapFormat() throws -> AudioStreamBasicDescription {
+    var result = AudioStreamBasicDescription()
+    var property = AudioObjectPropertyAddress(
+      mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(MemoryLayout.size(ofValue: result))
+    guard AudioObjectGetPropertyData(tap, &property, 0, nil, &size, &result) == noErr
+    else { throw changed }
+    return result
+  }
+  func start(_ session: StudioSession) throws {
+    guard process?.exists != false, let proc else { throw changed }
+    pipe?.attach(session)
+    guard AudioDeviceStart(device, proc) == noErr else { throw noTap }
+    started = true
+  }
+  func check() throws {
+    let now = try tapFormat()
+    guard process?.exists != false, now.mSampleRate == format.mSampleRate,
+      now.mChannelsPerFrame == format.mChannelsPerFrame, now.mFormatFlags == format.mFormatFlags,
+      now.mBytesPerFrame == format.mBytesPerFrame
+    else { throw changed }
+  }
+
+  func stop() {
+    if let proc {
+      if started { AudioDeviceStop(device, proc) }
+      AudioDeviceDestroyIOProcID(device, proc)
+      self.proc = nil
+    }
+    if device != 0 { AudioHardwareDestroyAggregateDevice(device); device = 0 }
+    if tap != 0 { AudioHardwareDestroyProcessTap(tap); tap = 0 }
+    pipe?.finish()
+    pipe = nil
+  }
+}
+
+// All device creation and teardown is serialized off the UI thread, including
+// consent dialogs which can take an arbitrary amount of time. No default
+// device or system volume is changed.
+final class StudioCapture {
+  private let queue = DispatchQueue(label: "DickTator.studio.devices", qos: .userInitiated)
+  private var inputs: [StudioInput] = []
+  private var monitor: DispatchSourceTimer?
+  private var session: StudioSession?
+  private let cancelled = NSLock()
+  private var stopping = false
+
+  private var isStopping: Bool { cancelled.withLock { stopping } }
+
+  func start(
+    config: StudioConfig, sources: [StudioSource], resources: URL,
+    completion: @escaping (Result<StudioSession, Error>) -> Void
+  ) {
+    queue.async { [self] in
+      do {
+        if !sources.isEmpty { try StudioSource.validate(sources) }
+        for (i, item) in sources.enumerated() {
+          guard !isStopping else { throw StudioError("Запись отменена.") }
+          switch item {
+          case .microphone(let uid):
+            inputs.append(try StudioMicrophone(uid, index: i))
+          case .application(let process):
+            guard #available(macOS 14.2, *) else { throw noTap }
+            inputs.append(try StudioTap(process, index: i))
+          case .system:
+            guard #available(macOS 14.2, *) else { throw noTap }
+            inputs.append(try StudioTap(nil, index: i))
+          }
+        }
+        guard !isStopping else { throw StudioError("Запись отменена.") }
+        let session = try StudioSession(config, resources: resources)
+        self.session = session
+        for input in inputs {
+          guard !isStopping else { throw StudioError("Запись отменена.") }
+          try input.start(session)
+        }
+        if !inputs.isEmpty {
+          let timer = DispatchSource.makeTimerSource(queue: queue)
+          timer.schedule(deadline: .now() + 2, repeating: 1)
+          timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            do { for input in self.inputs { try input.check() } }
+            catch { self.finish(error.localizedDescription) }
+          }
+          monitor = timer
+          timer.activate()
+        }
+        DispatchQueue.main.async { completion(.success(session)) }
+      } catch {
+        let errorMessage = error.localizedDescription
+        let existing = session
+        finish(errorMessage)
+        DispatchQueue.main.async {
+          if let existing { completion(.success(existing)) }
+          else { completion(.failure(error)) }
+        }
+      }
+    }
+  }
+
+  func stop(completion: @escaping () -> Void = {}) {
+    cancelled.withLock { stopping = true }
+    queue.async { [self] in
+      finish(nil)
+      DispatchQueue.main.async { completion() }
+    }
+  }
+  private func finish(_ error: String?) {
+    monitor?.cancel()
+    monitor = nil
+    for input in inputs.reversed() { input.stop() }
+    inputs.removeAll()
+    if let error { session?.fail(error) } else { session?.stop() }
+    session = nil
+  }
+}

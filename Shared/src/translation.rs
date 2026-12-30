@@ -1,0 +1,114 @@
+//! Offline RU ↔ EN using the original compressed Firefox model attachments.
+//! No discovery or network features are linked into the translation engine.
+use fxtranslate::engine::Engine;
+use ruzstd::decoding::StreamingDecoder;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Read, path::Path};
+
+const MANIFEST: &str = include_str!("../../Resources/Translations.lock");
+const CORRUPT: &str = "Проверь целостность файлов перевода";
+const MISSING: &str = "Не найдены модели перевода. Распакуй приложение целиком.";
+
+pub struct Translator(Engine);
+
+fn weighted_file(root: &Path, name: &str) -> Result<Vec<u8>, &'static str> {
+    let mut row = MANIFEST
+        .lines()
+        .map(|s| s.split_ascii_whitespace())
+        .find(|r| r.clone().next() == Some(name))
+        .ok_or(MISSING)?;
+    let compressed = row.nth(1).ok_or(CORRUPT)?;
+    let plain = row.next().ok_or(CORRUPT)?;
+    let size = row
+        .next()
+        .ok_or(CORRUPT)?
+        .parse::<u64>()
+        .map_err(|_| CORRUPT)?;
+    let mut bytes = Vec::new();
+    fs::File::open(root.join(format!("{name}.zst")))
+        .map_err(|_| MISSING)?
+        .take(48 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CORRUPT)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != compressed {
+        return Err(CORRUPT);
+    }
+    let mut out = Vec::with_capacity(size as usize);
+    StreamingDecoder::new(bytes.as_slice())
+        .map_err(|_| CORRUPT)?
+        .take(size + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| CORRUPT)?;
+    if out.len() as u64 != size || format!("{:x}", Sha256::digest(&out)) != plain {
+        return Err(CORRUPT);
+    }
+    Ok(out)
+}
+
+impl Translator {
+    pub fn load(root: &Path, source: &str) -> Result<Self, &'static str> {
+        let pair = match source {
+            "ru" => "ruen",
+            "en" => "enru",
+            _ => return Err("Выбери русский или английский язык"),
+        };
+        let model = weighted_file(root, &format!("model.{pair}.intgemm.alphas.bin"))?;
+        let vocab = weighted_file(root, &format!("vocab.{pair}.spm"))?;
+        let engine = Engine::from_bytes(&model, &vocab, &vocab).map_err(|_| CORRUPT)?;
+        drop(model);
+        let lex = weighted_file(root, &format!("lex.50.50.{pair}.s2t.bin"))?;
+        Ok(Self(engine.with_shortlist_bytes(&lex)))
+    }
+
+    pub fn translate(&self, source: &str) -> String {
+        if source.trim().is_empty() {
+            return String::new();
+        }
+        self.0.translate_long(source.trim())
+    }
+}
+
+pub fn verify(root: &Path) -> Result<(), &'static str> {
+    for (lang, text, needle) in [
+        ("ru", "Сегодня хорошая погода.", "weather"),
+        ("en", "The weather is nice today.", "погод"),
+    ] {
+        let result = Translator::load(root, lang)?.translate(text);
+        if !result.to_lowercase().contains(needle) {
+            return Err(CORRUPT);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_known_models_are_read() {
+        let missing = Path::new("not-a-model-directory");
+        assert!(Translator::load(missing, "de").is_err());
+        assert!(weighted_file(missing, "unknown").is_err());
+        assert!(Translator::load(missing, "en").is_err());
+    }
+
+    #[test]
+    fn corrupt_archive_is_never_passed_to_the_decoder() {
+        let folder =
+            std::env::temp_dir().join(format!("dicktator-translation-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("model.ruen.intgemm.alphas.bin.zst");
+        fs::write(&file, b"broken").unwrap();
+        assert_eq!(Translator::load(&folder, "ru").err(), Some(CORRUPT));
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned translation files from the build scripts"]
+    fn both_directions_run_offline() {
+        let root = std::env::var_os("DICKTATOR_TEST_TRANSLATIONS")
+            .unwrap_or_else(|| "../Vendor/Models".into());
+        verify(Path::new(&root)).unwrap();
+    }
+}

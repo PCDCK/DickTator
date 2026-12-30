@@ -1,11 +1,26 @@
 pub use dicktator_core::{Decoder, LANGUAGES, suffix};
-use dicktator_core::{Files, Models};
+use dicktator_core::{
+    Files, Models,
+    studio::{Assets, SpeechModel},
+};
+use std::path::PathBuf;
+
+const ASR: &[u8] = include_bytes!("../../.build/Models/en-ru-uk.tzf");
+const VAD: &[u8] = include_bytes!("../../.build/Models/silero_vad.onnx");
+
+pub fn assets() -> Result<Assets, &'static str> {
+    let executable = std::env::current_exe().map_err(|_| "Не удалось определить путь программы")?;
+    let root = executable
+        .parent()
+        .ok_or("Не удалось найти папку программы")?;
+    Ok(Assets {
+        speech: SpeechModel::Embedded { asr: ASR, vad: VAD },
+        translations: PathBuf::from(root).join("Translations"),
+    })
+}
 
 pub fn load() -> Result<Models, &'static str> {
-    let mut models = Models::load(Files {
-        asr: include_bytes!("../../.build/Models/en-ru-uk.tzf"),
-        vad: include_bytes!("../../.build/Models/silero_vad.onnx"),
-    })?;
+    let mut models = Models::load(Files { asr: ASR, vad: VAD })?;
     models.set_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
     Ok(models)
 }

@@ -1,0 +1,120 @@
+import CTinyASR
+import Foundation
+
+enum StudioPage: String, CaseIterable {
+  case record, live, file, text, dictation
+
+  var streams: Bool { self == .record || self == .live }
+  var title: String {
+    switch self {
+    case .record: return "Запись"
+    case .live: return "Субтитры"
+    case .file: return "Файлы"
+    case .text: return "Перевод"
+    case .dictation: return "Диктовка"
+    }
+  }
+  var symbol: String {
+    switch self {
+    case .record: return "waveform"
+    case .live: return "captions.bubble"
+    case .file: return "doc.badge.arrow.up"
+    case .text: return "character.bubble"
+    case .dictation: return "mic"
+    }
+  }
+}
+
+struct StudioError: LocalizedError {
+  let errorDescription: String?
+  init(_ reason: String) { errorDescription = reason }
+}
+
+struct StudioTrack: Encodable {
+  let name: String
+  let language: String
+}
+
+struct StudioConfig: Encodable {
+  let mode: String
+  let tracks: [StudioTrack]
+  let translate: Bool
+  var input: String?
+  var output: String?
+  var text = ""
+}
+
+struct StudioSnapshot: Decodable, Equatable {
+  struct Meter: Decodable, Equatable {
+    var level = 0
+    var active = false
+    var draft = ""
+    var translated = ""
+  }
+  struct Cue: Decodable, Equatable {
+    let track, start, end: Int
+    let original, translated: String
+  }
+  var loading = false
+  var paused = false
+  var finishing = false
+  var done = false
+  var durationMs = 0
+  var progress: Int?
+  var meters: [Meter] = []
+  var recent: [Cue] = []
+  var count = 0
+  var folder: String?
+  var error = ""
+
+  static func timestamp(_ ms: Int) -> String {
+    String(format: "%02d:%02d:%02d", ms / 3_600_000, ms / 60000 % 60, ms / 1000 % 60)
+  }
+}
+
+// A handle owns the Rust worker. Strong references in the capture queues keep
+// it alive until their last buffer. No callbacks from Rust into Swift.
+final class StudioSession: @unchecked Sendable {
+  private let handle: OpaquePointer
+
+  private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
+    guard let pointer else { return "" }
+    defer { studio_string_free(pointer) }
+    return String(cString: pointer)
+  }
+
+  init(_ config: StudioConfig, resources: URL) throws {
+    let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
+    var error: UnsafeMutablePointer<CChar>?
+    guard let session = studio_start(json, resources.path, &error) else {
+      throw StudioError(Self.take(error))
+    }
+    handle = session
+  }
+  deinit { studio_free(handle) }
+
+  func feed(_ index: Int, rate: UInt32, channels: Int, pcm: UnsafePointer<Float>, count: Int) -> Bool {
+    studio_feed(handle, index, rate, channels, pcm, count)
+  }
+
+  func snapshot() throws -> StudioSnapshot {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let json = Self.take(studio_snapshot(handle))
+    return try decoder.decode(StudioSnapshot.self, from: Data(json.utf8))
+  }
+
+  func text(translated: Bool) -> String { Self.take(studio_text(handle, translated)) }
+  func cues() throws -> [StudioSnapshot.Cue] {
+    let json = Self.take(studio_cues(handle))
+    return try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
+  }
+
+  func save(to folder: URL) throws {
+    if let error = studio_export(handle, folder.path) { throw StudioError(Self.take(error)) }
+  }
+
+  func pause(_ paused: Bool) { studio_pause(handle, paused) }
+  func stop() { studio_stop(handle, nil) }
+  func fail(_ reason: String) { studio_stop(handle, reason) }
+}

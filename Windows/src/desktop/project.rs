@@ -1,0 +1,488 @@
+use super::{audio::Source, files, layout::*, paint::Signal, session::Session, settings};
+use crate::recognition::{LANGUAGES, suffix};
+use dicktator_core::studio::{Config, Cue, Mode, Snapshot, Track};
+use std::{
+    fmt::Write,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+type Saved = Result<PathBuf, &'static str>;
+
+pub struct Project {
+    pub mode: Mode,
+    pub source: [Option<Source>; 3],
+    pub languages: [usize; 3],
+    pub three: bool,
+    pub translate: bool,
+    pub floating: bool,
+    pub file: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
+    pub state: Snapshot,
+    pub running: bool,
+    pub stopping: bool,
+    pub session: Option<Session>,
+    pub tracks: Vec<Track>,
+    pub notice: String,
+    pub signal: Signal,
+    pub result: String,
+    pub copied: Option<bool>,
+    pub save: Option<Receiver<Saved>>,
+    discard: bool,
+}
+
+pub fn timestamp(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        ms / 3_600_000,
+        ms / 60000 % 60,
+        ms / 1000 % 60
+    )
+}
+
+fn transcript(mode: Mode, tracks: &[Track], cues: &[Cue]) -> String {
+    let mut out = String::new();
+    for cue in cues {
+        if mode == Mode::Text {
+            let _ = write!(out, "{}\r\n", cue.translated);
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\r\n");
+        }
+        let _ = write!(out, "{}   ", timestamp(cue.start));
+        if tracks.len() > 1 {
+            let _ = write!(out, "{}  ·  ", tracks[cue.track].name);
+        }
+        let _ = write!(out, "{}\r\n", cue.original);
+        if !cue.translated.is_empty() {
+            let _ = write!(out, "{}\r\n", cue.translated);
+        }
+    }
+    out
+}
+
+impl Project {
+    pub fn new(mode: Mode) -> Self {
+        let mut languages = [0, 1, 1];
+        let mut folder = None;
+        if mode.streams() {
+            languages[0] = usize::from(settings::read("StudioMic").as_deref() == Some("en"));
+            languages[1] = usize::from(settings::read("StudioApp").as_deref() != Some("ru"));
+            if mode == Mode::Record {
+                folder = settings::read("StudioDirectory")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .or_else(files::music);
+            }
+        } else {
+            let key = if mode == Mode::Text {
+                "StudioText"
+            } else {
+                "StudioFile"
+            };
+            languages[0] = usize::from(settings::read(key).as_deref() == Some("en"));
+        }
+        let translate = mode == Mode::Text
+            || settings::read(&format!("StudioTranslate{mode:?}")).as_deref() != Some("off");
+        Self {
+            mode,
+            source: [Some(Source::Mic(String::new())), None, None],
+            languages,
+            three: false,
+            translate,
+            floating: mode == Mode::Live,
+            file: None,
+            folder,
+            state: Snapshot::default(),
+            running: false,
+            stopping: false,
+            session: None,
+            tracks: vec![],
+            notice: String::new(),
+            signal: Signal::default(),
+            result: String::new(),
+            copied: None,
+            save: None,
+            discard: false,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running || self.save.is_some()
+    }
+    pub fn translated(&self) -> bool {
+        self.state.recent.iter().any(|c| !c.translated.is_empty())
+    }
+    pub fn status(&self) -> &'static str {
+        if self.stopping || self.state.finishing {
+            return "Завершаю…";
+        }
+        if self.state.paused {
+            return "Пауза";
+        }
+        if self.running {
+            if self
+                .session
+                .as_ref()
+                .and_then(|s| s.studio.as_ref())
+                .is_none()
+            {
+                return "Подключаю…";
+            }
+            return match self.mode {
+                Mode::Record => "Идёт запись",
+                Mode::Live => "Слушаю",
+                Mode::File => "Распознаю…",
+                Mode::Text => "Перевожу…",
+            };
+        }
+        if self.state.done {
+            if self.mode == Mode::Record && self.state.folder.is_some() {
+                "Запись завершена"
+            } else {
+                "Готово"
+            }
+        } else if self.mode == Mode::Record {
+            "Готов к записи"
+        } else {
+            "Готов к работе"
+        }
+    }
+
+    pub fn screen(&self, page: i32) -> Screen {
+        Screen {
+            page,
+            three: self.three,
+            running: self.running,
+            lanes: self.source.each_ref().map(Option::is_some),
+            result: !self.result.is_empty(),
+            copy: self.state.count > 0,
+            translation: self.translated(),
+            export: !self.running && (self.state.count > 0 || self.state.folder.is_some()),
+            clear: self.state.done && !self.busy(),
+            message: !self.notice.is_empty(),
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        text: String,
+        mics: &[super::audio::Device],
+    ) -> Result<(), &'static str> {
+        if self.busy() {
+            return Ok(());
+        }
+        let mut sources = vec![];
+        let mut tracks = vec![];
+        if self.mode.streams() {
+            for (i, source) in self.source.iter().enumerate() {
+                let Some(source) = source else { continue };
+                let name = match source {
+                    Source::Mic(id) if id.is_empty() => "Системный микрофон".into(),
+                    Source::Mic(id) => mics
+                        .iter()
+                        .find(|mic| &mic.id == id)
+                        .map(|mic| mic.name.clone())
+                        .ok_or("Микрофон недоступен. Обнови список устройств.")?,
+                    Source::Speakers => "Звук Windows".into(),
+                    Source::Application(app) => app.name.clone(),
+                };
+                tracks.push(Track {
+                    name,
+                    language: LANGUAGES[self.languages[i]].into(),
+                });
+                sources.push(source.clone());
+            }
+            if self.mode == Mode::Record && self.folder.is_none() {
+                return Err("Выбери папку записи.");
+            }
+            settings::write("StudioMic", LANGUAGES[self.languages[0]]);
+            settings::write("StudioApp", LANGUAGES[self.languages[1]]);
+        } else {
+            if self.mode == Mode::Text && text.trim().is_empty() {
+                return Err("Введи текст для перевода.");
+            }
+            if self.mode == Mode::File && self.file.is_none() {
+                return Err("Выбери аудиофайл.");
+            }
+            let lang = LANGUAGES[self.languages[0]];
+            settings::write(
+                if self.mode == Mode::Text {
+                    "StudioText"
+                } else {
+                    "StudioFile"
+                },
+                lang,
+            );
+            tracks.push(Track {
+                name: if self.mode == Mode::File {
+                    "Файл"
+                } else {
+                    "Текст"
+                }
+                .into(),
+                language: lang.into(),
+            });
+        }
+        settings::write(
+            &format!("StudioTranslate{:?}", self.mode),
+            if self.translate { "on" } else { "off" },
+        );
+        let config = Config {
+            mode: self.mode,
+            tracks: tracks.clone(),
+            translate: self.translate,
+            input: self.file.clone(),
+            output: self.folder.clone(),
+            text,
+        };
+        let session = Session::open(config, sources)?;
+        self.clear();
+        self.tracks = tracks;
+        self.session = Some(session);
+        self.running = true;
+        self.state.loading = true;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        if self.running
+            && !self.stopping
+            && self.mode.streams()
+            && let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
+        {
+            studio.pause(!self.state.paused);
+            self.state = studio.snapshot();
+        }
+    }
+    pub fn stop(&mut self) {
+        if self.running && !self.stopping {
+            self.stopping = true;
+            if let Some(session) = &self.session {
+                session.stop(self.mode.streams());
+            }
+        }
+    }
+    pub fn suspend(&mut self) {
+        self.file = None;
+        if self.busy() {
+            self.discard = true;
+            self.result.clear();
+            self.stop();
+        } else {
+            self.clear();
+        }
+    }
+    pub fn clear(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.session = None;
+        self.stopping = false;
+        self.state = Snapshot::default();
+        self.signal = Signal::default();
+        self.tracks.clear();
+        self.result.clear();
+        self.notice.clear();
+        self.copied = None;
+        self.discard = false;
+    }
+
+    pub fn text(&self, translated: bool) -> Option<String> {
+        let s = self.session.as_ref()?.studio.as_ref()?.text(translated);
+        (!s.is_empty()).then(|| s.replace('\n', "\r\n"))
+    }
+
+    pub fn export(&mut self, dir: PathBuf) {
+        if self.busy() || self.state.count == 0 {
+            return;
+        }
+        if let Some(session) = self.session.as_ref().and_then(|s| s.studio.clone()) {
+            let (tx, rx) = mpsc::channel();
+            self.save = Some(rx);
+            thread::spawn(move || {
+                let _ = tx.send(session.export(&dir));
+            });
+        }
+    }
+
+    pub fn tick(&mut self) {
+        if let Some(rx) = &self.save {
+            let saved = match rx.try_recv() {
+                Ok(saved) => saved,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Не удалось сохранить результат."),
+            };
+            self.save = None;
+            self.notice.clear();
+            match saved {
+                Ok(path) => self.state.folder = Some(path),
+                Err(error) => self.notice = error.into(),
+            }
+            if self.discard {
+                self.clear();
+            }
+        }
+        if !self.running {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let studio = match session.poll() {
+            Ok(Some(studio)) => studio,
+            Ok(None) => return,
+            Err(error) => {
+                self.state = Snapshot::default();
+                if !self.stopping {
+                    self.notice = error.into();
+                }
+                self.running = false;
+                self.stopping = false;
+                self.session = None;
+                return;
+            }
+        };
+        if self.stopping && !self.mode.streams() {
+            studio.stop();
+        }
+        self.state = studio.snapshot();
+        let state = &self.state;
+        self.signal.paused = state.paused;
+        self.signal.levels = [0; 3];
+        if self.mode.streams() && !state.paused && !state.done {
+            let mut meters = state.meters.iter();
+            for (i, source) in self.source.iter().enumerate() {
+                if source.is_some()
+                    && let Some(m) = meters.next()
+                {
+                    self.signal.levels[i] = m.level;
+                }
+            }
+            self.signal.wave.rotate_left(1);
+            self.signal.wave[79] = *self.signal.levels.iter().max().unwrap_or(&0);
+        }
+        if state.done {
+            self.running = false;
+            self.stopping = false;
+            if self.discard {
+                self.clear();
+                return;
+            }
+            self.result = transcript(self.mode, &self.tracks, &studio.cues());
+            if !state.error.is_empty() {
+                if state.error != "Обработка отменена" {
+                    self.notice = state.error.clone();
+                }
+            } else if state.count == 0 {
+                self.notice = if self.mode.streams() && state.meters.iter().all(|m| !m.active) {
+                    "Нет звука. Проверь источник и разрешения.".into()
+                } else {
+                    "Речь не распознана. Проверь язык и уровень звука.".into()
+                };
+            } else if self.mode.streams() {
+                let quiet = self
+                    .tracks
+                    .iter()
+                    .zip(&state.meters)
+                    .filter(|(_, m)| !m.active)
+                    .map(|(track, _)| track.name.clone())
+                    .collect::<Vec<_>>();
+                if !quiet.is_empty() {
+                    self.notice = format!("Без звука · {}", quiet.join(", "));
+                }
+            }
+        } else if !self.discard {
+            self.result = transcript(self.mode, &self.tracks, &state.recent);
+            for (i, meter) in state.meters.iter().enumerate() {
+                if !meter.draft.is_empty() {
+                    let _ = write!(
+                        self.result,
+                        "\r\n{}  ·  {}\r\n",
+                        self.tracks[i].name, meter.draft
+                    );
+                    if !meter.translated.is_empty() {
+                        let _ = write!(self.result, "{}\r\n", meter.translated);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn captions(&self) -> (String, String) {
+        let state = &self.state;
+        if state.paused {
+            return ("Пауза".into(), String::new());
+        }
+        let open = state
+            .meters
+            .iter()
+            .filter(|m| !m.draft.is_empty())
+            .collect::<Vec<_>>();
+        let (a, b) = if !open.is_empty() {
+            (
+                open.iter()
+                    .map(|m| m.draft.as_str())
+                    .collect::<Vec<_>>()
+                    .join("  ·  "),
+                open.iter()
+                    .map(|m| m.translated.as_str())
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ·  "),
+            )
+        } else if let Some(cue) = state.recent.last()
+            && state.duration_ms < cue.end + 6500
+        {
+            (cue.original.clone(), cue.translated.clone())
+        } else {
+            return (
+                if state.loading {
+                    "Подготовка…"
+                } else {
+                    "Ожидаю речь…"
+                }
+                .into(),
+                String::new(),
+            );
+        };
+        (suffix(&a, 105).into(), suffix(&b, 105).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn elapsed_time_does_not_wrap_at_one_hour() {
+        assert_eq!(timestamp(3_661_999), "01:01:01");
+        assert_eq!(timestamp(360_000_001), "100:00:00");
+    }
+    #[test]
+    fn transcript_preserves_timestamp_and_both_languages() {
+        let cues = [Cue {
+            start: 3020,
+            end: 4999,
+            track: 0,
+            original: "Hi".into(),
+            translated: "Привет".into(),
+        }];
+        let tracks = [
+            Track {
+                name: "One".into(),
+                language: "en".into(),
+            },
+            Track {
+                name: "Two".into(),
+                language: "ru".into(),
+            },
+        ];
+        assert_eq!(
+            transcript(Mode::Live, &tracks, &cues),
+            "00:00:03   One  ·  Hi\r\nПривет\r\n"
+        );
+        assert_eq!(transcript(Mode::Text, &tracks[..1], &cues), "Привет\r\n");
+    }
+}

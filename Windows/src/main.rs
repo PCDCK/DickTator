@@ -8,7 +8,11 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some("--self-test".as_ref()) {
-        return match recognition::self_test() {
+        let check = recognition::self_test().and_then(|()| {
+            dicktator_core::translation::verify(&recognition::assets()?.translations)
+                .map_err(String::from)
+        });
+        return match check {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");

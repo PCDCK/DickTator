@@ -5,6 +5,7 @@ import SwiftUI
 
 struct PulseMenuHeader: View {
   @ObservedObject var status: WelcomeStatus
+  var activity: String?
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
@@ -16,8 +17,8 @@ struct PulseMenuHeader: View {
       VStack(alignment: .leading, spacing: 3) {
         Text("DickTator").font(.system(size: 14, weight: .semibold))
         HStack(spacing: 6) {
-          Circle().fill(status.display.color(palette)).frame(width: 7, height: 7)
-          Text(status.display.title).font(.system(size: 12))
+          Circle().fill(activity != nil ? palette.accent : status.display.color(palette)).frame(width: 7, height: 7)
+          Text(activity ?? status.display.title).font(.system(size: 12))
         }
       }
       Spacer(minLength: 0)
@@ -31,7 +32,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private let settings: SettingsStore
   private let status: WelcomeStatus
-  private var lastStatus: PulseStatus?
+  private var lastStatus: String?
+  var activity: String?
+  var recording = false
+  var paused = false
+  var showStudio: () -> Void = {}
+  var pauseStudio: () -> Void = {}
+  var stopStudio: () -> Void = {}
   var showSetup: () -> Void = {}
   var checkUpdates: () -> Void = {}
 
@@ -49,10 +56,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   }
 
   func refreshStatus() {
-    guard lastStatus != status.display else { return }
-    lastStatus = status.display
-    item.button?.toolTip = "DickTator · " + status.display.title
-    item.button?.setAccessibilityValue(status.display.title)
+    let value = activity ?? status.display.title
+    guard lastStatus != value else { return }
+    lastStatus = value
+    item.button?.toolTip = "DickTator · " + value
+    item.button?.setAccessibilityValue(value)
+    if recording || status.phase == .listening {
+      let symbol = paused ? "pause.circle.fill" : "record.circle.fill"
+      let image = NSImage(systemSymbolName: symbol, accessibilityDescription: value)?
+        .withSymbolConfiguration(.init(paletteColors: [paused ? .systemOrange : .systemRed]))
+      image?.isTemplate = false
+      item.button?.image = image ?? PulseArt.menu
+    } else { item.button?.image = PulseArt.menu }
   }
 
   private func action(
@@ -89,11 +104,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     refreshStatus()
     menu.removeAllItems()
     let heading = NSMenuItem()
-    let header = NSHostingView(rootView: PulseMenuHeader(status: status))
+    let header = NSHostingView(rootView: PulseMenuHeader(status: status, activity: activity))
     header.frame.size = NSSize(width: 270, height: 54)
     heading.view = header
     heading.isEnabled = false
     menu.addItem(heading)
+    action(menu, "Открыть студию", #selector(studio), symbol: "macwindow")
+    if activity != nil {
+      if recording {
+        action(menu, paused ? "Продолжить" : "Пауза", #selector(pause),
+               symbol: paused ? "play.fill" : "pause.fill")
+      }
+      action(menu, recording ? "Остановить запись" : "Отменить обработку", #selector(stop),
+             symbol: "stop.fill")
+    }
     if !status.permissions {
       action(menu, "Настроить разрешения…", #selector(setup), symbol: "hand.raised")
     }
@@ -125,6 +149,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     action(menu, "Завершить DickTator", #selector(quit), symbol: "xmark.circle")
     menu.items.last?.keyEquivalent = "q"
   }
+  @objc private func studio() { showStudio() }
+  @objc private func pause() { pauseStudio() }
+  @objc private func stop() { stopStudio() }
   @objc private func setup() { showSetup() }
   @objc private func checkRelease() { checkUpdates() }
   @objc private func language(_ item: NSMenuItem) {
@@ -169,7 +196,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       .applicationIcon: PulseArt.icon,
       .credits: NSAttributedString(
         string:
-          "Локальная диктовка · TinyASR и Silero VAD\nУдерживай клавишу для записи, Esc для отмены."
+          "Локальная запись, диктовка и перевод\nTinyASR · Silero VAD · Firefox Translations"
       ),
     ])
   }

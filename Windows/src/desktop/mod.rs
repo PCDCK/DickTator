@@ -1,12 +1,27 @@
 mod audio;
 mod engine;
+mod files;
+mod layout;
+mod loopback;
+mod paint;
+mod project;
+mod session;
 mod settings;
 mod target;
 mod ui;
+mod workspace;
 
 use crate::recognition::LANGUAGES;
 use engine::{Engine, Event, Recording};
+use layout::{CAP_CLOSE, CAP_PAUSE, DICTATION, FILE, PROCESS, RECORD, START, TYPED};
 use settings::{KEYS, Settings};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use std::{
     process::ExitCode,
     ptr::null_mut,
@@ -15,6 +30,36 @@ use std::{
 };
 use target::{Outcome, Target};
 use ui::*;
+use workspace::Workspace;
+
+// A modal system loop may deliver a message straight to the dialog. The
+// callbacks only latch cancellation and never borrow App reentrantly.
+type StopFlag = Arc<AtomicBool>;
+thread_local! {
+    static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+    static SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+    static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+}
+
+fn interrupt() {
+    INTERRUPTED.set(true);
+    DICTATION_STOP.with_borrow(|flag| {
+        if let Some(stop) = flag {
+            stop.store(true, Ordering::Release);
+        }
+    });
+}
+fn suspend() {
+    interrupt();
+    SUSPENDED.set(true);
+    CAPTURE_STOP.with_borrow(|flag| {
+        if let Some(stop) = flag {
+            stop.store(true, Ordering::Release);
+        }
+    });
+}
+
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
@@ -76,6 +121,8 @@ enum Phase {
 
 struct App {
     ui: Ui,
+    studio: Workspace,
+    quitting: bool,
     engine: Engine,
     prefs: Settings,
     phase: Phase,
@@ -90,7 +137,10 @@ impl App {
         ui.settings(&prefs);
         ui.refresh_devices(&prefs.device);
         ui.check(STARTUP, settings::startup());
+        let studio = Workspace::new(&ui);
         let mut app = Self {
+            studio,
+            quitting: false,
             ui,
             prefs,
             engine,
@@ -117,11 +167,15 @@ impl App {
     }
 
     fn update_tray(&mut self) {
-        let title = format!(
-            "DickTator · {} · {}",
-            LANGUAGES[self.prefs.language].to_uppercase(),
-            KEYS[self.prefs.key].0
-        );
+        let title = if let Some(status) = self.studio.status() {
+            format!("DickTator · {status}")
+        } else {
+            format!(
+                "DickTator · {} · {}",
+                LANGUAGES[self.prefs.language].to_uppercase(),
+                KEYS[self.prefs.key].0
+            )
+        };
         self.tray =
             (self.tray && self.ui.tray(NIM_MODIFY, &title)) || self.ui.tray(NIM_ADD, &title);
         if !self.tray {
@@ -130,6 +184,11 @@ impl App {
     }
 
     fn timer(&self, ms: u32) {
+        let ms = if ms == 0 && self.studio.timer_needed() {
+            100
+        } else {
+            ms
+        };
         unsafe {
             if ms == 0 {
                 KillTimer(self.ui.main, TIMER);
@@ -151,6 +210,8 @@ impl App {
     }
 
     fn reset(&mut self) {
+        DICTATION_STOP.replace(None);
+        INTERRUPTED.set(false);
         unsafe {
             UnregisterHotKey(self.ui.main, CANCEL);
         }
@@ -179,6 +240,8 @@ impl App {
 
     fn begin(&mut self) {
         if !self.registered
+            || self.studio.streaming()
+            || self.quitting
             || !matches!(self.phase, Phase::Ready | Phase::Notice { .. })
             || !down(KEYS[self.prefs.key].1)
             || down(VK_ESCAPE)
@@ -198,6 +261,8 @@ impl App {
             self.ui.show();
             return;
         };
+        INTERRUPTED.set(false);
+        DICTATION_STOP.replace(Some(recording.cancelled.clone()));
         let target = if self.prefs.automatic {
             Target::capture()
         } else {
@@ -218,6 +283,22 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.studio.timer_needed() {
+            let status = self.studio.status();
+            self.studio.tick(&self.ui);
+            if self.studio.status() != status {
+                self.update_tray();
+            }
+            if !self.studio.timer_needed() && matches!(self.phase, Phase::Ready | Phase::Failed) {
+                self.timer(0);
+            }
+        }
+        if self.quitting && !self.studio.busy() {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return;
+        }
         match &mut self.phase {
             Phase::Loading => {
                 let ok = match self.engine.ready.try_recv() {
@@ -233,7 +314,8 @@ impl App {
             }
             Phase::Notice { until, .. } if Instant::now() >= *until => self.reset(),
             Phase::Active(gesture) => {
-                if down(VK_ESCAPE)
+                if INTERRUPTED.get()
+                    || down(VK_ESCAPE)
                     || down(VK_MENU)
                     || down(VK_CONTROL)
                     || down(VK_LWIN)
@@ -304,9 +386,33 @@ impl App {
         self.notice(title, &detail, Some(text));
     }
 
+    fn update_studio(&mut self) {
+        self.update_tray();
+        if !matches!(
+            self.phase,
+            Phase::Active(_) | Phase::Loading | Phase::Notice { .. }
+        ) {
+            self.timer(0);
+        }
+    }
+
+    fn quit(&mut self) {
+        self.quitting = true;
+        self.reset();
+        self.studio.stop_all();
+        if self.studio.busy() {
+            self.timer(100);
+        } else {
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
     fn action(&mut self, id: i32, notification: u32) {
         match id {
-            QUIT => unsafe { PostQuitMessage(0) },
+            QUIT => self.quit(),
+            _ if self.quitting => {}
             SHOW => {
                 self.ui.refresh_devices(&self.prefs.device);
                 self.ui.show();
@@ -332,12 +438,19 @@ impl App {
                         ShowWindow(self.ui.main, SW_HIDE);
                     }
                 } else {
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
+                    self.quit();
                 }
             }
+            RECORD..=layout::TRAY_PAUSE | CAP_PAUSE..=CAP_CLOSE => {
+                self.studio.action(&self.ui, id, notification);
+                self.update_studio();
+            }
             PRIVACY => self.ui.privacy(),
+            CLEAR => self.ui.clear_test(),
+            TEST if notification == EN_CHANGE => self.ui.refresh_editor(),
+            TEST if notification == EN_SETFOCUS || notification == EN_KILLFOCUS => {
+                self.ui.repaint()
+            }
             STARTUP => {
                 if !settings::set_startup(self.ui.checked(STARTUP)) {
                     self.ui.check(STARTUP, settings::startup());
@@ -345,16 +458,11 @@ impl App {
                 }
             }
             MIC if notification == CBN_DROPDOWN => self.ui.refresh_devices(&self.prefs.device),
-            LANG | KEY | MIC if notification != CBN_SELCHANGE => {}
-            LANG | KEY | MIC | AUTO | RUSSIAN | ENGLISH => {
+            KEY | MIC if notification != CBN_SELCHANGE => {}
+            KEY | MIC | AUTO | RUSSIAN | ENGLISH => {
                 match id {
                     RUSSIAN => self.prefs.language = 0,
                     ENGLISH => self.prefs.language = 1,
-                    LANG => {
-                        if let Some(i) = self.ui.selection(LANG).filter(|&i| i < LANGUAGES.len()) {
-                            self.prefs.language = i;
-                        }
-                    }
                     KEY => {
                         if let Some(i) = self.ui.selection(KEY).filter(|&i| i < KEYS.len()) {
                             self.prefs.key = i;
@@ -383,21 +491,71 @@ impl App {
     }
 
     fn dispatch(&mut self, msg: &MSG) -> bool {
-        if msg.hwnd != self.ui.main && msg.hwnd != self.ui.overlay {
+        if SUSPENDED.replace(false) {
+            self.reset();
+            self.ui.clear_test();
+            self.studio.suspend(&self.ui);
+            self.update_studio();
+        } else if INTERRUPTED.replace(false) && matches!(self.phase, Phase::Active(_)) {
+            self.reset();
+        }
+        if msg.message == WM_KEYDOWN
+            && !matches!(self.phase, Phase::Active(_))
+            && !self.quitting
+            && unsafe { IsChild(self.ui.main, msg.hwnd) } != 0
+            && down(VK_CONTROL)
+        {
+            if (0x31..=0x35).contains(&msg.wParam) {
+                self.action(RECORD + (msg.wParam - 0x31) as i32, 0);
+                return true;
+            }
+            if msg.wParam == VK_RETURN as usize && self.studio.page != DICTATION {
+                self.action(
+                    if self.studio.page >= FILE {
+                        PROCESS
+                    } else {
+                        START
+                    },
+                    0,
+                );
+                return true;
+            }
+            if msg.wParam == 0x41 && unsafe { GetDlgCtrlID(msg.hwnd) } == TYPED {
+                unsafe {
+                    SendMessageW(msg.hwnd, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+                }
+                return true;
+            }
+        }
+        if msg.hwnd != self.ui.main && msg.hwnd != self.ui.overlay && msg.hwnd != self.ui.caption {
             return false;
         }
         match msg.message {
             ACTION => self.action((msg.wParam & 0xffff) as i32, (msg.wParam >> 16) as u32),
-            RESET => {
-                self.reset();
-                self.ui.clear_test();
+            RESET => {}
+            WM_DROPFILES => {
+                let file = files::dropped(msg.wParam as _);
+                if !self.quitting
+                    && !matches!(self.phase, Phase::Active(_))
+                    && let Some(path) = file
+                {
+                    self.studio.file(path, &self.ui);
+                }
             }
             WM_HOTKEY if msg.wParam == TALK as usize => self.begin(),
             WM_HOTKEY if msg.wParam == CANCEL as usize => self.reset(),
             WM_TIMER if msg.wParam == TIMER => self.tick(),
             TRAY if !matches!(self.phase, Phase::Active(_)) => match msg.lParam as u32 {
                 WM_LBUTTONUP => self.action(SHOW, 0),
-                WM_RBUTTONUP => self.action(self.ui.menu(self.prefs.language), 0),
+                WM_RBUTTONUP => self.action(
+                    self.ui.menu(
+                        self.prefs.language,
+                        self.studio.busy(),
+                        self.studio.paused(),
+                        self.studio.streaming(),
+                    ),
+                    0,
+                ),
                 _ => {}
             },
             RESTYLE => self.ui.style(),

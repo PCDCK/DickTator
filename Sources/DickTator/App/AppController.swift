@@ -1,40 +1,56 @@
 import AppKit
 import Core
 
-final class AppController: NSObject, NSApplicationDelegate {
+@MainActor final class AppController: NSObject, NSApplicationDelegate {
   private let settings = SettingsStore()
-  private lazy var menu = MenuBarController(settings, status: welcome.status)
-  @MainActor private lazy var updates = UpdateController(status: welcome.status)
+  private let status = WelcomeStatus()
+  private lazy var studio = StudioWorkspace(settings: settings, status: status)
+  private lazy var menu = MenuBarController(settings, status: status)
+  private lazy var updates = UpdateController(status: status)
   private lazy var dictation = DictationController(settings)
   private lazy var keys = HotkeyManager(settings)
-  private lazy var welcome = WelcomeController(settings)
   private var permissionCheck: Timer?
   private var monitoring = false
+  private var suspended = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
-    menu.showSetup = { [weak self] in self?.showWelcome() }
+    configureEditing()
+    menu.showSetup = { [weak self] in self?.studio.show(.dictation) }
+    menu.showStudio = { [weak self] in self?.studio.show(self?.studio.current?.page) }
+    menu.pauseStudio = { [weak self] in self?.studio.recording?.pause() }
+    menu.stopStudio = { [weak self] in self?.studio.current?.stop() }
     menu.checkUpdates = { [weak self] in self?.updates.show() }
+    studio.onCheckUpdates = menu.checkUpdates
+    studio.changed = { [weak self] in
+      guard let self else { return }
+      let active = self.studio.current
+      self.menu.activity = active.map { "\($0.page.title) · \($0.activity)" }
+      self.menu.recording = self.studio.recording != nil
+      self.menu.paused = self.studio.recording?.snapshot.paused == true
+      self.menu.refreshStatus()
+    }
     settings.shortcutChanged = { [weak self] in
       guard let self else { return }
       if self.monitoring { self.keys.install() }
     }
-    welcome.status.finish = { [weak self] in
+    status.finish = { [weak self] in
       guard PermissionManager.ready else { return }
       self?.settings.configured = true
-      self?.welcome.close()
+      self?.studio.hide()
     }
     dictation.update = { [weak self] phase in
-      self?.welcome.status.phase = phase
+      self?.status.phase = phase
       self?.menu.refreshStatus()
     }
-    keys.onAction = { [weak self] action in self?.dictation.handle(action) ?? false }
-    dictation.load { [weak self] success in
-      guard let self else { return }
-      if !success { self.showWelcome() }
-      self.checkPermissions()
+    keys.onAction = { [weak self] action in
+      guard let self, self.studio.recording == nil else { return false }
+      return self.dictation.handle(action)
     }
-    if !settings.configured || !PermissionManager.ready { showWelcome() }
+    dictation.load { [weak self] _ in self?.checkPermissions() }
+    let reason = NSAppleEventManager.shared().currentAppleEvent?
+      .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+    if reason != OSType(keyAELaunchedAsLogInItem) { studio.show() }
     let workspace = NSWorkspace.shared.notificationCenter
     for event in [
       NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
@@ -59,47 +75,73 @@ final class AppController: NSObject, NSApplicationDelegate {
       name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
     scheduleChecks()
   }
-  private func showWelcome() { welcome.show() }
+
+  // An accessory app doesn't get the standard Edit menu from a storyboard.
+  private func configureEditing() {
+    let main = NSMenu()
+    let edit = NSMenu(title: "Правка")
+    for (title, selector, key) in [
+      ("Отменить", Selector(("undo:")), "z"), ("Вернуть", Selector(("redo:")), "Z"),
+      ("Вырезать", #selector(NSText.cut(_:)), "x"), ("Копировать", #selector(NSText.copy(_:)), "c"),
+      ("Вставить", #selector(NSText.paste(_:)), "v"),
+      ("Выбрать всё", #selector(NSText.selectAll(_:)), "a"),
+    ] {
+      edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
+    }
+    let application = NSMenu()
+    application.addItem(withTitle: "Скрыть окно", action: #selector(NSWindow.performClose(_:)),
+                        keyEquivalent: "w")
+    application.addItem(withTitle: "Завершить DickTator", action: #selector(NSApp.terminate(_:)),
+                        keyEquivalent: "q")
+    main.addItem(withTitle: "DickTator", action: nil, keyEquivalent: "").submenu = application
+    main.addItem(withTitle: "Правка", action: nil, keyEquivalent: "").submenu = edit
+    NSApp.mainMenu = main
+  }
+
   private func scheduleChecks() {
     permissionCheck?.invalidate()
-    let timer = Timer(timeInterval: monitoring ? 5 : 1, repeats: true) { [weak self] _ in
-      self?.checkPermissions()
+    let timer = Timer(timeInterval: monitoring || studio.page != .dictation ? 5 : 1, repeats: true) {
+      [weak self] _ in Task { @MainActor in self?.checkPermissions() }
     }
     timer.tolerance = 0.25
     RunLoop.main.add(timer, forMode: .common)
     permissionCheck = timer
   }
-  private var suspended = false
   private func checkPermissions() {
-    welcome.refresh()
+    status.refresh()
+    if studio.visible && studio.page == .dictation {
+      let inputs = Microphone.available()
+      if status.inputs != inputs { status.inputs = inputs }
+    }
     menu.refreshStatus()
     let shouldMonitor = !suspended && PermissionManager.ready && dictation.loaded
     guard shouldMonitor != monitoring else { return }
     monitoring = shouldMonitor
-    if monitoring {
-      keys.install()
-    } else {
+    if monitoring { keys.install() }
+    else {
       keys.uninstall()
       dictation.cancel()
-      if !suspended { showWelcome() }
     }
     scheduleChecks()
   }
   @objc private func focusChanged(_ note: Notification) { dictation.invalidateTarget() }
   @objc private func suspend(_ note: Notification) {
     suspended = true
-    welcome.clearTest()
+    studio.suspend()
     checkPermissions()
     dictation.cancel()
   }
   @objc private func resume(_ note: Notification) {
     suspended = false
+    studio.resume()
     checkPermissions()
   }
-  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
-  {
-    showWelcome()
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    studio.show()
     return true
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    studio.quit()
   }
   func applicationWillTerminate(_ notification: Notification) {
     permissionCheck?.invalidate()

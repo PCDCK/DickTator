@@ -1,0 +1,89 @@
+import AppKit
+import CoreAudio
+import Foundation
+
+struct OutputProcess: Equatable, Identifiable {
+  let id: AudioObjectID
+  let pid: pid_t
+  let name: String
+  var title: String { "\(name) · \(pid)" }
+  var key: String { "\(id)-\(pid)" }
+
+  static var supported: Bool {
+    if #available(macOS 14.2, *) { return true }
+    return false
+  }
+
+  static func available() -> [Self] {
+    guard #available(macOS 14.2, *) else { return [] }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var property = address(kAudioHardwarePropertyProcessObjectList)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr, size > 0
+    else { return [] }
+    let stride = MemoryLayout<AudioObjectID>.stride
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / stride)
+    let result = ids.withUnsafeMutableBytes {
+      AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!)
+    }
+    guard result == noErr else { return [] }
+    return ids.prefix(Int(size) / stride).compactMap { id -> Self? in
+      let pid = pid_t(bitPattern: value(id, kAudioProcessPropertyPID))
+      guard pid > 0, pid != getpid(), value(id, kAudioProcessPropertyIsRunningOutput) != 0
+      else { return nil }
+      let app = NSRunningApplication(processIdentifier: pid)
+      var selector = address(kAudioProcessPropertyBundleID)
+      var bundle: Unmanaged<CFString>?
+      var bytes = UInt32(MemoryLayout.size(ofValue: bundle))
+      let status = AudioObjectGetPropertyData(id, &selector, 0, nil, &bytes, &bundle)
+      let fallback = status == noErr ? bundle?.takeRetainedValue() as String? : nil
+      let name = app?.localizedName ?? fallback ?? "Процесс"
+      return Self(id: id, pid: pid, name: name.isEmpty ? "Процесс" : name)
+    }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+  }
+
+  var exists: Bool {
+    guard #available(macOS 14.2, *) else { return false }
+    return pid > 0 && value(id, kAudioProcessPropertyPID) == UInt32(pid)
+  }
+}
+
+private func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+  .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+}
+
+private func value(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32 {
+  var property = address(selector)
+  var result: UInt32 = 0
+  var size = UInt32(MemoryLayout.size(ofValue: result))
+  guard AudioObjectGetPropertyData(id, &property, 0, nil, &size, &result) == noErr else { return 0 }
+  return result
+}
+
+enum StudioSource: Equatable {
+  case microphone(String)
+  case application(OutputProcess)
+  case system
+
+  var mic: Bool {
+    if case .microphone = self { return true }
+    return false
+  }
+
+  // A stale selection never changes into another app or the entire device.
+  static func validate(_ sources: [Self]) throws {
+    guard !sources.isEmpty else { throw StudioError("Выбери микрофон или звук приложения.") }
+    if sources.contains(.system) && sources.filter({ !$0.mic }).count > 1 {
+      throw StudioError("Весь системный звук уже включает приложения. Выбери один вариант.")
+    }
+    for (i, source) in sources.enumerated() {
+      guard !sources.prefix(i).contains(source) else {
+        throw StudioError("Один источник можно добавить только один раз.")
+      }
+      if case .application(let process) = source, !process.exists {
+        throw StudioError("Источник больше недоступен. Включи в нём звук и обнови список.")
+      }
+    }
+  }
+}

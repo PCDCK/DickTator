@@ -1,4 +1,4 @@
-//! WASAPI shared capture. A device is opened only for the duration of a gesture.
+//! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
 use super::Com;
 use std::{ptr, slice};
 use windows::{
@@ -19,7 +19,7 @@ pub struct Device {
     pub name: String,
 }
 
-fn enumerator() -> Result<IMMDeviceEnumerator> {
+pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
@@ -56,58 +56,117 @@ pub fn devices() -> Result<Vec<Device>> {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    Mic(String),
+    Speakers,
+    Application(super::loopback::Application),
+}
+
 pub struct Capture {
     reader: IAudioCaptureClient,
     client: IAudioClient,
+    process: Option<super::loopback::Process>,
+    pub rate: u32,
+    pub channels: usize,
     received: bool,
+    loopback: bool,
+    started: bool,
     _com: Com,
 }
 
 impl Capture {
     pub fn open(id: &str) -> Result<Self> {
+        let mut input = Self::prepare(&Source::Mic(id.into()), true)?;
+        input.start()?;
+        Ok(input)
+    }
+
+    pub fn prepare(source: &Source, dictation: bool) -> Result<Self> {
         let com = Com::worker()?;
+        let loopback = !matches!(source, Source::Mic(_));
+        let mut process = None;
         unsafe {
-            let devices = enumerator()?;
-            let device = if id.is_empty() {
-                devices.GetDefaultAudioEndpoint(eCapture, eConsole)?
-            } else {
-                // Do not silently record from another mic when the chosen one is gone.
-                devices.GetDevice(&HSTRING::from(id))?
+            let client: IAudioClient = match source {
+                Source::Mic(id) => {
+                    let devices = enumerator()?;
+                    let device = if id.is_empty() {
+                        devices.GetDefaultAudioEndpoint(eCapture, eConsole)?
+                    } else {
+                        devices.GetDevice(&HSTRING::from(id))?
+                    };
+                    device.Activate(CLSCTX_ALL, None)?
+                }
+                Source::Speakers => enumerator()?
+                    .GetDefaultAudioEndpoint(eRender, eConsole)?
+                    .Activate(CLSCTX_ALL, None)?,
+                Source::Application(app) => {
+                    let (client, owner) = app.open()?;
+                    process = Some(owner);
+                    client
+                }
             };
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let channels = if loopback { 2 } else { 1 };
+            let rate = if dictation {
+                dicktator_core::SAMPLE_RATE
+            } else {
+                48000
+            };
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
-                nChannels: 1,
-                nSamplesPerSec: dicktator_core::SAMPLE_RATE,
-                nAvgBytesPerSec: dicktator_core::SAMPLE_RATE * 2,
-                nBlockAlign: 2,
+                nChannels: channels as u16,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * (channels as u32 * 2),
+                nBlockAlign: (channels * 2) as u16,
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
+            let mut flags =
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if loopback {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                flags,
                 2_000_000, // 200 ms in 100 ns units
                 0,
                 &format,
                 None,
             )?;
             let reader = client.GetService()?;
-            client.Start()?;
             Ok(Self {
                 reader,
                 client,
+                process,
+                rate,
+                channels,
                 received: false,
+                loopback,
+                started: false,
                 _com: com,
             })
         }
     }
 
-    pub fn stop(&self) -> Result<()> {
-        unsafe { self.client.Stop() }
+    pub fn start(&mut self) -> Result<()> {
+        unsafe { self.client.Start()? }
+        self.started = true;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if self.started {
+            unsafe { self.client.Stop()? }
+            self.started = false;
+        }
+        Ok(())
     }
 
     pub fn read(&mut self, buffer: &mut Vec<f32>) -> Result<()> {
+        if self.process.as_ref().is_some_and(|p| !p.alive()) {
+            return Err(E_FAIL.into());
+        }
         unsafe {
             while self.reader.GetNextPacketSize()? != 0 {
                 let mut data = ptr::null_mut();
@@ -117,20 +176,22 @@ impl Capture {
                 if frames == 0 {
                     break;
                 }
-                // The first packet can legitimately carry the discontinuity flag.
-                let gap =
-                    self.received && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
+                let samples = frames as usize * self.channels;
+                // Loopback may have no packets while the selected app is
+                // silent. The writer aligns these intervals to the same clock.
+                let gap = !self.loopback
+                    && self.received
+                    && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 if gap || (!silent && data.is_null()) {
                     self.reader.ReleaseBuffer(frames)?;
                     return Err(E_FAIL.into());
                 }
                 if silent {
-                    buffer.resize(buffer.len() + frames as usize, 0.0);
+                    buffer.resize(buffer.len() + samples, 0.0);
                 } else {
-                    // The requested format guarantees two bytes per frame. No
-                    // borrowed packet data survives the matching ReleaseBuffer.
-                    let bytes = slice::from_raw_parts(data, frames as usize * 2);
+                    // Exactly one little-endian i16 per channel per frame.
+                    let bytes = slice::from_raw_parts(data, samples * 2);
                     buffer.extend(
                         bytes
                             .as_chunks::<2>()
@@ -141,9 +202,18 @@ impl Capture {
                 }
                 self.reader.ReleaseBuffer(frames)?;
                 self.received = true;
+                if buffer.len() >= 32_768 {
+                    break;
+                }
             }
             Ok(())
         }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 

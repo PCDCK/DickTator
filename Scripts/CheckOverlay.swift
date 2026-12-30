@@ -164,6 +164,63 @@ import SwiftUI
     }
   }
 
+  static func checkStudio(_ theme: String) throws {
+    let name = "DickTator.Studio." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let status = WelcomeStatus()
+    status.mic = true
+    status.ax = true
+    status.phase = .ready
+    let workspace = StudioWorkspace(settings: SettingsStore(defaults), status: status, preferences: defaults)
+    let view = StudioView(studio: workspace)
+    let ideal = StudioView.ideal
+    let small = StudioView.minimum
+    try render(view, theme + "-studio", ideal.width, ideal.height)
+    let job = workspace.jobs[.record]!
+    let app = OutputProcess(id: 99, pid: 1234, name: "Player")
+    job.processes = [app]
+    job.lanes[1].source = .application(app)
+    job.tracks = [.init(name: "Микрофон", language: "ru"), .init(name: "Player", language: "en")]
+    job.levels = (0..<80).map { i in
+      Int(8 + abs(sin(Double(i) * 0.31) * sin(Double(i) * 0.81) * 90))
+    }
+    job.snapshot.durationMs = 83100
+    job.snapshot.meters = [.init(level: 57, active: true), .init(level: 83, active: true)]
+    job.snapshot.recent = [
+      .init(track: 0, start: 72200, end: 75010, original: "Когда начнём запись?",
+            translated: "When do we start recording?"),
+      .init(track: 1, start: 77000, end: 79010, original: "Let's start after the break.",
+            translated: "Давай начнём после перерыва."),
+    ]
+    job.snapshot.count = job.snapshot.recent.count
+    job.running = true
+    try render(view, theme + "-studio-record", ideal.width, ideal.height)
+    try render(StudioCaptions(job: job), theme + "-captions", 770, 146)
+    job.lanes.append(.init(microphone: false, source: .application(
+      .init(id: 100, pid: 4321, name: "Long audio application name for testing layout")), language: .english))
+    job.snapshot.meters.append(.init(level: 45, active: true))
+    job.error = "Источник больше недоступен. Включи в нём звук и обнови список."
+    try render(view, theme + "-studio-small", small.width, small.height)
+    job.running = false
+    job.error = ""
+    for page in [StudioPage.live, .file, .text, .dictation] {
+      workspace.page = page
+      if page == .text {
+        let text = workspace.jobs[.text]!
+        text.input = "Сегодня хорошая погода."
+        let cue = StudioSnapshot.Cue(track: 0, start: 0, end: 0, original: text.input,
+                                     translated: "The weather is nice today.")
+        text.history = [cue]
+        text.snapshot.done = true
+        text.snapshot.count = 1
+        text.snapshot.recent = [cue]
+      }
+      try render(view, theme + "-studio-" + page.rawValue, small.width, small.height)
+    }
+    print(theme, "studio panels and captions OK")
+  }
+
   static func comparison() throws {
     func snapshot(_ name: String, _ width: CGFloat) -> some View {
       let url = output.appendingPathComponent(name + ".png")
@@ -285,6 +342,7 @@ import SwiftUI
     let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
     for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
       a.appearance = NSAppearance(named: appearance)
+      try checkStudio(name)
       try checkUpdates(name)
       try contrast(name == "light" ? .light : .dark, name)
       func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }

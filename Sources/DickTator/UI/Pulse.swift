@@ -32,7 +32,7 @@ enum PulseArt {
 }
 
 extension Color {
-  fileprivate init(rgb: Int) {
+  init(rgb: Int) {
     self.init(
       .sRGB, red: Double((rgb >> 16) & 255) / 255,
       green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)

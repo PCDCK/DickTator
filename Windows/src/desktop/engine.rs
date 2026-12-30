@@ -23,7 +23,7 @@ pub enum Event {
 
 pub struct Recording {
     pub events: Receiver<Event>,
-    cancelled: Arc<AtomicBool>,
+    pub(super) cancelled: Arc<AtomicBool>,
 }
 
 impl Drop for Recording {

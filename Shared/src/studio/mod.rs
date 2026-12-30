@@ -1,0 +1,395 @@
+//! One bounded, local session. Platform audio adapters own their capture
+//! objects. The writer owns WAV handles, the speech worker owns all ML state.
+mod audio;
+#[cfg(feature = "c-api")]
+mod bridge;
+mod export;
+mod record;
+mod speech;
+
+use crate::{Files, LANGUAGES, Models};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const STOPPED: &str = "Обработка отменена";
+const MODEL: &str = "Не удалось открыть модели распознавания";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Record,
+    Live,
+    File,
+    Text,
+}
+
+impl Mode {
+    pub fn streams(self) -> bool {
+        matches!(self, Self::Record | Self::Live)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Track {
+    pub name: String,
+    pub language: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Config {
+    pub mode: Mode,
+    pub tracks: Vec<Track>,
+    pub translate: bool,
+    pub input: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl Config {
+    fn validate(&self) -> Result<()> {
+        if self.tracks.is_empty()
+            || self.tracks.len() > 4
+            || (!self.mode.streams() && self.tracks.len() != 1)
+        {
+            return Err("Выбери источник звука");
+        }
+        for track in &self.tracks {
+            if !LANGUAGES.contains(&track.language.as_str()) {
+                return Err("Выбери язык речи");
+            }
+            if track.name.trim().is_empty() || track.name.chars().any(char::is_control) {
+                return Err("Проверь название источника");
+            }
+        }
+        match self.mode {
+            Mode::Record if self.output.as_deref().is_none_or(|p| !p.is_absolute()) => {
+                Err("Выбери папку для записи")
+            }
+            Mode::File if self.input.as_deref().is_none_or(|p| !p.is_file()) => {
+                Err("Выбери аудиофайл")
+            }
+            Mode::Text if self.text.trim().is_empty() => Err("Введи текст для перевода"),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub enum SpeechModel {
+    Embedded {
+        asr: &'static [u8],
+        vad: &'static [u8],
+    },
+    Files(PathBuf),
+}
+
+impl SpeechModel {
+    fn load(self) -> Result<Models> {
+        let mut models = match self {
+            Self::Embedded { asr, vad } => Models::load(Files { asr, vad }),
+            Self::Files(root) => {
+                for row in include_str!("../../../Resources/Models.lock")
+                    .lines()
+                    .skip(1)
+                {
+                    let mut fields = row.split_ascii_whitespace();
+                    let mut file =
+                        File::open(root.join(fields.next().ok_or(MODEL)?)).map_err(|_| MODEL)?;
+                    let mut digest = Sha256::new();
+                    let mut buffer = vec![0; 256 * 1024];
+                    loop {
+                        let n = file.read(&mut buffer).map_err(|_| MODEL)?;
+                        if n == 0 {
+                            break;
+                        }
+                        digest.update(&buffer[..n]);
+                    }
+                    if format!("{:x}", digest.finalize()) != fields.nth(1).ok_or(MODEL)? {
+                        return Err(MODEL);
+                    }
+                }
+                Models::load_file(root.join("en-ru-uk.tzf"), root.join("silero_vad.onnx"))
+            }
+        }
+        .map_err(|_| MODEL)?;
+        models.set_threads(thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+        Ok(models)
+    }
+}
+
+pub struct Assets {
+    pub speech: SpeechModel,
+    pub translations: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Cue {
+    pub track: usize,
+    pub start: u64,
+    pub end: u64,
+    pub original: String,
+    pub translated: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Meter {
+    pub level: u8,
+    pub active: bool,
+    pub draft: String,
+    pub translated: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub loading: bool,
+    pub paused: bool,
+    pub finishing: bool,
+    pub done: bool,
+    pub duration_ms: u64,
+    pub progress: Option<u8>,
+    pub meters: Vec<Meter>,
+    pub recent: Vec<Cue>,
+    pub count: usize,
+    pub folder: Option<PathBuf>,
+    pub error: String,
+}
+
+#[derive(Default)]
+struct State {
+    view: Snapshot,
+    cues: Vec<Cue>,
+}
+
+impl State {
+    fn commit(&mut self, cue: Cue) {
+        self.view.count += 1;
+        if self.view.recent.len() == 12 {
+            self.view.recent.remove(0);
+        }
+        self.view.recent.push(cue.clone());
+        self.cues.push(cue);
+    }
+}
+
+struct Clock {
+    start: Option<Instant>,
+    before: Duration,
+}
+
+impl Clock {
+    fn duration(&self) -> Duration {
+        self.before + self.start.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+    fn set_paused(&mut self, paused: bool) {
+        self.before = self.duration();
+        self.start = (!paused).then(Instant::now);
+    }
+}
+
+struct Control {
+    state: Mutex<State>,
+    clock: Mutex<Clock>,
+    stop: AtomicBool,
+}
+
+impl Control {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn time(&self) -> MutexGuard<'_, Clock> {
+        self.clock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn stop(&self) {
+        let mut clock = self.time();
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            clock.set_paused(true);
+        }
+    }
+}
+
+pub struct Studio {
+    control: Arc<Control>,
+    tx: SyncSender<record::Packet>,
+    mode: Mode,
+    tracks: Vec<Track>,
+}
+
+impl Studio {
+    pub fn start(config: Config, assets: Assets) -> Result<Self> {
+        config.validate()?;
+        let state = State {
+            view: Snapshot {
+                loading: true,
+                meters: vec![Meter::default(); config.tracks.len()],
+                ..Default::default()
+            },
+            cues: Vec::new(),
+        };
+        let control = Arc::new(Control {
+            state: Mutex::new(state),
+            stop: AtomicBool::new(false),
+            clock: Mutex::new(Clock {
+                start: Some(Instant::now()),
+                before: Duration::ZERO,
+            }),
+        });
+        let (tx, rx) = mpsc::sync_channel(512);
+        let mode = config.mode;
+        let tracks = config.tracks.clone();
+        let worker = control.clone();
+        thread::Builder::new()
+            .name("studio".into())
+            .spawn(move || {
+                let outcome = speech::run(&config, assets, &worker, rx);
+                worker.stop();
+                let mut state = worker.lock();
+                if let Err(error) = outcome
+                    && state.view.error.is_empty()
+                {
+                    state.view.error = error.into();
+                }
+                state.cues.sort_by_key(|cue| (cue.start, cue.track));
+                state.view.recent = state.cues[state.cues.len().saturating_sub(12)..].to_vec();
+                if mode == Mode::Record
+                    && let Some(dir) = state.view.folder.clone()
+                {
+                    // A slow destination must not block status polls or the stop button.
+                    let cues = state.cues.clone();
+                    drop(state);
+                    let result = export::save(&dir, mode, &config.tracks, &cues);
+                    state = worker.lock();
+                    if let Err(error) = result {
+                        state.view.error = error.into();
+                    }
+                }
+                for m in &mut state.view.meters {
+                    m.level = 0;
+                    m.draft.clear();
+                    m.translated.clear();
+                }
+                state.view.loading = false;
+                state.view.done = true;
+            })
+            .map_err(|_| "Не удалось запустить обработку")?;
+        Ok(Self {
+            control,
+            tx,
+            mode,
+            tracks,
+        })
+    }
+
+    /// Input is normalized interleaved float PCM. Never block the platform
+    /// capture queue on inference or file writes. Dropped audio is an error.
+    pub fn feed(&self, track: usize, rate: u32, channels: usize, samples: &[f32]) -> bool {
+        if self.stopping() {
+            return false;
+        }
+        if track >= self.tracks.len()
+            || !(1..=2).contains(&channels)
+            || !(8000..=192000).contains(&rate)
+            || !samples.len().is_multiple_of(channels)
+            || samples.len() > 65536
+        {
+            self.fail(audio::FORMAT);
+            return false;
+        }
+        let clock = self.control.time();
+        if clock.start.is_none() {
+            return !self.stopping();
+        }
+        let packet = record::Packet {
+            track,
+            rate,
+            channels,
+            end: clock.duration(),
+            samples: samples.to_vec(),
+        };
+        let ok = self.tx.try_send(packet).is_ok();
+        drop(clock);
+        if !ok && !self.stopping() {
+            self.fail("Не удалось записать звук вовремя");
+        }
+        ok
+    }
+
+    pub fn pause(&self, paused: bool) {
+        if !self.mode.streams() {
+            return;
+        }
+        let mut clock = self.control.time();
+        if !self.stopping() {
+            clock.set_paused(paused);
+        }
+    }
+    pub fn stopping(&self) -> bool {
+        self.control.stopped()
+    }
+    pub fn stop(&self) {
+        self.control.stop();
+    }
+    pub fn fail(&self, error: &str) {
+        self.stop();
+        let mut state = self.control.lock();
+        if state.view.error.is_empty() {
+            state.view.error = error.into();
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        let mut view = self.control.lock().view.clone();
+        let clock = self.control.time();
+        view.finishing = self.stopping() && !view.done;
+        if self.mode.streams() {
+            view.duration_ms = clock.duration().as_millis() as u64;
+            view.paused = clock.start.is_none() && !self.stopping();
+        }
+        view
+    }
+
+    pub fn text(&self, translated: bool) -> String {
+        export::text(&self.control.lock().cues, &self.tracks, translated, false)
+    }
+    pub fn cues(&self) -> Vec<Cue> {
+        self.control.lock().cues.clone()
+    }
+    pub fn export(&self, parent: &Path) -> Result<PathBuf> {
+        let state = self.control.lock();
+        if !state.view.done || state.cues.is_empty() {
+            return Err("Нет готового текста");
+        }
+        let cues = state.cues.clone();
+        drop(state);
+        let folder = export::create_folder(parent)?;
+        let mode = if self.mode == Mode::Record {
+            Mode::File
+        } else {
+            self.mode
+        };
+        export::save(&folder, mode, &self.tracks, &cues)?;
+        if self.mode != Mode::Record {
+            self.control.lock().view.folder = Some(folder.clone());
+        }
+        Ok(folder)
+    }
+}
+impl Drop for Studio {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

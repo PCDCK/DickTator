@@ -1,0 +1,134 @@
+//! Shared ownership stays in Swift. Multiple audio queues may call feed on
+//! the same handle. The Rust handle's public API requires shared access only.
+use super::{Assets, Config, SpeechModel, Studio};
+use std::{
+    ffi::{CStr, CString, c_char},
+    path::Path,
+    ptr, slice,
+};
+
+fn owned(text: impl Into<Vec<u8>>) -> *mut c_char {
+    CString::new(text).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+unsafe fn utf8<'a>(value: *const c_char) -> Option<&'a str> {
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: the caller keeps each NUL-terminated argument valid for the call.
+    unsafe { CStr::from_ptr(value) }.to_str().ok()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_start(
+    json: *const c_char,
+    root: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut Studio {
+    let start = || {
+        let data = unsafe { utf8(json) }.ok_or("Не удалось прочитать параметры")?;
+        let config: Config = serde_json::from_str(data).map_err(|_| "Проверь параметры записи")?;
+        let folder = Path::new(unsafe { utf8(root) }.ok_or(super::MODEL)?);
+        Studio::start(
+            config,
+            Assets {
+                speech: SpeechModel::Files(folder.join("Models")),
+                translations: folder.join("Translations"),
+            },
+        )
+    };
+    match start() {
+        Ok(s) => Box::into_raw(Box::new(s)),
+        Err(e) => {
+            if let Some(out) = unsafe { error.as_mut() } {
+                *out = owned(e);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_feed(
+    handle: *const Studio,
+    track: usize,
+    rate: u32,
+    channels: usize,
+    pcm: *const f32,
+    count: usize,
+) -> bool {
+    // SAFETY: Swift's buffer is valid for count floats. feed copies it before returning.
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if count == 0 {
+        return studio.feed(track, rate, channels, &[]);
+    }
+    if pcm.is_null() || count > 65536 {
+        return false;
+    }
+    studio.feed(track, rate, channels, unsafe {
+        slice::from_raw_parts(pcm, count)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_snapshot(handle: *const Studio) -> *mut c_char {
+    let Some(s) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(&s.snapshot()).map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_cues(handle: *const Studio) -> *mut c_char {
+    let Some(s) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(&s.cues()).map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_text(handle: *const Studio, translated: bool) -> *mut c_char {
+    unsafe { handle.as_ref() }.map_or(ptr::null_mut(), |s| owned(s.text(translated)))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_export(handle: *const Studio, folder: *const c_char) -> *mut c_char {
+    let Some(s) = (unsafe { handle.as_ref() }) else {
+        return owned("Нет результата");
+    };
+    let Some(dir) = (unsafe { utf8(folder) }) else {
+        return owned("Проверь папку");
+    };
+    s.export(Path::new(dir))
+        .err()
+        .map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_pause(handle: *const Studio, paused: bool) {
+    if let Some(s) = unsafe { handle.as_ref() } {
+        s.pause(paused);
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_stop(handle: *const Studio, error: *const c_char) {
+    if let Some(s) = unsafe { handle.as_ref() } {
+        if let Some(message) = unsafe { utf8(error) } {
+            s.fail(message);
+        } else {
+            s.stop();
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_free(handle: *mut Studio) {
+    // SAFETY: called once from deinit after all input callbacks release their object.
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_string_free(value: *mut c_char) {
+    // SAFETY: the caller returns exactly the allocation produced by owned.
+    if !value.is_null() {
+        drop(unsafe { CString::from_raw(value) });
+    }
+}

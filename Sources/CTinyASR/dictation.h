@@ -11,3 +11,18 @@ dictation_session *dictation_new(const tinyasr_models *model, const char *langua
 bool dictation_push(dictation_session *session, const float *pcm, size_t count, const char **preview);
 const char *dictation_finish(dictation_session *session);
 void dictation_free(dictation_session *session);
+
+// The Swift object owns the studio handle through its last capture callback.
+// Every returned string (including an error) must be freed with studio_string_free.
+typedef struct studio_handle studio_handle;
+studio_handle *studio_start(const char *config, const char *resources, char **error);
+bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,
+                 const float *pcm, size_t count);
+char *studio_snapshot(const studio_handle *);
+char *studio_cues(const studio_handle *);
+char *studio_text(const studio_handle *, bool translated);
+char *studio_export(const studio_handle *, const char *folder);
+void studio_pause(const studio_handle *, bool paused);
+void studio_stop(const studio_handle *, const char *error);
+void studio_free(studio_handle *);
+void studio_string_free(char *value);

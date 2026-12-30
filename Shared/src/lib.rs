@@ -1,6 +1,8 @@
 //! Streaming speech and transcript rules shared by the two desktop clients.
 #[cfg(feature = "c-api")]
 mod ffi;
+pub mod studio;
+pub mod translation;
 
 use std::time::Instant;
 use tinyasr::{Event, Options, Session, Word};
