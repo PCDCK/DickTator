@@ -332,14 +332,59 @@ try:
     print("Selective mute in WAV · consecutive silent 100 ms windows, second source still active",longest_run)
     assert longest_run>=9
     assert all(max(l[2:13])>20 and max(l[41:])>20 for l in levels)
+    iconic=func("IsIconic",W.BOOL,W.HWND)
+    def hidden():
+        return not visible(main) or bool(iconic(main))
+    def restore():
+        # Use the tray's own Show command, addressing only the app this test launched.
+        message(0,0x111,301)
+        wait(lambda: not hidden() and visible(control(400)),"same Studio window restored")
     def record_once(count):
         click(416)
         wait(lambda:ready(417),"record additional")
-        time.sleep(2.4)
-        click(416)
+        begun=time.monotonic()
+        if count==2:
+            message(0,0x10)  # close to the notification area
+        else:
+            message(0,0x112,0xF020)  # SC_MINIMIZE
+        wait(hidden,"close/minimize while capturing")
+        time.sleep(1.75 if count==2 else 9.2)
+        assert app.poll() is None and hidden()
+        if count==2:
+            # Pause while hidden, reopen and resume using the tray actions.
+            message(0,0x111,481)
+            restore()
+            wait(lambda:ready(417) and read(417)=="Продолжить","tray pause")
+            paused_at=time.monotonic()
+            previous=read(414)
+            time.sleep(1.45)
+            assert previous==read(414)
+            message(0,0x10)
+            wait(hidden,"hide while paused")
+            message(0,0x111,481)
+            restore()
+            wait(lambda:ready(417) and read(417)=="Пауза","tray resume")
+            paused=time.monotonic()-paused_at
+            time.sleep(1.15)
+            stopped=time.monotonic()
+            click(416)
+        else:
+            paused=0
+            stopped=time.monotonic()
+            message(0,0x111,480)
+            time.sleep(.35)
+            assert hidden() and app.poll() is None
+            restore()
         wait(lambda:ready(416) and ready(421) and read(416)=="Записать","stopped additional")
         items=sorted(root.glob("*/session.dicktator"))
         assert len(items)==count
+        duration=json.loads(items[-1].read_text(encoding="utf8"))["duration_ms"]
+        print("Recording via notification actions",count,duration,"ms · pause/resume" if count==2 else "ms · minimized past idle release and stopped")
+        assert abs(duration-1000*(stopped-begun-paused))<1000
+        with wave.open(str(items[-1].parent/"track-01.wav"),"rb") as signal:
+            assert abs(signal.getnframes()/signal.getframerate()*1000-duration)<3
+            signal.setpos(int((duration/1000-.6)*signal.getframerate()))
+            assert max(map(abs,array.array("h",signal.readframes(18000))))>100
         return items[-1]
     # Both test players continue rendering. Select only the second player.
     click(438)
