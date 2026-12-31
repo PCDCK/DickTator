@@ -77,6 +77,7 @@ pub struct Project {
     pub mode: Mode,
     pub source: [Option<Source>; 3],
     pub languages: [usize; 3],
+    pub automatic_language: bool,
     pub gain: [u16; 3],
     pub muted: [bool; 3],
     pub player: Option<Player>,
@@ -141,6 +142,7 @@ impl Project {
             mode,
             source: [Some(Source::Mic(String::new())), None, None],
             languages,
+            automatic_language: true,
             gain: [100; 3],
             muted: [false; 3],
             player: None,
@@ -459,6 +461,19 @@ impl Project {
         }
     }
 
+    pub fn detect_language(&mut self, text: &str) -> bool {
+        if self.mode != Mode::Text || !self.automatic_language {
+            return false;
+        }
+        let Some(source) = dicktator_core::translation::text_language(text) else {
+            return false;
+        };
+        let selected = usize::from(source == "en");
+        let changed = self.languages[0] != selected;
+        self.languages[0] = selected;
+        changed
+    }
+
     pub fn start(
         &mut self,
         text: String,
@@ -467,6 +482,7 @@ impl Project {
         if self.busy() || self.editor.is_some() {
             return Ok(());
         }
+        self.detect_language(&text);
         let mut sources = vec![];
         let mut tracks = vec![];
         if self.mode.streams() {

@@ -22,6 +22,15 @@ unsafe fn utf8<'a>(value: *const c_char) -> Option<&'a str> {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_text_language(text: *const c_char) -> u8 {
+    match unsafe { utf8(text) }.and_then(crate::translation::text_language) {
+        Some("ru") => 1,
+        Some("en") => 2,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_audio_tracks(
     path: *const c_char,
     error: *mut *mut c_char,

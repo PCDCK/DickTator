@@ -72,6 +72,7 @@ pub const SAVE_WAV: i32 = 478;
 pub const WAV_FOLDER: i32 = 479;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
+pub const AUTO_LANGUAGE: i32 = 482;
 pub const CAP_PAUSE: i32 = 503;
 pub const CAP_STOP: i32 = 504;
 pub const CAP_CLOSE: i32 = 505;
@@ -395,6 +396,7 @@ impl Geometry {
             }
             TRANSLATE if t.page == FILE && !t.archive => (x + 190, offset, 124, 34),
             SWAP if t.page == TEXT => (x, offset, 240, 34),
+            AUTO_LANGUAGE if t.page == TEXT && !t.running => (x + 254, offset, 104, 34),
             CLEAR_TYPED if t.page == TEXT && !t.running => (r - 238, offset, 90, 34),
             TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),

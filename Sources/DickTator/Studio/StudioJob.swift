@@ -39,7 +39,8 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var mediaTracks = [StudioMediaTrack]()
   @Published private(set) var selectedTrack: UInt32?
   @Published private(set) var probing = false
-  @Published var input = ""
+  @Published var input = "" { didSet { detectLanguage() } }
+  @Published var automaticLanguage = true { didSet { detectLanguage() } }
   @Published var snapshot = StudioSnapshot()
   @Published var history = [StudioSnapshot.Cue]()
   @Published private(set) var expanded = false
@@ -736,12 +737,23 @@ struct StudioLane: Identifiable, Equatable {
       Task { @MainActor in self?.copied = nil }
     }
   }
+  private func detectLanguage() {
+    guard page == .text && automaticLanguage && !running && !saving,
+          let hint = StudioSession.textLanguage(input),
+          let detected = Language(rawValue: hint), language != detected else { return }
+    language = detected
+    if snapshot.done { clear() }
+  }
+
   func swap() {
     guard !running, !saving else { return }
+    language = language == .english ? .russian : .english
     if let result = session?.text(translated: true), !result.isEmpty {
       input = result
+    } else {
+      // Honour an explicit override until the user re-enables detection.
+      automaticLanguage = false
     }
-    language = language == .english ? .russian : .english
     clear()
   }
   func openResult() {

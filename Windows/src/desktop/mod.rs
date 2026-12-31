@@ -475,6 +475,7 @@ impl App {
                 }
             }
             RECORD..=layout::TRAY_PAUSE
+            | layout::AUTO_LANGUAGE
             | CAP_PAUSE..=CAP_CLOSE
             | layout::EDIT..=layout::SUGGEST => {
                 self.studio.action(&self.ui, id, notification);

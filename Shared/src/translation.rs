@@ -11,6 +11,36 @@ const MISSING: &str = "Не найдены модели перевода. Рас
 
 pub struct Translator(Engine);
 
+/// Hint for the text box only. Never override the selected speech language.
+/// Count a bounded sample, capping long names and ignoring link addresses.
+/// A close split is left to the visible, manually selectable direction.
+pub fn text_language(value: &str) -> Option<&'static str> {
+    let value = &value[..value.floor_char_boundary(value.len().min(4096))];
+    let (mut ru, mut en) = (0, 0);
+    for token in value.split_whitespace() {
+        if token.contains("://") || token.contains('@') || token.starts_with("www.") {
+            continue;
+        }
+        let (mut cyrillic, mut latin) = (0, 0);
+        for c in token.chars() {
+            match c {
+                'А'..='я' | 'ё' | 'Ё' => cyrillic += 1,
+                'a'..='z' | 'A'..='Z' => latin += 1,
+                _ => {}
+            }
+        }
+        ru += cyrillic.min(6);
+        en += latin.min(6);
+    }
+    if ru > 0 && ru >= 2 * en {
+        Some("ru")
+    } else if en > 0 && en >= 2 * ru {
+        Some("en")
+    } else {
+        None
+    }
+}
+
 fn weighted_file(root: &Path, name: &str) -> Result<Vec<u8>, &'static str> {
     let mut row = MANIFEST
         .lines()
@@ -84,6 +114,26 @@ pub fn verify(root: &Path) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_text_direction_ignores_addresses_and_leaves_ambiguous_input_alone() {
+        for text in [
+            "Ёжик",
+            "Сегодня хорошая погода.",
+            "Привет из Windows, как дела?",
+            "Привет https://example.org/path/to/resource",
+            "тест test@example.org",
+        ] {
+            assert_eq!(text_language(text), Some("ru"));
+        }
+        for text in ["The weather is nice today.", "Good morning, Анна!", "OK"] {
+            assert_eq!(text_language(text), Some("en"));
+        }
+        for text in ["", "2026-12-30 🎤", "Hello, привет!", "https://example.org"] {
+            assert_eq!(text_language(text), None);
+        }
+        assert_eq!(text_language(&"  Ёж".repeat(3000)), Some("ru"));
+    }
+
     #[test]
     fn only_known_models_are_read() {
         let missing = Path::new("not-a-model-directory");

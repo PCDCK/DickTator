@@ -117,6 +117,15 @@ final class StudioSession: @unchecked Sendable {
   }
   deinit { studio_free(handle) }
 
+  static func textLanguage(_ text: String) -> String? {
+    let prefix = String(decoding: text.utf8.prefix(4096), as: UTF8.self)
+    switch studio_text_language(prefix) {
+    case 1: return "ru"
+    case 2: return "en"
+    default: return nil
+    }
+  }
+
   static func tracks(in url: URL) throws -> [StudioMediaTrack] {
     var error: UnsafeMutablePointer<CChar>?
     guard let data = studio_audio_tracks(url.path, &error) else { throw StudioError(take(error)) }

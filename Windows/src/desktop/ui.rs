@@ -395,6 +395,7 @@ impl Ui {
                 (AUDIO_LABEL, "Звук файла"),
                 (PROCESS, "Распознать"),
                 (SWAP, "С русского на английский"),
+                (AUTO_LANGUAGE, "Авто"),
                 (CLEAR_TYPED, "Очистить"),
             ] {
                 label(
@@ -585,9 +586,13 @@ impl Ui {
     }
 
     pub fn read(&self, id: i32) -> String {
+        self.read_prefix(id, 8 * 1024 * 1024)
+    }
+
+    pub fn read_prefix(&self, id: i32, limit: i32) -> String {
         unsafe {
             let field = GetDlgItem(self.main, id);
-            let len = GetWindowTextLengthW(field).clamp(0, 8 * 1024 * 1024);
+            let len = GetWindowTextLengthW(field).clamp(0, limit);
             let mut data = vec![0u16; len as usize + 1];
             let count = GetWindowTextW(field, data.as_mut_ptr(), len + 1);
             String::from_utf16_lossy(&data[..count.max(0) as usize])

@@ -556,7 +556,7 @@ fn button(id: i32) -> bool {
     matches!(id,
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
-        | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
+        | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
         | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV | WAV_FOLDER
     )
 }
@@ -685,7 +685,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                 bounds.right -= v(13);
                 canvas.glyph(108, area.right - v(13), area.bottom / 2, p.dim);
             }
-        } else if matches!(id, 111 | 112 | TRANSLATE | FLOAT) {
+        } else if matches!(id, 111 | 112 | TRANSLATE | FLOAT | AUTO_LANGUAGE) {
             let accent = if checked { p.accent } else { p.dim };
             let y = area.bottom / 2;
             let end = area.right - v(5);

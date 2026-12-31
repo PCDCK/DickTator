@@ -263,6 +263,10 @@ struct StudioDesk: View {
         .buttonStyle(PulseButton(compact: true)).disabled(locked)
         .help("Поменять языки местами").accessibilityLabel("Поменять языки местами")
         Text(job.language == .russian ? "Английский" : "Русский").font(.system(size: 15, weight: .semibold))
+        Toggle("Авто", isOn: $job.automaticLanguage)
+          .toggleStyle(.switch).controlSize(.small).disabled(locked)
+          .help("Определять направление перевода по введённому тексту")
+          .accessibilityLabel("Автоматический выбор языка текста")
         Spacer()
         if !job.input.isEmpty {
           Button("Очистить") { job.input = ""; job.clear() }

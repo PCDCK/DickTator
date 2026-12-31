@@ -512,8 +512,17 @@ impl Workspace {
                 }
             }
             SOURCE_RU | SOURCE_EN => job.languages[0] = (id == SOURCE_EN) as usize,
+            AUTO_LANGUAGE if self.page == TEXT => {
+                job.automatic_language = ui.checked(AUTO_LANGUAGE);
+                if job.detect_language(&ui.read_prefix(TYPED, 4096)) {
+                    job.clear();
+                }
+            }
             SWAP => {
                 let translation = job.text(true);
+                if translation.is_none() {
+                    job.automatic_language = false;
+                }
                 job.languages[0] ^= 1;
                 job.clear();
                 if let Some(text) = translation {
@@ -525,7 +534,9 @@ impl Workspace {
                 ui.title(TYPED, "");
             }
             TYPED if notification == EN_CHANGE && self.page == TEXT => {
-                if !job.state.done && job.notice.text.is_empty() {
+                let changed =
+                    job.automatic_language && job.detect_language(&ui.read_prefix(TYPED, 4096));
+                if !changed && !job.state.done && job.notice.text.is_empty() {
                     return;
                 }
                 job.clear();
@@ -832,6 +843,8 @@ fn controls(ui: &Ui, job: &Project) {
         );
         ui.check(SOURCE_RU, job.languages[0] == 0);
         ui.check(SOURCE_EN, job.languages[0] == 1);
+        ui.check(AUTO_LANGUAGE, job.automatic_language);
+        ui.enable(AUTO_LANGUAGE, idle);
         ui.title(
             SWAP,
             if job.languages[0] == 0 {

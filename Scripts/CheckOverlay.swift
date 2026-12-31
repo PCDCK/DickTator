@@ -184,6 +184,17 @@ import SwiftUI
     setup.setSource(.microphone(""), index: 0)
     precondition(setup.initialGain == [100, 125])
     precondition(job.initialGain.isEmpty)
+    job.input = "Hello from a desktop test!"
+    precondition(job.automaticLanguage && job.language == .english)
+    job.input = "Сегодня хорошая погода."
+    precondition(job.language == .russian)
+    job.swap()
+    precondition(!job.automaticLanguage && job.language == .english)
+    job.input = "Это русский текст."
+    precondition(job.language == .english)
+    job.automaticLanguage = true
+    precondition(job.language == .russian)
+    job.input = ""
     func finish() {
       let deadline = Date().addingTimeInterval(60)
       while job.running && Date() < deadline { wait(0.05) }

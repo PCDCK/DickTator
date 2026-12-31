@@ -10,7 +10,11 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
+    UI::{
+        Controls::{EM_REPLACESEL, EM_SETSEL},
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Instance(Child);
@@ -117,9 +121,15 @@ impl Window {
         wait("clean exit", || child.0.try_wait().unwrap().is_some());
         assert!(child.0.wait().unwrap().success());
     }
-    fn translate(&self, input: &str, expected: &str) {
+    fn enter_text(&self, input: &str) {
+        // WM_SETTEXT on a multiline Edit bypasses the user's EN_CHANGE path.
         let value = wide(input);
-        assert_ne!(self.send(TYPED, WM_SETTEXT, 0, value.as_ptr() as isize), 0);
+        self.send(TYPED, EM_SETSEL, 0, -1);
+        self.send(TYPED, EM_REPLACESEL, 1, value.as_ptr() as isize);
+        assert_eq!(self.text(TYPED), input);
+    }
+    fn translate(&self, input: &str, expected: &str) {
+        self.enter_text(input);
         self.click(PROCESS);
         wait("offline translation", || {
             self.text(RESULT).to_lowercase().contains(expected)
@@ -146,11 +156,20 @@ fn packaged_ui() {
         ui.click(page);
         wait(title, || ui.text(TITLE) == title);
     }
-    if ui.text(SWAP).starts_with("С английского") {
-        ui.click(SWAP);
-        wait("Russian source", || ui.text(SWAP).starts_with("С русского"));
-    }
+    ui.enter_text("A short message.");
+    wait("English source", || {
+        ui.text(SWAP).starts_with("С английского")
+    });
+    ui.click(SWAP);
+    wait("manual override", || {
+        ui.text(SWAP).starts_with("С русского")
+    });
+    ui.click(AUTO_LANGUAGE);
+    wait("automatic direction", || {
+        ui.text(SWAP).starts_with("С английского")
+    });
     ui.translate("Сегодня хорошая погода.", "weather");
+    assert!(ui.text(SWAP).starts_with("С русского"));
     ui.click(SWAP);
     wait("reusing the translation", || {
         ui.text(TYPED).to_lowercase().contains("weather")
