@@ -610,6 +610,7 @@ impl App {
                     && let Some(path) = file
                 {
                     self.studio.file(path, &self.ui);
+                    self.update_studio();
                 }
             }
             WM_HOTKEY if msg.wParam == TALK as usize => self.begin(),

@@ -12,6 +12,7 @@ mod revision;
 mod speech;
 
 pub use archive::{Restored, is_project};
+pub use audio::{MediaTrack, audio_tracks};
 pub use playback::Playback;
 pub use revision::Correction;
 
@@ -74,6 +75,8 @@ pub struct Config {
     pub tracks: Vec<Track>,
     pub translate: bool,
     pub input: Option<PathBuf>,
+    #[serde(default)]
+    pub audio_track: Option<u32>,
     pub output: Option<PathBuf>,
     #[serde(default)]
     pub text: String,
@@ -89,6 +92,9 @@ impl Config {
         }
         for track in &self.tracks {
             track.validate()?;
+        }
+        if self.audio_track.is_some() && self.mode != Mode::File {
+            return Err("Выбор дорожки доступен только для файла.");
         }
         match self.mode {
             Mode::Record if self.output.as_deref().is_none_or(|p| !p.is_absolute()) => {
@@ -290,6 +296,7 @@ pub struct Studio {
     tracks: Vec<Track>,
     gain: Vec<AtomicU16>,
     input: Option<PathBuf>,
+    audio_track: Option<u32>,
 }
 
 fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
@@ -330,6 +337,7 @@ impl Studio {
         let (tx, rx) = mpsc::sync_channel(512);
         let mode = config.mode;
         let input = config.input.clone();
+        let audio_track = config.audio_track;
         let tracks = config.tracks.clone();
         let worker = control.clone();
         thread::Builder::new()
@@ -376,6 +384,7 @@ impl Studio {
             gain: tracks.iter().map(|_| AtomicU16::new(100)).collect(),
             tracks,
             input,
+            audio_track,
         })
     }
 

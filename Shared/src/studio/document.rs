@@ -137,6 +137,7 @@ mod tests {
                 }],
                 translate: true,
                 input: None,
+                audio_track: None,
                 output: None,
                 text: text.into(),
             },

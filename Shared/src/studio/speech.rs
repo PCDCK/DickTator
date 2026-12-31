@@ -201,7 +201,7 @@ fn infer(
     let outcome = if config.mode == Mode::File {
         let path = config.input.as_deref().ok_or("Выбери аудиофайл")?;
         let mut count = 0;
-        audio::decode_file(path, |pcm, frames, total| {
+        audio::decode_file(path, config.audio_track, |pcm, frames, total| {
             if control.stopped() {
                 return Err(super::STOPPED);
             }

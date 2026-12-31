@@ -196,7 +196,8 @@ struct StudioDesk: View {
             .font(.system(size: 28, weight: .medium)).foregroundStyle(p.accent).frame(height: 34)
           Text(job.fileLabel ?? "Перетащи файл или нажми, чтобы выбрать")
             .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-          Text(job.file == nil ? "WAV, MP3, M4A, FLAC, OGG, Opus, WebM, .dicktator" : "Выбрать другой файл")
+          Text(job.file == nil ? "WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, .dicktator"
+               : job.probing ? "Ищу аудиодорожки…" : "Выбрать другой файл")
             .foregroundStyle(p.secondary)
         }
         .frame(maxWidth: .infinity).padding(20)
@@ -214,6 +215,20 @@ struct StudioDesk: View {
         job.selectAudio(url)
         return true
       } isTargeted: { targeting = $0 }
+      if job.mediaTracks.count > 1 {
+        HStack(spacing: 14) {
+          Text("Звук файла").fontWeight(.medium)
+          Picker("Звук файла", selection: Binding(get: { job.selectedTrack },
+                 set: { if let id = $0 { job.chooseTrack(id) } })) {
+            Text("Выбери дорожку для распознавания").tag(UInt32?.none).disabled(true)
+            ForEach(job.mediaTracks) { stream in
+              Text(stream.label).tag(Optional(stream.id))
+            }
+          }
+          .labelsHidden().disabled(locked)
+          .help("Распознавание и прослушивание используют только выбранную дорожку")
+        }
+      }
       HStack(spacing: 14) {
         if job.isProject {
           Label("Проект DickTator", systemImage: "waveform.path")
@@ -278,7 +293,7 @@ struct StudioDesk: View {
     } else {
       Button(job.page == .file ? (job.isProject ? "Открыть" : "Распознать") : "Перевести", action: job.start)
         .buttonStyle(PulseButton(primary: true))
-        .disabled(job.saving || (job.page == .file ? job.file == nil
+        .disabled(job.saving || (job.page == .file ? !job.canProcessFile
           : job.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         .keyboardShortcut(.return, modifiers: .command)
     }

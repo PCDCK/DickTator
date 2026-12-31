@@ -35,12 +35,19 @@ struct StudioTrack: Codable, Equatable {
   let language: String
 }
 
+struct StudioMediaTrack: Decodable, Identifiable, Equatable, Sendable {
+  let id: UInt32
+  let label: String
+  let language: String?
+}
+
 struct StudioConfig: Encodable {
   let mode: String
   let tracks: [StudioTrack]
   let translate: Bool
   var input: String?
   var output: String?
+  var audioTrack: UInt32?
   var text = ""
 }
 
@@ -97,7 +104,9 @@ final class StudioSession: @unchecked Sendable {
   }
 
   init(_ config: StudioConfig, resources: URL) throws {
-    let json = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    let json = String(decoding: try encoder.encode(config), as: UTF8.self)
     var error: UnsafeMutablePointer<CChar>?
     guard let session = studio_start(json, resources.path, &error) else {
       throw StudioError(Self.take(error))
@@ -105,6 +114,12 @@ final class StudioSession: @unchecked Sendable {
     handle = session
   }
   deinit { studio_free(handle) }
+
+  static func tracks(in url: URL) throws -> [StudioMediaTrack] {
+    var error: UnsafeMutablePointer<CChar>?
+    guard let data = studio_audio_tracks(url.path, &error) else { throw StudioError(take(error)) }
+    return try JSONDecoder().decode([StudioMediaTrack].self, from: Data(take(data).utf8))
+  }
 
   func feed(_ index: Int, rate: UInt32, channels: Int, pcm: UnsafePointer<Float>, count: Int,
             age: UInt64 = 0) -> Bool {

@@ -163,6 +163,7 @@ impl Studio {
             tracks,
             gain: vec![],
             input: None,
+            audio_track: None,
         })
     }
 }

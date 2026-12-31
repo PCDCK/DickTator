@@ -66,6 +66,8 @@ pub const LAST_GAIN: i32 = 471;
 pub const MUTE: i32 = 472;
 pub const LAST_MUTE: i32 = 474;
 pub const MIX_INFO: i32 = 475;
+pub const AUDIO_LABEL: i32 = 476;
+pub const AUDIO_STREAM: i32 = 477;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
 pub const CAP_PAUSE: i32 = 503;
@@ -106,6 +108,7 @@ pub struct Screen {
     pub expanded: bool,
     pub editing: bool,
     pub archive: bool,
+    pub file_streams: bool,
     pub multi: bool,
     pub clear: bool,
     pub message: bool,
@@ -126,6 +129,7 @@ impl Default for Screen {
             expanded: false,
             editing: false,
             archive: false,
+            file_streams: false,
             multi: false,
             clear: false,
             message: false,
@@ -238,6 +242,7 @@ impl Geometry {
     pub fn result_y(self) -> i32 {
         let base = match self.screen.page {
             _ if self.screen.expanded => 92,
+            FILE if self.screen.file_streams => 327,
             FILE => 285,
             TEXT => 158 + self.typed_height(),
             _ => 289 + self.rows() * 49,
@@ -271,7 +276,13 @@ impl Geometry {
             _ => 0,
         };
         let lane = stream && group < self.rows();
-        let offset = if t.page == FILE { 232 } else { 93 };
+        let offset = if t.file_streams {
+            274
+        } else if t.page == FILE {
+            232
+        } else {
+            93
+        };
         let show = match id {
             101 => (20, 25, 40, 40),
             102 => (71, 25, 126, 40),
@@ -356,6 +367,8 @@ impl Geometry {
             TRANSLATE if stream => (x, toggle, 206, 31),
             FLOAT if stream => (x + 232, toggle, 186, 31),
             CHOOSE if t.page == FILE => (x, 92, w, 126),
+            AUDIO_LABEL if t.file_streams => (x, 232, 105, 32),
+            AUDIO_STREAM if t.file_streams => (x + 113, 232, w - 113, 256),
             LANGUAGE if t.page == FILE && t.archive => (x, offset, w - 304, 34),
             LANGUAGE if t.page == FILE => (x, offset, 85, 34),
             SOURCE_RU | SOURCE_EN if t.page == FILE && !t.archive => {
@@ -485,13 +498,17 @@ mod tests {
                                 expanded: expanded && matches!(page, RECORD | LIVE | FILE),
                                 editing: editing && matches!(page, RECORD | LIVE | FILE),
                                 archive: page == FILE && three,
+                                file_streams: page == FILE && !three,
                                 clear: !busy,
                             },
                         };
                         let mut rects = Vec::new();
                         for id in 1..=SAVE_COPY {
                             if let Some((x, y, w, h)) = g.position(id) {
-                                let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO) {
+                                let h = if matches!(
+                                    id,
+                                    108 | 110 | INPUT..=SECOND_APP | SOLO | AUDIO_STREAM
+                                ) {
                                     30
                                 } else {
                                     h

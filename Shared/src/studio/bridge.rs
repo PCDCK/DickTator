@@ -20,6 +20,27 @@ unsafe fn utf8<'a>(value: *const c_char) -> Option<&'a str> {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_audio_tracks(
+    path: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let probe = || {
+        let file = unsafe { utf8(path) }.ok_or(super::audio::FORMAT)?;
+        let tracks = super::audio_tracks(Path::new(file))?;
+        serde_json::to_vec(&tracks).map_err(|_| super::audio::FORMAT)
+    };
+    match probe() {
+        Ok(data) => owned(data),
+        Err(reason) => {
+            if let Some(out) = unsafe { error.as_mut() } {
+                *out = owned(reason);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_start(
     json: *const c_char,
     root: *const c_char,

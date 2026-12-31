@@ -170,6 +170,8 @@ import SwiftUI
     }
     try manager.createSymbolicLink(at: temp.appendingPathComponent("Translations"),
                                  withDestinationURL: URL(fileURLWithPath: "Vendor/Models"))
+    try manager.createSymbolicLink(at: temp.appendingPathComponent("Models"),
+                                 withDestinationURL: URL(fileURLWithPath: ".build/Models"))
     let job = StudioJob(.text, preferences: defaults, resources: temp)
     func finish() {
       let deadline = Date().addingTimeInterval(60)
@@ -264,6 +266,31 @@ import SwiftUI
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")
+    if let media = ProcessInfo.processInfo.environment["DICKTATOR_TEST_MEDIA"] {
+      let url = URL(fileURLWithPath: media)
+      files.selectAudio(url)
+      files.selectAudio(manifest)
+      wait(0.1)
+      precondition(files.file == manifest && files.mediaTracks.isEmpty && !files.probing)
+      files.selectAudio(url)
+      let until = Date().addingTimeInterval(30)
+      while files.probing && Date() < until { wait(0.02) }
+      precondition(files.mediaTracks.count == 2 && !files.canProcessFile)
+      for (index, expected) in [(1, "hello"), (0, "привет")] {
+        files.chooseTrack(files.mediaTracks[index].id)
+        precondition(files.canProcessFile && files.history.isEmpty)
+        precondition(files.language == (index == 1 ? .english : .russian))
+        files.start()
+        while files.running && Date() < until { wait(0.05) }
+        precondition(files.reviewable && files.error.isEmpty, files.error)
+        precondition(files.history.first?.original.lowercased().contains(expected) == true)
+        files.seek(800)
+        precondition(files.positionMs == 800)
+      }
+      files.suspend()
+      precondition(files.mediaTracks.isEmpty && files.selectedTrack == nil)
+      print("Multi-track file OK · two languages, separate transcriptions, no stale file")
+    }
     let mic = StudioSource.microphone("")
     precondition((try? StudioSource.validate([mic, mic])) == nil)
     precondition((try? StudioSource.validate([.system, .system])) == nil)
@@ -356,6 +383,16 @@ import SwiftUI
     precondition(!job.reviewable && job.positionMs == 0 && job.solo == -1)
     for page in [StudioPage.live, .file, .text, .dictation] {
       workspace.page = page
+      if page == .file, let media = ProcessInfo.processInfo.environment["DICKTATOR_TEST_MEDIA"] {
+        let file = workspace.jobs[.file]!
+        file.selectAudio(URL(fileURLWithPath: media))
+        let deadline = Date().addingTimeInterval(5)
+        while file.probing && Date() < deadline { wait(0.02) }
+        precondition(file.mediaTracks.count == 2)
+        file.chooseTrack(file.mediaTracks[1].id)
+        try render(view, theme + "-studio-streams", small.width, small.height)
+        file.suspend()
+      }
       if page == .text {
         let text = workspace.jobs[.text]!
         text.input = "Сегодня хорошая погода."

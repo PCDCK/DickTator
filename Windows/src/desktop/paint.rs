@@ -531,7 +531,7 @@ fn in_rail(id: i32) -> bool {
     (RECORD..=DICTATION).contains(&id) || id == 1 || id == 117
 }
 fn combo(id: i32) -> bool {
-    matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO)
+    matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO | AUDIO_STREAM)
 }
 fn button(id: i32) -> bool {
     matches!(id,
@@ -780,7 +780,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             SetTextColor(dc, p.dim);
             DrawTextW(
                 dc,
-                wide("WAV, MP3, M4A, FLAC, OGG, Opus, WebM, .dicktator").as_ptr(),
+                wide("WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, .dicktator").as_ptr(),
                 -1,
                 &mut detail,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,

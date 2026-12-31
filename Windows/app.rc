@@ -92,6 +92,8 @@ BEGIN
     OPTION(440)
 
     PRESS(460)
+    LABEL(476)
+    CHOICE(477)
     LABEL(461)
     LANG_RU(462)
     LANG_EN(463)

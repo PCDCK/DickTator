@@ -29,9 +29,9 @@ struct Source {
 }
 
 impl Source {
-    fn single(path: &Path, start: u64) -> Result<Self> {
+    fn single(path: &Path, start: u64, selected: Option<u32>) -> Result<Self> {
         Ok(Self {
-            file: AudioFile::open(path, start)?,
+            file: AudioFile::open(path, start, selected)?,
             next: None,
             filters: Vec::new(),
             pending: VecDeque::new(),
@@ -45,7 +45,7 @@ impl Source {
         if !super::archive::regular_file(&path) {
             return Err(ERROR);
         }
-        let mut source = Self::single(&path, start % HOUR)?;
+        let mut source = Self::single(&path, start % HOUR, None)?;
         source.next = Some(NextPart {
             folder: folder.into(),
             track,
@@ -93,7 +93,7 @@ impl Source {
             if let Some(next) = &mut self.next {
                 let path = next.folder.join(wave_name(next.track, next.number));
                 if super::archive::regular_file(&path) {
-                    self.file = AudioFile::open(&path, 0)?;
+                    self.file = AudioFile::open(&path, 0, None)?;
                     self.filters.clear();
                     next.number += 1;
                     return Ok(());
@@ -142,6 +142,7 @@ impl Studio {
             Mode::File => vec![Source::single(
                 self.input.as_deref().ok_or(ERROR)?,
                 start_ms,
+                self.audio_track,
             )?],
             Mode::Live | Mode::Text => return Err(ERROR),
         };

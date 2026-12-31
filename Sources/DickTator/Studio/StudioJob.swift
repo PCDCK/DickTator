@@ -36,6 +36,9 @@ struct StudioLane: Identifiable, Equatable {
   @Published var floating: Bool { didSet { stateChanged() } }
   @Published var output: URL
   @Published var file: URL?
+  @Published private(set) var mediaTracks = [StudioMediaTrack]()
+  @Published private(set) var selectedTrack: UInt32?
+  @Published private(set) var probing = false
   @Published var input = ""
   @Published var snapshot = StudioSnapshot()
   @Published var history = [StudioSnapshot.Cue]()
@@ -61,6 +64,7 @@ struct StudioLane: Identifiable, Equatable {
   var canStart: () -> Bool = { true }
   var mayPlay: () -> Bool = { true }
   var isProject: Bool { page == .file && file?.pathExtension.lowercased() == "dicktator" }
+  var canProcessFile: Bool { file != nil && !probing && (isProject || selectedTrack != nil) }
   var fileLabel: String? {
     guard let file else { return nil }
     if isProject && file.lastPathComponent.lowercased() == "session.dicktator" {
@@ -102,6 +106,7 @@ struct StudioLane: Identifiable, Equatable {
   private var consent: UUID?
   private var copyTimer: Timer?
   private var searchTask: Task<Void, Never>?
+  private var probeTask: Task<Void, Never>?
   private var closing = false
   private var suppressResults = false
   private var resources: URL?
@@ -177,9 +182,45 @@ struct StudioLane: Identifiable, Equatable {
       error = "Выбери поддерживаемый аудиофайл или проект DickTator."
       return
     }
-    if url != file { clear() }
+    clear()
+    cancelProbe()
     file = url
     error = ""
+    guard !isProject else { return }
+    probing = true
+    probeTask = Task { [weak self] in
+      let result = await Task.detached(priority: .userInitiated) {
+        Result { try StudioSession.tracks(in: url) }
+      }.value
+      guard let self, !Task.isCancelled, self.file == url else { return }
+      self.probing = false
+      self.probeTask = nil
+      switch result {
+      case .success(let streams):
+        self.mediaTracks = streams
+        if streams.count == 1 { self.chooseTrack(streams[0].id) }
+      case .failure(let error):
+        self.error = error.localizedDescription
+      }
+    }
+  }
+
+  private func cancelProbe() {
+    probeTask?.cancel()
+    probeTask = nil
+    probing = false
+    mediaTracks = []
+    selectedTrack = nil
+  }
+
+  func chooseTrack(_ id: UInt32) {
+    guard !running, !saving, editing == nil, id != selectedTrack,
+          let stream = mediaTracks.first(where: { $0.id == id }) else { return }
+    clear()
+    selectedTrack = id
+    if mediaTracks.count > 1, let hint = stream.language, let value = Language(rawValue: hint) {
+      language = value
+    }
   }
 
   private func chooseFolder(_ prompt: String, completion: @escaping (URL) -> Void) {
@@ -212,15 +253,18 @@ struct StudioLane: Identifiable, Equatable {
         StudioTrack(name: $0.title(mics), language: $0.language.rawValue)
       }
     } else {
-      if page == .file && file == nil { throw StudioError("Сначала выбери аудиофайл.") }
+      if page == .file && !canProcessFile { throw StudioError("Выбери доступную аудиодорожку.") }
       if page == .text && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         throw StudioError("Введи текст для перевода.")
       }
-      tracks = [StudioTrack(name: page == .file ? "Файл" : "Текст", language: language.rawValue)]
+      let stream = mediaTracks.first { $0.id == selectedTrack }
+      let label = mediaTracks.count > 1 ? stream?.label : nil
+      tracks = [StudioTrack(name: label ?? (page == .file ? "Файл" : "Текст"), language: language.rawValue)]
     }
     let config = StudioConfig(
       mode: page.rawValue, tracks: tracks, translate: translate || page == .text,
       input: file?.path, output: page == .record ? output.path : nil,
+      audioTrack: page == .file ? selectedTrack : nil,
       text: page == .text ? input : "")
     return (config, sources)
   }
@@ -370,6 +414,7 @@ struct StudioLane: Identifiable, Equatable {
     endEditing()
     collapse()
     input = ""
+    cancelProbe()
     file = nil
     // An export may already be writing a user-requested copy. Let it finish,
     // but do not repopulate the view with its path or text when it returns.

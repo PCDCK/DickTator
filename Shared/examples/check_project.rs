@@ -52,14 +52,22 @@ fn main() {
         text: String::new(),
         tracks: vec![track("Микрофон", "ru"), track("Player", "en")],
         input: None,
+        audio_track: None,
         output: Some(out.clone()),
     };
     if let Some(input) = env::args_os().nth(2) {
+        let input = PathBuf::from(input);
+        let streams = dicktator_core::studio::audio_tracks(&input).unwrap();
+        println!("Audio tracks: {streams:?}");
+        let index = env::args().nth(3).map(|s| s.parse::<usize>().unwrap());
+        let selected = index.map(|i| streams[i].id);
+        let language = env::args().nth(4).unwrap_or("ru".into());
         let imported = Studio::start(
             Config {
                 mode: Mode::File,
-                input: Some(input.into()),
-                tracks: vec![track("Audio", "ru")],
+                input: Some(input),
+                audio_track: selected,
+                tracks: vec![track("Audio", &language)],
                 ..config
             },
             assets(),
@@ -72,7 +80,12 @@ fn main() {
             imported.text(false).trim(),
             imported.text(true).trim()
         );
-        assert!(imported.text(false).to_lowercase().contains("привет"));
+        let needle = if language == "en" {
+            "hello"
+        } else {
+            "привет"
+        };
+        assert!(imported.text(false).to_lowercase().contains(needle));
         let mut data = [0.; 4096];
         for start in [0, imported.snapshot().duration_ms / 2] {
             let mut player = imported.playback(start, None).unwrap();

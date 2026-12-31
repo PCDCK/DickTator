@@ -65,7 +65,7 @@ impl Workspace {
             || self
                 .jobs
                 .iter()
-                .any(|j| j.player.is_some() || j.search.pending.is_some())
+                .any(|j| j.player.is_some() || j.search.pending.is_some() || j.media.probing())
     }
     pub fn streaming(&self) -> bool {
         self.jobs[..2].iter().any(|p| p.running)
@@ -241,12 +241,7 @@ impl Workspace {
 
     pub fn file(&mut self, file: PathBuf, ui: &Ui) {
         let job = &mut self.jobs[(FILE - RECORD) as usize];
-        if !job.busy() && job.editor.is_none() {
-            if job.file.as_ref() != Some(&file) {
-                job.clear();
-            }
-            job.file = Some(file);
-        }
+        job.select_file(file);
         self.select(FILE, ui);
     }
 
@@ -472,6 +467,9 @@ impl Workspace {
                 }
             }
             TRANSLATE => job.translate = ui.checked(TRANSLATE),
+            AUDIO_STREAM if notification == CBN_SELCHANGE && self.page == FILE => {
+                job.choose_track(ui.selection(AUDIO_STREAM).and_then(|i| i.checked_sub(1)));
+            }
             CHOOSE => {
                 if let Ok(file) = files::choose(ui.main, false) {
                     self.file(file, ui);
@@ -518,6 +516,9 @@ impl Workspace {
         }
         let i = self.index();
         for (index, job) in self.jobs.iter_mut().enumerate() {
+            if job.poll_media() && index == i {
+                changed = true;
+            }
             if job
                 .search
                 .pending
@@ -760,6 +761,13 @@ fn controls(ui: &Ui, job: &Project) {
         ui.check(FLOAT, job.floating);
     } else {
         let file = job.file_label();
+        if job.media.tracks.len() > 1 {
+            let mut items = vec!["Выбери дорожку для распознавания"];
+            items.extend(job.media.tracks.iter().map(|s| s.label.as_str()));
+            ui.choices(AUDIO_STREAM, &items);
+            ui.select(AUDIO_STREAM, job.media.selected.map_or(0, |i| i + 1));
+            ui.enable(AUDIO_STREAM, idle);
+        }
         ui.title(
             LANGUAGE,
             if job.archive() {
@@ -786,6 +794,8 @@ fn controls(ui: &Ui, job: &Project) {
             PROCESS,
             if job.running {
                 "Отмена"
+            } else if job.media.probing() {
+                "Читаю файл…"
             } else if mode == Mode::Text {
                 "Перевести"
             } else if job.archive() {
@@ -796,7 +806,7 @@ fn controls(ui: &Ui, job: &Project) {
         );
         ui.enable(
             PROCESS,
-            !job.stopping && job.save.is_none() && (mode == Mode::Text || job.file.is_some()),
+            !job.stopping && job.save.is_none() && (mode == Mode::Text || job.can_import()),
         );
         for id in [CHOOSE, SOURCE_RU, SOURCE_EN, SWAP, CLEAR_TYPED, TYPED] {
             ui.enable(id, idle);

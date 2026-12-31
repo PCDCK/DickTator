@@ -3,7 +3,7 @@ use super::{
     session::Session, settings, transcript::Transcript,
 };
 use crate::recognition::{LANGUAGES, suffix};
-use dicktator_core::studio::{Config, Mode, Snapshot, Track};
+use dicktator_core::studio::{Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -12,6 +12,23 @@ use std::{
 };
 
 type Saved = Result<PathBuf, &'static str>;
+type Probed = Result<Vec<MediaTrack>, &'static str>;
+
+#[derive(Default)]
+pub struct Media {
+    pub tracks: Vec<MediaTrack>,
+    pub selected: Option<usize>,
+    pending: Option<Receiver<Probed>>,
+}
+
+impl Media {
+    pub fn probing(&self) -> bool {
+        self.pending.is_some()
+    }
+    fn chosen(&self) -> Option<&MediaTrack> {
+        self.tracks.get(self.selected?)
+    }
+}
 
 #[derive(Default)]
 pub struct Search {
@@ -35,6 +52,7 @@ pub struct Project {
     pub translate: bool,
     pub floating: bool,
     pub file: Option<PathBuf>,
+    pub media: Media,
     pub folder: Option<PathBuf>,
     pub state: Snapshot,
     pub running: bool,
@@ -97,6 +115,7 @@ impl Project {
             translate,
             floating: mode == Mode::Live,
             file: None,
+            media: Media::default(),
             folder,
             state: Snapshot::default(),
             running: false,
@@ -116,6 +135,61 @@ impl Project {
 
     pub fn busy(&self) -> bool {
         self.running || self.save.is_some()
+    }
+    pub fn select_file(&mut self, path: PathBuf) {
+        if self.busy() || self.editor.is_some() {
+            return;
+        }
+        self.clear();
+        // A replacement drops the old receiver. A late reply can never
+        // populate another file's picker or reopen a locked session.
+        self.media = Media::default();
+        if !is_project(&path) {
+            let input = path.clone();
+            let (tx, rx) = mpsc::channel();
+            self.media.pending = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(audio_tracks(&input));
+            });
+        }
+        self.file = Some(path);
+    }
+
+    pub fn poll_media(&mut self) -> bool {
+        let Some(rx) = &self.media.pending else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Не удалось прочитать файл."),
+        };
+        self.media.pending = None;
+        match result {
+            Ok(streams) => {
+                self.media.tracks = streams;
+                if self.media.tracks.len() == 1 {
+                    self.media.selected = Some(0);
+                }
+            }
+            Err(error) => self.notice = error.into(),
+        }
+        true
+    }
+
+    pub fn choose_track(&mut self, index: Option<usize>) {
+        if self.busy() || self.editor.is_some() || index == self.media.selected {
+            return;
+        }
+        self.clear();
+        self.media.selected = index.filter(|&i| i < self.media.tracks.len());
+        if let Some(lang) = self.media.chosen().and_then(|t| t.language) {
+            self.languages[0] = usize::from(lang == "en");
+        }
+    }
+
+    pub fn can_import(&self) -> bool {
+        self.file.is_some() && (self.archive() || self.media.chosen().is_some())
     }
     pub fn archive(&self) -> bool {
         self.mode == Mode::File
@@ -289,6 +363,7 @@ impl Project {
             expanded: self.search.expanded,
             editing: self.editor.is_some(),
             archive: self.archive(),
+            file_streams: self.mode == Mode::File && self.media.tracks.len() > 1,
             multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
             message: !self.notice.is_empty() || !self.playback_error.is_empty(),
@@ -333,8 +408,8 @@ impl Project {
             if self.mode == Mode::Text && text.trim().is_empty() {
                 return Err("Введи текст для перевода.");
             }
-            if self.mode == Mode::File && self.file.is_none() {
-                return Err("Выбери аудиофайл.");
+            if self.mode == Mode::File && !self.can_import() {
+                return Err("Выбери аудиофайл и дорожку.");
             }
             let lang = LANGUAGES[self.languages[0]];
             settings::write(
@@ -346,7 +421,11 @@ impl Project {
                 lang,
             );
             tracks.push(Track {
-                name: if self.mode == Mode::File {
+                name: if self.media.tracks.len() > 1
+                    && let Some(stream) = self.media.chosen()
+                {
+                    &stream.label
+                } else if self.mode == Mode::File {
                     "Файл"
                 } else {
                     "Текст"
@@ -364,6 +443,7 @@ impl Project {
             tracks: tracks.clone(),
             translate: self.translate,
             input: self.file.clone(),
+            audio_track: self.media.chosen().map(|t| t.id),
             output: self.folder.clone(),
             text,
         };
@@ -399,6 +479,7 @@ impl Project {
         self.search = Search::default();
         self.editor = None;
         self.file = None;
+        self.media = Media::default();
         if self.busy() {
             self.discard = true;
             self.result.clear();
@@ -611,6 +692,33 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_selection_keeps_container_ids_and_clears_after_lock() {
+        let mut job = Project::new(Mode::File);
+        job.file = Some("recording.mkv".into());
+        job.media.tracks = vec![
+            MediaTrack {
+                id: 5,
+                label: "A".into(),
+                language: Some("ru"),
+            },
+            MediaTrack {
+                id: 17,
+                label: "B".into(),
+                language: Some("en"),
+            },
+        ];
+        assert!(!job.can_import());
+        job.choose_track(Some(1));
+        assert!(job.can_import());
+        assert_eq!(job.media.chosen().unwrap().id, 17);
+        assert_eq!(LANGUAGES[job.languages[0]], "en");
+        job.choose_track(Some(0));
+        assert_eq!(LANGUAGES[job.languages[0]], "ru");
+        job.suspend();
+        assert!(job.media.tracks.is_empty());
+        assert!(!job.can_import());
+    }
     use dicktator_core::studio::Cue;
     #[test]
     fn elapsed_time_does_not_wrap_at_one_hour() {

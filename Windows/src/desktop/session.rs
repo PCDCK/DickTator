@@ -190,6 +190,7 @@ mod tests {
             tracks: vec![track.clone()],
             translate: false,
             input: None,
+            audio_track: None,
             output: None,
             text: String::new(),
         };

@@ -132,31 +132,106 @@ pub(super) struct AudioFile {
     skip: Option<f64>,
 }
 
+/// Stable container ID, independent of the position in the picker. Only
+/// RU/EN language tags influence recognition. Never expose arbitrary metadata
+/// as a track label or persist the source path in the project.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MediaTrack {
+    pub id: u32,
+    pub label: String,
+    pub language: Option<&'static str>,
+}
+
+fn registry() -> CodecRegistry {
+    let mut codecs = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut codecs);
+    codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+    codecs
+}
+
+fn probe(path: &Path) -> Result<Box<dyn FormatReader>> {
+    let file = File::open(path).map_err(|_| "Не удалось открыть файл")?;
+    if !file.metadata().map_err(|_| FORMAT)?.is_file() {
+        return Err(FORMAT);
+    }
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), Default::default())
+        .map_err(|_| FORMAT)
+}
+
+pub fn audio_tracks(path: &Path) -> Result<Vec<MediaTrack>> {
+    let media = probe(path)?;
+    let codecs = registry();
+    let mut available = vec![];
+    let mut number = 0;
+    for track in media.tracks() {
+        let Some(params) = track.codec_params.as_ref().and_then(|p| p.audio()) else {
+            continue;
+        };
+        number += 1;
+        let Some(codec) = codecs.get_audio_decoder(params.codec) else {
+            continue;
+        };
+        let language = match track
+            .language
+            .as_deref()
+            .and_then(|s| s.split(['-', '_']).next())
+        {
+            Some(s) if s.eq_ignore_ascii_case("ru") || s.eq_ignore_ascii_case("rus") => Some("ru"),
+            Some(s) if s.eq_ignore_ascii_case("en") || s.eq_ignore_ascii_case("eng") => Some("en"),
+            _ => None,
+        };
+        let mut parts = vec![format!("Дорожка {number}")];
+        if let Some(lang) = language {
+            parts.push(lang.to_ascii_uppercase());
+        }
+        parts.push(codec.codec.info.short_name.to_ascii_uppercase());
+        if let Some(channels) = &params.channels {
+            parts.push(match channels.count() {
+                1 => "моно".into(),
+                2 => "стерео".into(),
+                n => format!("{n} кан."),
+            });
+        }
+        if let Some(hz) = params.sample_rate {
+            parts.push(format!("{hz} Гц"));
+        }
+        available.push(MediaTrack {
+            id: track.id,
+            label: parts.join(" · "),
+            language,
+        });
+    }
+    if available.is_empty() {
+        return Err("В файле нет поддерживаемых аудиодорожек.");
+    }
+    Ok(available)
+}
+
 impl AudioFile {
-    pub fn open(path: &Path, start_ms: u64) -> Result<Self> {
-        let file = File::open(path).map_err(|_| "Не удалось открыть файл")?;
-        if !file.metadata().map_err(|_| FORMAT)?.is_file() {
-            return Err(FORMAT);
-        }
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
-            hint.with_extension(ext);
-        }
-        let mut media = symphonia::default::get_probe()
-            .probe(&hint, stream, Default::default(), Default::default())
-            .map_err(|_| FORMAT)?;
-        let track = media
-            .default_track(TrackType::Audio)
-            .ok_or("В файле нет аудиодорожки")?;
+    pub fn open(path: &Path, start_ms: u64, selected: Option<u32>) -> Result<Self> {
+        let mut media = probe(path)?;
+        let track = match selected {
+            Some(id) => media
+                .tracks()
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or("Выбранная дорожка недоступна. Открой файл заново.")?,
+            None => media
+                .default_track(TrackType::Audio)
+                .ok_or("В файле нет аудиодорожки")?,
+        };
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
             .ok_or(FORMAT)?;
-        let mut codecs = CodecRegistry::new();
-        symphonia::default::register_enabled_codecs(&mut codecs);
-        codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+        let codecs = registry();
         let decoder = codecs
             .make_audio_decoder(params, &Default::default())
             .map_err(|_| FORMAT)?;
@@ -238,9 +313,10 @@ impl AudioFile {
 /// Stream packets instead of decoding an entire media file into RAM.
 pub fn decode_file(
     path: &Path,
+    selected: Option<u32>,
     mut emit: impl FnMut(&[f32], u64, Option<u64>) -> Result<()>,
 ) -> Result<()> {
-    let mut file = AudioFile::open(path, 0)?;
+    let mut file = AudioFile::open(path, 0, selected)?;
     let mut converter: Option<Resampler> = None;
     while let Some((rate, channels)) = file.read()? {
         let filter = match &mut converter {
@@ -258,6 +334,22 @@ pub fn decode_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_track_never_falls_back_to_another_stream() {
+        use crate::studio::export::{Wave, create_folder};
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let path = dir.join("track-01.wav");
+        let mut wav = Wave::new(&dir, 0, 48_000, 2).unwrap();
+        wav.write(&[0.2; 9600]).unwrap();
+        wav.finish().unwrap();
+        let tracks = audio_tracks(&path).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].label.contains("стерео"));
+        let id = tracks[0].id;
+        assert!(AudioFile::open(&path, 0, Some(id)).is_ok());
+        assert!(AudioFile::open(&path, 0, Some(id.wrapping_add(1))).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn interleaving_and_invalid_samples() {
