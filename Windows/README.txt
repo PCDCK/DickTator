@@ -29,6 +29,9 @@ Translations и Licenses. Интернет, установщик и права �
 
 Прослушивание и правка
 • Открой session.dicktator на вкладке «Файлы» или перетащи проект в окно.
+  В Проводнике можно выбрать «Открыть с помощью» и указать DickTator.exe.
+  Приложение развернётся из трея. Перед сменой файла заверши обработку
+  или правку в разделе «Файлы».
   Оставь WAV рядом для прослушивания. После аварийного закрытия ищи в папке
   записи последний полный recovery-….dicktator. Последние секунды и фразы
   могут отсутствовать. Дорожки WAV можно распознать и по отдельности.
@@ -104,6 +107,8 @@ This unsigned preview runs locally without an installer or administrator rights.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
+  Explorer's Open with command restores the running copy from the tray.
+  Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Select all
   tracks or one. В WAV exports the whole mix or track to 48 kHz stereo.
 • Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.

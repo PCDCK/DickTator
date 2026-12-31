@@ -239,6 +239,9 @@ impl Project {
         let Some(editor) = &mut self.editor else {
             return false;
         };
+        if matches!(id, PREVIOUS | NEXT | REPLAY | DISCARD) && editor.translation.is_none() {
+            editor.read(ui);
+        }
         match id {
             PREVIOUS if editor.index > 0 => {
                 let index = editor.index - 1;

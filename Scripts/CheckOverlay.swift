@@ -209,7 +209,7 @@ import SwiftUI
     precondition(job.running && !job.capturing)
     finish()
     precondition(job.history.count == 1 && job.history[0].translated.lowercased().contains("weather"))
-    precondition(activities.first == "Подключаю…" && activities.last == "Готово")
+    precondition(activities.first == "Подготовка…" && activities.last == "Готово")
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     job.copy(translated: true, board: board)

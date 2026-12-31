@@ -86,7 +86,7 @@ pub enum Source {
 pub struct Capture {
     reader: IAudioCaptureClient,
     client: IAudioClient,
-    process: Option<super::loopback::Process>,
+    process: Option<super::process::Process>,
     pub rate: u32,
     pub channels: usize,
     received: bool,

@@ -51,6 +51,11 @@ const WHITE: u32 = 0xffffff;
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     unsafe {
         match msg {
+            WM_COPYDATA => {
+                let handled = super::activation::receive(hwnd, w as HWND, l);
+                SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, handled as isize);
+                1
+            }
             TRAY_CALLBACK => {
                 PostMessageW(hwnd, TRAY, w, l);
                 1

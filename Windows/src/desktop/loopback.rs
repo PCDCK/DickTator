@@ -1,12 +1,10 @@
 //! WASAPI output sessions. Only the explicitly selected process tree or
 //! explicitly selected system endpoint may be activated. Keep a handle to the
 //! original process to detect exits and reject reuse of a numeric PID.
-use super::audio::enumerator;
+use super::{audio::enumerator, process::Process};
 use std::{
     collections::BTreeMap,
     mem::ManuallyDrop,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
     sync::mpsc::{self, SyncSender},
     time::Duration,
 };
@@ -26,10 +24,7 @@ use windows::{
     },
     core::{Interface, Ref, Result, implement},
 };
-use windows_sys::Win32::{
-    Foundation::{FILETIME, WAIT_TIMEOUT},
-    System::{SystemInformation::*, Threading::*},
-};
+use windows_sys::Win32::System::SystemInformation::*;
 
 pub fn supported() -> bool {
     // The manifest declares support for Windows 10 and later.
@@ -47,70 +42,16 @@ pub struct Application {
     pub name: String,
 }
 
-pub struct Process(OwnedHandle);
-impl Process {
-    fn open(pid: u32) -> Option<Self> {
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-        let handle = unsafe { OpenProcess(access, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        Some(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
-    }
-
-    fn creation_time(&self) -> Option<u64> {
-        let mut start = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        if unsafe {
-            GetProcessTimes(
-                self.0.as_raw_handle(),
-                &mut start,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        } == 0
-        {
-            return None;
-        }
-        Some((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
-    }
-
-    fn name(&self) -> Option<String> {
-        let mut buffer = vec![0u16; 32768];
-        let mut len = buffer.len() as u32;
-        if unsafe {
-            QueryFullProcessImageNameW(
-                self.0.as_raw_handle(),
-                PROCESS_NAME_WIN32,
-                buffer.as_mut_ptr(),
-                &mut len,
-            )
-        } == 0
-        {
-            return None;
-        }
-        let file = String::from_utf16_lossy(&buffer[..len as usize]);
-        Some(Path::new(&file).file_stem()?.to_string_lossy().into_owned())
-    }
-
-    pub fn alive(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
-    }
-}
-
 impl Application {
     fn describe(pid: u32) -> Option<Self> {
         let process = Process::open(pid)?;
         Some(Self {
             pid,
             created: process.creation_time()?,
-            name: format!("{} · {pid}", process.name()?),
+            name: format!(
+                "{} · {pid}",
+                process.image()?.file_stem()?.to_string_lossy()
+            ),
         })
     }
 

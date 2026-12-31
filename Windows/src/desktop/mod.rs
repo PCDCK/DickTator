@@ -1,3 +1,4 @@
+mod activation;
 mod audio;
 mod editor;
 mod engine;
@@ -8,6 +9,7 @@ mod loopback;
 mod packaged;
 mod paint;
 mod playback;
+mod process;
 mod project;
 mod session;
 mod settings;
@@ -58,6 +60,7 @@ fn interrupt() {
 }
 fn suspend() {
     interrupt();
+    activation::take();
     SUSPENDED.set(true);
     PLAYBACK_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
@@ -526,6 +529,17 @@ impl App {
         }
     }
 
+    fn open_file(&mut self, file: std::path::PathBuf) {
+        if self.quitting || matches!(self.phase, Phase::Active(_)) {
+            return;
+        }
+        let project = dicktator_core::studio::is_project(&file);
+        if self.studio.file(file, &self.ui) && project {
+            self.studio.action(&self.ui, PROCESS, 0);
+        }
+        self.update_studio();
+    }
+
     fn dispatch(&mut self, msg: &MSG) -> bool {
         if SUSPENDED.replace(false) {
             self.reset();
@@ -613,14 +627,14 @@ impl App {
         match msg.message {
             ACTION => self.action((msg.wParam & 0xffff) as i32, (msg.wParam >> 16) as u32),
             RESET => {}
-            WM_DROPFILES => {
-                let file = files::dropped(msg.wParam as _);
-                if !self.quitting
-                    && !matches!(self.phase, Phase::Active(_))
-                    && let Some(path) = file
-                {
-                    self.studio.file(path, &self.ui);
-                    self.update_studio();
+            WM_DROPFILES | activation::OPEN_FILE => {
+                let file = if msg.message == WM_DROPFILES {
+                    files::dropped(msg.wParam as _)
+                } else {
+                    activation::take()
+                };
+                if let Some(path) = file {
+                    self.open_file(path);
                 }
             }
             WM_HOTKEY if msg.wParam == TALK as usize => self.begin(),
@@ -686,12 +700,7 @@ fn run_loop() -> Result<(), ()> {
         let mut app = App::new(Ui::create().ok_or(())?);
         let tray_only = std::env::args_os().nth(1).as_deref() == Some("--tray".as_ref());
         if let Some(file) = launch_file() {
-            let project = dicktator_core::studio::is_project(&file);
-            app.studio.file(file, &app.ui);
-            if project {
-                app.studio.action(&app.ui, PROCESS, 0);
-            }
-            app.update_studio();
+            app.open_file(file);
         }
         if !tray_only || !app.tray || !app.registered {
             app.ui.show();
@@ -715,21 +724,7 @@ pub fn run() -> ExitCode {
     unsafe {
         let instance = CreateMutexW(null_mut(), 0, w!("Local\\DickTator.offline"));
         if !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let window = FindWindowW(w!("#32770"), w!("DickTator"));
-            if !window.is_null() {
-                ShowWindow(window, SW_RESTORE);
-                SetForegroundWindow(window);
-                if launch_file().is_some() {
-                    MessageBoxW(
-                        window,
-                        w!(
-                            "DickTator уже запущен. Перетащи файл в открытое окно или выбери его в разделе «Файлы»."
-                        ),
-                        w!("DickTator"),
-                        MB_ICONINFORMATION,
-                    );
-                }
-            }
+            activation::activate(launch_file());
             CloseHandle(instance);
             return ExitCode::SUCCESS;
         }

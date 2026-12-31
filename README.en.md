@@ -67,6 +67,8 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 
 Open `session.dicktator` under **Файлы** (Files) or drop it into the window. Copy the entire session folder when moving between computers. Text and search work without audio. Keep all WAV parts beside the project for playback.
 
+In Finder, open a project with DickTator. In Windows Explorer, choose **Open with** and select the extracted `DickTator.exe`. If that copy is already running in the tray, it restores the original window. Projects open immediately. For media and subtitles, check the language and start processing manually. Finish any ongoing task or edits in Files before opening another item.
+
 - Expand the transcript, search the source or translation and click a timecode to listen. Choose the mix or a single track. **В WAV** exports the complete selection to a new folder as 48 kHz stereo.
 - Select **Правка** (Edit) and correct either text field. **Перевести пустые поля** translates missing fields from the current originals, preserving existing translations. To translate an edited phrase again, clear its translation first.
 - Click **Сохранить копию** (Save a copy). For recordings the new `.dicktator` beside the original project uses the existing WAV files. A folder with the same stem holds a text-only version and subtitles. Original files and timing are preserved.

@@ -230,6 +230,14 @@ fn files(app: &std::path::Path) {
     {"track":0,"start":600,"end":950,"original":"Привет","translated":"Hi there!"}]}"#;
     fs::write(&project, data).unwrap();
     let (mut child, ui) = launch(&project);
+    let reopen = |file: &std::path::Path| {
+        let mut another = Instance(Command::new(app).arg(file).spawn().unwrap());
+        wait("forwarding to the original instance", || {
+            another.0.try_wait().unwrap().is_some()
+        });
+        assert!(another.0.wait().unwrap().success());
+        assert_eq!(owner(ui.handle), ui.pid);
+    };
     ui.click(EDIT);
     wait("first cue opened", || ui.text(ORIGINAL).contains("погода"));
     assert!(ui.text(TRANS).is_empty());
@@ -243,6 +251,10 @@ fn files(app: &std::path::Path) {
     });
     let manual = wide("Manual correction");
     assert_ne!(ui.send(TRANS, WM_SETTEXT, 0, manual.as_ptr() as isize), 0);
+    reopen(&subtitles);
+    wait("the current edit is protected", || {
+        ui.text(MESSAGE).contains("Заверши работу") && ui.text(TRANS) == "Manual correction"
+    });
     ui.click(SAVE_COPY);
     wait("saving a project revision", || {
         ui.text(MESSAGE).contains("Копия сохранена")
@@ -257,6 +269,24 @@ fn files(app: &std::path::Path) {
     assert!(saved.contains("00:00:00,600 --> 00:00:00,950\nManual correction"));
     assert_eq!(fs::read_to_string(&project).unwrap(), data);
     assert_eq!(fs::read(&wave).unwrap(), pcm);
+    // Hide only our own test window. A headless runner may not have a tray.
+    ui.click(TEXT);
+    unsafe { ShowWindowAsync(ui.handle, SW_HIDE) };
+    wait("hidden window", || unsafe {
+        IsWindowVisible(ui.handle) == 0
+    });
+    reopen(&subtitles);
+    wait("subtitle selected without processing", || {
+        (unsafe { IsWindowVisible(ui.handle) != 0 })
+            && ui.text(TITLE) == "Файлы"
+            && ui.text(LANGUAGE) == "Язык текста"
+            && ui.text(RESULT).is_empty()
+    });
+    reopen(&revision);
+    wait("project reopened in the same window", || {
+        ui.text(RESULT).contains("Manual correction")
+    });
+    println!("Extracted app: second launch restored the original window and protected edits");
     ui.exit(&mut child);
     fs::remove_dir_all(root).unwrap();
     println!("Extracted app: SRT, project launch, translations, manual edits and safe save OK");

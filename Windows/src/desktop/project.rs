@@ -175,9 +175,10 @@ impl Project {
     pub fn busy(&self) -> bool {
         self.running || self.save.is_some()
     }
-    pub fn select_file(&mut self, path: PathBuf) {
+    pub fn select_file(&mut self, path: PathBuf) -> bool {
         if self.busy() || self.editor.is_some() {
-            return;
+            self.notice = "Заверши работу с текущим файлом и повтори открытие.".into();
+            return false;
         }
         self.clear();
         // A replacement drops the old receiver. A late reply can never
@@ -192,6 +193,7 @@ impl Project {
             });
         }
         self.file = Some(path);
+        true
     }
 
     pub fn poll_media(&mut self) -> bool {
@@ -409,7 +411,11 @@ impl Project {
                 .and_then(|s| s.studio.as_ref())
                 .is_none()
             {
-                return "Подключаю…";
+                return if self.mode.streams() {
+                    "Подключаю…"
+                } else {
+                    "Подготовка…"
+                };
             }
             return match self.mode {
                 Mode::Record => "Идёт запись",

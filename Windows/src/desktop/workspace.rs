@@ -112,7 +112,23 @@ impl Workspace {
             job.stop();
         }
     }
+    // A native multiline control can have newer text than the last queued
+    // EN_CHANGE. Snapshot it before changing pages or checking for edits.
+    fn read_editor(&mut self, ui: &Ui) {
+        let index = self.index();
+        let screen = layout::get().screen;
+        if screen.editing
+            && screen.page == self.page
+            && let Some(job) = self.jobs.get_mut(index)
+            && !job.busy()
+            && !job.translating_gaps()
+            && let Some(editor) = &mut job.editor
+        {
+            editor.read(ui);
+        }
+    }
     pub fn show_unsaved(&mut self, ui: &Ui) -> bool {
+        self.read_editor(ui);
         let pending = self
             .jobs
             .iter()
@@ -156,6 +172,7 @@ impl Workspace {
         if !(RECORD..=DICTATION).contains(&page) {
             return;
         }
+        self.read_editor(ui);
         if self.page != page {
             ui.title(ORIGINAL, "");
             ui.title(TRANS, "");
@@ -257,10 +274,11 @@ impl Workspace {
         }
     }
 
-    pub fn file(&mut self, file: PathBuf, ui: &Ui) {
+    pub fn file(&mut self, file: PathBuf, ui: &Ui) -> bool {
         let job = &mut self.jobs[(FILE - RECORD) as usize];
-        job.select_file(file);
+        let accepted = job.select_file(file);
         self.select(FILE, ui);
+        accepted
     }
 
     pub fn action(&mut self, ui: &Ui, id: i32, notification: u32) {
@@ -622,6 +640,7 @@ impl Workspace {
     }
 
     pub fn restyle(&mut self, ui: &Ui) {
+        self.read_editor(ui);
         self.rendered.text.clear();
         self.render(ui, true);
     }

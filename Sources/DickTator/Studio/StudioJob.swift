@@ -103,7 +103,9 @@ struct StudioLane: Identifiable, Equatable {
     if consent != nil { return "Жду разрешения…" }
     if stopping || snapshot.finishing { return "Завершаю…" }
     if running && snapshot.paused { return "Пауза" }
-    if running && session == nil && snapshot.durationMs == 0 { return "Подключаю…" }
+    if running && session == nil && snapshot.durationMs == 0 {
+      return page.streams ? "Подключаю…" : "Подготовка…"
+    }
     if page.streams && !snapshot.done {
       if lanes.allSatisfy({ $0.source == nil }) { return "Нет источников" }
       if lanes.allSatisfy({ $0.source == nil || $0.muted }) {
