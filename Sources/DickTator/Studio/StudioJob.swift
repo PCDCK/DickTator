@@ -56,6 +56,7 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var wavProgress: Int?
   @Published var message = ""
   @Published private(set) var confirmation = ""
+  @Published private(set) var wavFolder: URL?
   @Published var error = ""
   @Published var copied: Bool?
   @Published private(set) var positionMs = 0
@@ -102,6 +103,12 @@ struct StudioLane: Identifiable, Equatable {
     if stopping || snapshot.finishing { return "Завершаю…" }
     if running && snapshot.paused { return "Пауза" }
     if running && session == nil && snapshot.durationMs == 0 { return "Подключаю…" }
+    if page.streams && !snapshot.done {
+      if lanes.allSatisfy({ $0.source == nil }) { return "Нет источников" }
+      if lanes.allSatisfy({ $0.source == nil || $0.muted }) {
+        return running && page == .record ? "Запись без звука" : "Всё заглушено"
+      }
+    }
     if running && page.streams { return page == .record ? "Идёт запись" : "Слушаю" }
     if running && isSubtitle && translate { return "Перевожу…" }
     if running && (isProject || isSubtitle) { return "Открываю…" }
@@ -162,8 +169,10 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func setSource(_ source: StudioSource?, index: Int) {
-    guard !running, lanes.indices.contains(index) else { return }
+    guard !running, !saving, lanes.indices.contains(index), lanes[index].source != source else { return }
     lanes[index].source = source
+    lanes[index].percent = 100
+    lanes[index].muted = false
     if source == .system {
       lanes = [lanes[0], lanes[index]]
     }
@@ -171,12 +180,19 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func mix(index: Int, percent: UInt16, muted: Bool) {
-    guard capturing, let session, lanes.indices.contains(index), lanes[index].source != nil,
+    guard page.streams, !saving, lanes.indices.contains(index), lanes[index].source != nil,
           (1...200).contains(percent) else { return }
-    let track = lanes[..<index].filter { $0.source != nil }.count
-    guard session.gain(muted ? 0 : percent, track: track) else { return }
+    if running {
+      let track = lanes[..<index].filter { $0.source != nil }.count
+      guard capturing, let session, session.gain(muted ? 0 : percent, track: track) else { return }
+    }
     lanes[index].percent = percent
     lanes[index].muted = muted
+  }
+
+  var initialGain: [UInt16] {
+    guard page.streams else { return [] }
+    return lanes.filter { $0.source != nil }.map { $0.muted ? 0 : $0.percent }
   }
 
   func chooseAudio() {
@@ -283,6 +299,7 @@ struct StudioLane: Identifiable, Equatable {
       mode: page.rawValue, tracks: tracks, translate: translate || page == .text,
       input: file?.path, output: page == .record ? output.path : nil,
       audioTrack: page == .file ? selectedTrack : nil,
+      initialGain: initialGain,
       text: page == .text ? input : "")
     return (config, sources)
   }
@@ -325,10 +342,6 @@ struct StudioLane: Identifiable, Equatable {
       }
       clear()
       tracks = config.tracks
-      for i in lanes.indices {
-        lanes[i].percent = 100
-        lanes[i].muted = false
-      }
       running = true
       snapshot.loading = true
       let capture = StudioCapture()
@@ -439,6 +452,7 @@ struct StudioLane: Identifiable, Equatable {
     suppressResults = running || saving
     stop()
     confirmation = ""
+    wavFolder = nil
     snapshot = StudioSnapshot()
     history = []
     levels = []
@@ -465,6 +479,7 @@ struct StudioLane: Identifiable, Equatable {
     error = ""
     copied = nil
     confirmation = ""
+    wavFolder = nil
     suppressResults = false
     snapshot = StudioSnapshot()
   }
@@ -696,7 +711,15 @@ struct StudioLane: Identifiable, Equatable {
     solo = index
     seek(positionMs)
   }
-  func dismissFeedback() { error = ""; playbackError = ""; message = ""; confirmation = "" }
+  func dismissFeedback() {
+    error = ""; playbackError = ""; message = ""; confirmation = ""; wavFolder = nil
+  }
+
+  func showWavFolder() {
+    if let wavFolder, !NSWorkspace.shared.open(wavFolder) {
+      error = "Не удалось открыть папку WAV."
+    }
+  }
 
   func copy(translated: Bool, board: NSPasteboard = .general) {
     guard let content = session?.text(translated: translated), !content.isEmpty else { return }
@@ -762,7 +785,9 @@ struct StudioLane: Identifiable, Equatable {
         if self.suppressResults { self.clear() }
         else {
           switch result {
-          case .success(let url): self.confirmation = "WAV сохранён · " + url.lastPathComponent
+          case .success(let url):
+            self.confirmation = "WAV сохранён · " + url.lastPathComponent
+            self.wavFolder = url
           case .failure(let error): self.error = error.localizedDescription
           }
         }

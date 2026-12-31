@@ -173,6 +173,17 @@ import SwiftUI
     try manager.createSymbolicLink(at: temp.appendingPathComponent("Models"),
                                  withDestinationURL: URL(fileURLWithPath: ".build/Models"))
     let job = StudioJob(.text, preferences: defaults, resources: temp)
+    let setup = StudioJob(.record, preferences: defaults, resources: temp)
+    setup.mix(index: 0, percent: 50, muted: true)
+    precondition(setup.activity == "Всё заглушено")
+    setup.setSource(.system, index: 1)
+    setup.mix(index: 1, percent: 125, muted: false)
+    precondition(setup.initialGain == [0, 125])
+    setup.setSource(nil, index: 0)
+    precondition(setup.initialGain == [125])
+    setup.setSource(.microphone(""), index: 0)
+    precondition(setup.initialGain == [100, 125])
+    precondition(job.initialGain.isEmpty)
     func finish() {
       let deadline = Date().addingTimeInterval(60)
       while job.running && Date() < deadline { wait(0.05) }

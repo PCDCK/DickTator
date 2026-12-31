@@ -179,6 +179,10 @@ struct StudioDesk: View {
       Text(text)
         .fixedSize(horizontal: false, vertical: true).font(.system(size: 12, weight: .medium))
       Spacer(minLength: 0)
+      if job.confirmed && job.wavFolder != nil {
+        Button("Открыть папку WAV", action: job.showWavFolder)
+          .buttonStyle(.plain).foregroundStyle(p.accent).font(.system(size: 12, weight: .medium))
+      }
       if job.error.contains("микрофон") && !PermissionManager.microphone {
         Button("Настройки", action: PermissionManager.requestMic)
           .buttonStyle(PulseButton(compact: true))

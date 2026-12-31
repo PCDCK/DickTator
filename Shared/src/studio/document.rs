@@ -154,6 +154,7 @@ mod tests {
                 translate: true,
                 input: None,
                 audio_track: None,
+                initial_gain: vec![],
                 output: None,
                 text: text.into(),
             },

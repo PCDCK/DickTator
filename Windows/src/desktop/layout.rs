@@ -69,6 +69,7 @@ pub const MIX_INFO: i32 = 475;
 pub const AUDIO_LABEL: i32 = 476;
 pub const AUDIO_STREAM: i32 = 477;
 pub const SAVE_WAV: i32 = 478;
+pub const WAV_FOLDER: i32 = 479;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
 pub const CAP_PAUSE: i32 = 503;
@@ -114,6 +115,7 @@ pub struct Screen {
     pub multi: bool,
     pub clear: bool,
     pub message: bool,
+    pub wav_folder: bool,
 }
 
 impl Default for Screen {
@@ -135,6 +137,7 @@ impl Default for Screen {
             multi: false,
             clear: false,
             message: false,
+            wav_folder: false,
         }
     }
 }
@@ -341,6 +344,7 @@ impl Geometry {
             DISCARD if t.editing => (r - 286, bottom - 47, 101, 34),
             SAVE_COPY if t.editing => (r - 174, bottom - 47, 158, 34),
             SAVE_WAV if t.review && !t.editing => (r - 112, result + search + 52, 96, 30),
+            WAV_FOLDER if t.wav_folder => (r - 153, result - 32, 153, 26),
             _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
@@ -359,9 +363,14 @@ impl Geometry {
             ADD if stream && !t.three && !t.running => (r - 154, 203, 154, 29),
             MIX_INFO if stream && t.running => (r - 135, 203, 135, 29),
             INPUT..=SECOND_APP if lane && t.running => (x + 41, row(group), w - 390, 235),
-            INPUT..=SECOND_APP if lane => (x + 41, row(group), w - 346, 235),
+            INPUT..=SECOND_APP if lane => (x + 41, row(group), w - 372, 235),
             METER..=LAST_METER if lane && t.running => (r - 333, row(group) + 4, 118, 23),
-            METER..=LAST_METER if lane => (r - 287, row(group) + 4, 118, 23),
+            GAIN..=LAST_GAIN if lane && !t.running && t.lanes[group as usize] => {
+                (r - 321, row(group), 72, 29)
+            }
+            MUTE..=LAST_MUTE if lane && !t.running && t.lanes[group as usize] => {
+                (r - 241, row(group), 81, 29)
+            }
             GAIN..=LAST_GAIN if lane && t.running && t.lanes[group as usize] => {
                 (r - 199, row(group), 101, 29)
             }
@@ -390,7 +399,7 @@ impl Geometry {
             TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),
             PROGRESS if !stream && t.running => (r - 293, offset, 146, 34),
-            MESSAGE if t.message => (x, result - 31, w, 24),
+            MESSAGE if t.message => (x, result - 31, w - if t.wav_folder { 164 } else { 0 }, 24),
             HEADER => (x + 16, result + 6, 154, 34),
             COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 417, result + 8, 84, 30),
             COPY_TRANSLATED if t.translation => (r - 332, result + 8, 106, 30),
@@ -497,6 +506,7 @@ mod tests {
                                 page,
                                 three,
                                 message: true,
+                                wav_folder: !busy && !editing && matches!(page, RECORD | FILE),
                                 running: busy,
                                 lanes: [true; 3],
                                 result: true,

@@ -117,13 +117,14 @@ import Foundation
   }
 
   static func checkMix(_ assets: URL, _ out: URL, _ tracks: [StudioTrack]) throws {
-    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: out.path)
+    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: out.path,
+                              initialGain: [50, 100])
     let session = try StudioSession(config, resources: assets)
     let frameCount = 4800
     let pcm = [Float](repeating: 0.25, count: frameCount)
     precondition(!session.gain(201, track: 0) && !session.gain(100, track: 2))
     for value: UInt16 in [50, 0, 200] {
-      precondition(session.gain(value, track: 0))
+      if value != 50 { precondition(session.gain(value, track: 0)) }
       for i in 0..<2 {
         precondition(session.feed(i, rate: 48000, channels: 1, pcm: pcm, count: pcm.count))
       }

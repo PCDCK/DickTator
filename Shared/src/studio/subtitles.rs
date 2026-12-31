@@ -279,6 +279,7 @@ mod tests {
                 input: Some(input.into()),
                 output: None,
                 audio_track: None,
+                initial_gain: vec![],
                 tracks: vec![Track {
                     name: "Subtitles".into(),
                     language: "en".into(),

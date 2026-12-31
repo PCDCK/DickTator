@@ -78,6 +78,9 @@ impl Track {
 pub struct Config {
     pub mode: Mode,
     pub tracks: Vec<Track>,
+    /// One value per active input, in track order. Zero starts muted.
+    #[serde(default)]
+    pub initial_gain: Vec<u16>,
     pub translate: bool,
     pub input: Option<PathBuf>,
     #[serde(default)]
@@ -97,6 +100,13 @@ impl Config {
         }
         for track in &self.tracks {
             track.validate()?;
+        }
+        if !self.initial_gain.is_empty()
+            && (!self.mode.streams()
+                || self.initial_gain.len() != self.tracks.len()
+                || self.initial_gain.iter().any(|&percent| percent > 200))
+        {
+            return Err("Проверь уровни записи.");
         }
         if self.audio_track.is_some()
             && (self.mode != Mode::File
@@ -350,6 +360,9 @@ impl Studio {
         let input = config.input.clone().filter(|path| !is_subtitle(path));
         let audio_track = config.audio_track;
         let tracks = config.tracks.clone();
+        let gain = (0..tracks.len())
+            .map(|i| AtomicU16::new(config.initial_gain.get(i).copied().unwrap_or(100)))
+            .collect();
         let worker = control.clone();
         thread::Builder::new()
             .name("studio".into())
@@ -392,7 +405,7 @@ impl Studio {
             revision_gate: Mutex::new(()),
             tx,
             mode,
-            gain: tracks.iter().map(|_| AtomicU16::new(100)).collect(),
+            gain,
             tracks,
             input,
             audio_track,
@@ -575,6 +588,63 @@ mod tests {
             assert_eq!(filtered(&cues, query), cues[1..]);
         }
         assert!(filtered(&cues, "missing").is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn first_packet_obeys_the_mix_before_any_live_control_change() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let mut config = Config {
+            mode: Mode::Record,
+            tracks: ["ru", "en"]
+                .map(|lang| Track {
+                    name: lang.into(),
+                    language: lang.into(),
+                })
+                .to_vec(),
+            translate: false,
+            text: String::new(),
+            input: None,
+            output: Some(dir.clone()),
+            audio_track: None,
+            initial_gain: vec![0],
+        };
+        assert!(config.validate().is_err());
+        config.initial_gain.push(201);
+        assert!(config.validate().is_err());
+        config.initial_gain[1] = 25;
+        let job = Studio::start(
+            config,
+            Assets {
+                speech: SpeechModel::Files("../.build/Models".into()),
+                translations: "unused".into(),
+            },
+        )
+        .unwrap();
+        for track in 0..2 {
+            assert!(job.feed(track, 48000, 1, &[0.5; 9600]));
+        }
+        job.stop();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !job.snapshot().done {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let view = job.snapshot();
+        assert_eq!(view.error, "");
+        assert!(!view.meters[0].active);
+        let saved = view.folder.unwrap();
+        for (i, expected) in [(0, 0i16), (1, 4096)] {
+            let wave = hound::WavReader::open(saved.join(export::wave_name(i, 1))).unwrap();
+            let pcm = wave
+                .into_samples::<i16>()
+                .map(|s| s.unwrap())
+                .collect::<Vec<_>>();
+            assert!(pcm.len() >= 9600);
+            assert!(pcm.iter().all(|&s| s == 0 || s == expected));
+            assert!(pcm.iter().filter(|&&s| s == expected).count() >= 9600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

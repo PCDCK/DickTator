@@ -23,6 +23,7 @@ type Probed = Result<Vec<MediaTrack>, &'static str>;
 pub struct Notice {
     pub text: String,
     pub success: bool,
+    pub folder: Option<PathBuf>,
 }
 
 impl From<&str> for Notice {
@@ -30,6 +31,7 @@ impl From<&str> for Notice {
         Self {
             text: text.into(),
             success: false,
+            folder: None,
         }
     }
 }
@@ -38,10 +40,12 @@ impl Notice {
     pub fn clear(&mut self) {
         self.text.clear();
         self.success = false;
+        self.folder = None;
     }
     pub fn confirm(&mut self, text: String) {
         self.text = text;
         self.success = true;
+        self.folder = None;
     }
 }
 
@@ -307,19 +311,48 @@ impl Project {
             && self.mode.streams()
             && self.session.as_ref().is_some_and(|s| s.studio.is_some())
     }
-    pub fn mix(&mut self, lane: usize, percent: u16, muted: bool) {
-        if !self.capturing() || !self.source.get(lane).is_some_and(Option::is_some) {
+    pub fn choose_source(&mut self, lane: usize, source: Option<Source>) {
+        if self.running || self.source[lane] == source {
             return;
         }
-        let index = self.source[..lane].iter().flatten().count();
-        if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
-            && studio.set_gain(index, if muted { 0 } else { percent })
+        self.source[lane] = source;
+        self.gain[lane] = 100;
+        self.muted[lane] = false;
+    }
+
+    fn initial_gain(&self) -> Vec<u16> {
+        if !self.mode.streams() {
+            return vec![];
+        }
+        self.source
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.is_some())
+            .map(|(i, _)| if self.muted[i] { 0 } else { self.gain[i] })
+            .collect()
+    }
+
+    pub fn mix(&mut self, lane: usize, percent: u16, muted: bool) {
+        if !self.mode.streams()
+            || self.save.is_some()
+            || !(1..=200).contains(&percent)
+            || !self.source.get(lane).is_some_and(Option::is_some)
         {
-            self.gain[lane] = percent;
-            self.muted[lane] = muted;
-            if muted {
-                self.signal.levels[lane] = 0;
+            return;
+        }
+        if self.running {
+            let index = self.source[..lane].iter().flatten().count();
+            let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
+                return;
+            };
+            if !self.capturing() || !studio.set_gain(index, if muted { 0 } else { percent }) {
+                return;
             }
+        }
+        self.gain[lane] = percent;
+        self.muted[lane] = muted;
+        if muted {
+            self.signal.levels[lane] = 0;
         }
     }
     pub fn translated(&self) -> bool {
@@ -349,6 +382,23 @@ impl Project {
         }
         if self.state.paused {
             return "Пауза";
+        }
+        if self.mode.streams() && !self.state.done && (!self.running || self.capturing()) {
+            if self.source.iter().all(Option::is_none) {
+                return "Нет источников";
+            }
+            if self
+                .source
+                .iter()
+                .enumerate()
+                .all(|(i, source)| source.is_none() || self.muted[i])
+            {
+                return if self.running && self.mode == Mode::Record {
+                    "Запись без звука"
+                } else {
+                    "Всё заглушено"
+                };
+            }
         }
         if self.running {
             if self
@@ -405,6 +455,7 @@ impl Project {
             multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
             message: !self.notice.text.is_empty() || !self.playback_error.is_empty(),
+            wav_folder: self.notice.folder.is_some() && self.playback_error.is_empty(),
         }
     }
 
@@ -480,6 +531,7 @@ impl Project {
         );
         let config = Config {
             mode: self.mode,
+            initial_gain: self.initial_gain(),
             tracks: tracks.clone(),
             translate: self.translate,
             input: self.file.clone(),
@@ -542,8 +594,6 @@ impl Project {
         self.stopping = false;
         self.state = Snapshot::default();
         self.signal = Signal::default();
-        self.gain = [100; 3];
-        self.muted = [false; 3];
         self.tracks.clear();
         self.result.clear();
         self.notice.clear();
@@ -602,6 +652,7 @@ impl Project {
                 Ok(path) if wav => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.notice.confirm(format!("WAV сохранён · {name}"));
+                    self.notice.folder = Some(path);
                 }
                 Ok(_) if self.editor.is_some() => {
                     self.editor = None;
@@ -756,6 +807,22 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_mix_follows_active_sources_and_resets_only_changed_lanes() {
+        let mut job = Project::new(Mode::Record);
+        job.mix(0, 50, true);
+        assert_eq!(job.status(), "Всё заглушено");
+        job.choose_source(1, Some(Source::Speakers));
+        job.mix(1, 125, false);
+        assert_eq!(job.initial_gain(), [0, 125]);
+        job.clear();
+        assert_eq!(job.initial_gain(), [0, 125]);
+        job.choose_source(0, None);
+        assert_eq!(job.initial_gain(), [125]);
+        job.choose_source(0, Some(Source::Mic(String::new())));
+        assert_eq!(job.initial_gain(), [100, 125]);
+        assert!(Project::new(Mode::File).initial_gain().is_empty());
+    }
     #[test]
     fn media_selection_keeps_container_ids_and_clears_after_lock() {
         let mut job = Project::new(Mode::File);

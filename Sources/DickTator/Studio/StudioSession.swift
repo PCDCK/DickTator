@@ -48,6 +48,7 @@ struct StudioConfig: Encodable {
   var input: String?
   var output: String?
   var audioTrack: UInt32?
+  var initialGain: [UInt16] = []
   var text = ""
 }
 

@@ -381,6 +381,7 @@ impl Ui {
                 (COPY_ORIGINAL, "Коп. текст"),
                 (COPY_TRANSLATED, "Коп. перевод"),
                 (EXPORT, "Сохранить"),
+                (WAV_FOLDER, "Открыть папку WAV"),
                 (CLEAR_RESULT, "×"),
                 (EDIT, "Правка"),
                 (PREVIOUS, "Назад"),

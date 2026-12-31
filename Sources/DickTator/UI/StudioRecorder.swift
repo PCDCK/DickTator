@@ -177,14 +177,21 @@ struct StudioMixer: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .tint(muted ? p.secondary : p.ink)
       }
-      HStack(spacing: 3) {
-        ForEach(0..<16) { j in
-          Capsule().fill(level > j * 6 ? (j < 13 ? p.mint : p.accent) : p.border)
-            .frame(width: 4, height: 14)
+      if job.running {
+        HStack(spacing: 3) {
+          ForEach(0..<16) { j in
+            Capsule().fill(level > j * 6 ? (j < 13 ? p.mint : p.accent) : p.border)
+              .frame(width: 4, height: 14)
+          }
         }
-      }.frame(width: 116)
+        .frame(width: 116)
         .accessibilityElement(children: .ignore).accessibilityLabel("Уровень сигнала")
         .accessibilityValue("\(level)%")
+      } else if !muted {
+        mixerControls(lane, at: i)
+      } else {
+        Spacer().frame(width: 102)
+      }
       if locked {
         Text(muted ? "—" : lane.language.rawValue.uppercased())
           .font(.system(size: 12, weight: .semibold))
@@ -247,7 +254,7 @@ struct StudioMixer: View {
       .buttonStyle(.plain)
       .accessibilityLabel(toggle + " · " + lane.title(job.mics))
       .help(toggle + ". Источник останется подключён.")
-    }.disabled(!job.capturing)
+    }.disabled(locked && !job.capturing)
   }
 
   private func choice(_ name: String, _ source: StudioSource?, _ lane: StudioLane, _ i: Int)

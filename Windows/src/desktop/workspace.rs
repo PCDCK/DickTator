@@ -376,6 +376,13 @@ impl Workspace {
                     / 10_000;
                 job.seek(position, job.player.is_some());
             }
+            WAV_FOLDER if job.notice.folder.is_some() => {
+                if let Some(folder) = &job.notice.folder
+                    && !files::open_folder(ui.main, folder)
+                {
+                    job.notice = "Не удалось открыть папку WAV.".into();
+                }
+            }
             SAVE_WAV if job.reviewable() => {
                 if let Some(wav) = &job.wav {
                     wav.cancel();
@@ -398,13 +405,13 @@ impl Workspace {
                     return;
                 }
             }
-            GAIN..=LAST_GAIN if job.capturing() => {
+            GAIN..=LAST_GAIN if job.capturing() || !job.busy() => {
                 let lane = (id - GAIN) as usize;
                 if let Some(percent) = ui.gain(id, job.gain[lane]) {
                     job.mix(lane, percent, job.muted[lane]);
                 }
             }
-            MUTE..=LAST_MUTE if job.capturing() => {
+            MUTE..=LAST_MUTE if job.capturing() || !job.busy() => {
                 let lane = (id - MUTE) as usize;
                 job.mix(lane, job.gain[lane], ui.checked(id));
             }
@@ -452,9 +459,9 @@ impl Workspace {
             INPUT..=SECOND_APP if notification == CBN_SELCHANGE => {
                 let lane = (id - INPUT) as usize;
                 if let Some(choice) = ui.selection(id).and_then(|n| self.choices[lane].get(n)) {
-                    job.source[lane] = choice.source.clone();
+                    job.choose_source(lane, choice.source.clone());
                     if choice.source == Some(Source::Speakers) {
-                        job.source[2] = None;
+                        job.choose_source(2, None);
                         job.three = false;
                     }
                     job.notice.clear();
@@ -465,11 +472,12 @@ impl Workspace {
             }
             REMOVE..=LAST_REMOVE => {
                 let lane = (id - REMOVE) as usize;
-                job.source[lane] = if lane == 0 && job.source[0].is_none() {
+                let source = if lane == 0 && job.source[0].is_none() {
                     Some(Source::Mic(String::new()))
                 } else {
                     None
                 };
+                job.choose_source(lane, source);
                 if lane == 2 {
                     job.three = false;
                 }
@@ -738,8 +746,14 @@ fn controls(ui: &Ui, job: &Project) {
             } else {
                 "EN"
             };
-            ui.title(GAIN + n, &format!("{lang}  ·  {}%", job.gain[index]));
-            ui.enable(GAIN + n, job.capturing());
+            let gain = if job.running {
+                format!("{lang}  ·  {}%", job.gain[index])
+            } else {
+                format!("{}%", job.gain[index])
+            };
+            ui.title(GAIN + n, &gain);
+            let mix = (idle || job.capturing()) && job.source[index].is_some();
+            ui.enable(GAIN + n, mix);
             ui.title(
                 MUTE + n,
                 if job.muted[index] {
@@ -748,7 +762,7 @@ fn controls(ui: &Ui, job: &Project) {
                     "Заглушить"
                 },
             );
-            ui.enable(MUTE + n, job.capturing());
+            ui.enable(MUTE + n, mix);
             ui.check(MUTE + n, job.muted[index]);
         }
         ui.title(

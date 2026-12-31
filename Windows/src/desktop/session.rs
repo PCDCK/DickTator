@@ -191,6 +191,7 @@ mod tests {
             translate: false,
             input: None,
             audio_track: None,
+            initial_gain: vec![],
             output: None,
             text: String::new(),
         };

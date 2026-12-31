@@ -53,6 +53,7 @@ fn main() {
         tracks: vec![track("Микрофон", "ru"), track("Player", "en")],
         input: None,
         audio_track: None,
+        initial_gain: vec![],
         output: Some(out.clone()),
     };
     if let Some(input) = env::args_os().nth(2) {

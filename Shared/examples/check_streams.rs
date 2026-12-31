@@ -1,0 +1,191 @@
+//! Real-time, three-source recording check. Reads only synthetic signed PCM,
+//! never the microphone or system audio. Run from the repository root:
+//! cargo run --manifest-path Shared/Cargo.toml --release --example check_streams -- DIR 60
+//! DIR must contain ru.pcm and en.pcm in 16 kHz mono s16le. Use 3660 seconds
+//! to cross the hour boundary. Budget about 1.5 GB per hour.
+use dicktator_core::studio::{Assets, Config, Mode, SpeechModel, Studio, Track};
+use std::{
+    env, fs,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+
+const SOURCES: [(u32, usize, &str); 3] = [(16000, 1, "ru"), (48000, 2, "en"), (44100, 2, "ru")];
+const STEP: u64 = 50;
+const PERIOD: u64 = 10_000;
+const HOUR: u64 = 3_600_000;
+
+fn main() {
+    let folder = PathBuf::from(env::args_os().nth(1).expect("synthetic speech directory"))
+        .canonicalize()
+        .unwrap();
+    let seconds = env::args().nth(2).map_or(60, |s| s.parse::<u64>().unwrap());
+    assert!((20..=86_400).contains(&seconds));
+    let mut tracks = Vec::new();
+    let mut samples = Vec::new();
+    for (i, (rate, channels, lang)) in SOURCES.into_iter().enumerate() {
+        let input = fs::read(folder.join(format!("{lang}.pcm"))).unwrap();
+        let speech: Vec<_> = input
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.)
+            .collect();
+        assert!(!speech.is_empty());
+        let frames = rate as usize * PERIOD as usize / 1000;
+        let shift = rate as usize * i;
+        let mut cycle = vec![0.; frames * channels];
+        for frame in shift..frames {
+            let at = (frame - shift) * 16000 / rate as usize;
+            if at >= speech.len() {
+                break;
+            }
+            cycle[frame * channels..(frame + 1) * channels].fill(speech[at]);
+        }
+        samples.push(cycle);
+        tracks.push(Track {
+            name: format!("Test {}", i + 1),
+            language: lang.into(),
+        });
+    }
+    let session = Studio::start(
+        Config {
+            mode: Mode::Record,
+            tracks,
+            translate: true,
+            initial_gain: vec![100, 75, 0],
+            input: None,
+            audio_track: None,
+            output: Some(folder.join("studio-test")),
+            text: String::new(),
+        },
+        Assets {
+            speech: SpeechModel::Files(".build/Models".into()),
+            translations: "Vendor/Models".into(),
+        },
+    )
+    .unwrap();
+    for (i, (rate, channels, _)) in SOURCES.into_iter().enumerate() {
+        assert!(session.feed(i, rate, channels, &[]));
+    }
+    let mut started = Instant::now();
+    let span = Duration::from_millis(STEP);
+    let length = seconds * 1000;
+    for ms in (0..length).step_by(STEP as usize) {
+        if ms == PERIOD {
+            assert!(session.set_gain(2, 50));
+        }
+        if ms == length / 2 {
+            session.pause(true);
+            let before = session.snapshot().duration_ms;
+            thread::sleep(Duration::from_secs(1));
+            assert_eq!(session.snapshot().duration_ms, before);
+            session.pause(false);
+            started += Duration::from_secs(1);
+        }
+        let due = started + Duration::from_millis(ms);
+        thread::sleep((due + span).saturating_duration_since(Instant::now()));
+        for (i, (rate, channels, _)) in SOURCES.into_iter().enumerate() {
+            // A loopback device may stop sending packets while idle.
+            if i == 2 && ms % PERIOD >= 8000 {
+                continue;
+            }
+            let offset = (ms % PERIOD) as usize * rate as usize / 1000 * channels;
+            let count = STEP as usize * rate as usize / 1000 * channels;
+            assert!(
+                session.feed_timed(
+                    i,
+                    rate,
+                    channels,
+                    &samples[i][offset..offset + count],
+                    Some(due.elapsed())
+                ),
+                "{}",
+                session.snapshot().error
+            );
+        }
+        if (ms + STEP).is_multiple_of(60_000) {
+            let view = session.snapshot();
+            println!(
+                "{} s · {} cues · {} ms · {}",
+                (ms + STEP) / 1000,
+                view.count,
+                view.duration_ms,
+                view.error
+            );
+        }
+    }
+    session.stop();
+    let end = Instant::now();
+    while !session.snapshot().done {
+        assert!(end.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(40));
+    }
+    let state = session.snapshot();
+    assert!(state.error.is_empty(), "{}", state.error);
+    assert!(state.duration_ms.abs_diff(length) < 500);
+    let dir = state.folder.unwrap();
+    println!(
+        "{} cues · {} ms · {}",
+        state.count,
+        state.duration_ms,
+        dir.display()
+    );
+    let reopened = Studio::open_project(&dir.join("session.dicktator")).unwrap();
+    let cues = reopened.cues();
+    assert_eq!(cues, session.cues());
+    assert!(cues.windows(2).all(|w| w[0].start <= w[1].start));
+    assert!(
+        cues.iter()
+            .all(|c| !c.original.is_empty() && !c.translated.is_empty())
+    );
+    for (i, (rate, channels, _)) in SOURCES.into_iter().enumerate() {
+        let count = cues.iter().filter(|cue| cue.track == i).count();
+        assert!(count > 0);
+        let mut frames = 0u64;
+        for part in 1..=state.duration_ms.div_ceil(HOUR) {
+            let suffix = if part == 1 {
+                String::new()
+            } else {
+                format!("-{part:03}")
+            };
+            let file = dir.join(format!("track-{:02}{suffix}.wav", i + 1));
+            let reader = hound::WavReader::open(file).unwrap();
+            assert_eq!(reader.spec().sample_rate, rate);
+            assert_eq!(reader.spec().channels as usize, channels);
+            if part * HOUR < state.duration_ms {
+                assert_eq!(reader.duration(), rate * 3600);
+            }
+            frames += u64::from(reader.duration());
+        }
+        let ms = frames * 1000 / u64::from(rate);
+        assert!(ms.abs_diff(state.duration_ms) < 2);
+        println!(
+            "Track {} · {rate} Hz · {channels} ch · {ms} ms · {count} cues",
+            i + 1
+        );
+    }
+    for start in [
+        state.duration_ms.saturating_sub(10_000),
+        HOUR - 1500,
+        HOUR + 500,
+    ] {
+        if start >= state.duration_ms {
+            continue;
+        }
+        let mut mix = reopened.playback(start, None).unwrap();
+        let mut frames = 0u64;
+        let mut buf = vec![0.; 16384];
+        loop {
+            let read = mix.read(&mut buf).unwrap();
+            if read == 0 {
+                break;
+            }
+            frames += read as u64;
+        }
+        assert!((frames / 48).abs_diff(state.duration_ms - start) < 5);
+        println!("Seek {start} ms · decoded {} ms", frames / 48);
+    }
+    println!("All streams, timings and playback verified.");
+}

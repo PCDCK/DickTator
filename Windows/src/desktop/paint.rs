@@ -325,6 +325,18 @@ impl Canvas {
                     path(&[(-3, 1), (4, 1)]);
                     path(&[(-3, 5), (4, 5)]);
                 }
+                FOLDER => {
+                    path(&[
+                        (-7, -6),
+                        (-2, -6),
+                        (0, -4),
+                        (7, -4),
+                        (7, 5),
+                        (-7, 5),
+                        (-7, -6),
+                    ]);
+                    path(&[(-7, -1), (7, -1)]);
+                }
                 TEXT => {
                     path(&[(-8, -4), (7, -4), (3, -8)]);
                     path(&[(8, 4), (-7, 4), (-3, 8)]);
@@ -545,7 +557,7 @@ fn button(id: i32) -> bool {
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
-        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV
+        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV | WAV_FOLDER
     )
 }
 
@@ -808,8 +820,13 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             };
             let line = if enabled { p.accent } else { p.line };
             canvas.round(area, v(8), fill, line);
-            if id == SWAP {
-                canvas.glyph(SWAP, v(19), area.bottom / 2, p.accent);
+            if id == SWAP || id == FOLDER {
+                canvas.glyph(
+                    id,
+                    v(19),
+                    area.bottom / 2,
+                    if enabled { p.accent } else { p.dim },
+                );
                 bounds.left += v(21);
             }
             if matches!(id, PROCESS | PLAY | SAVE_COPY) && enabled {
