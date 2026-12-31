@@ -1,15 +1,24 @@
 //! Offline RU ↔ EN using the original compressed Firefox model attachments.
 //! No discovery or network features are linked into the translation engine.
+use crate::weights::Weights;
 use fxtranslate::engine::Engine;
 use ruzstd::decoding::StreamingDecoder;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path};
+use std::{fs, io::Read, path::Path, sync::Arc};
 
 const MANIFEST: &str = include_str!("../../Resources/Translations.lock");
 const CORRUPT: &str = "Проверь целостность файлов перевода";
 const MISSING: &str = "Не найдены модели перевода. Распакуй приложение целиком.";
 
-pub struct Translator(Engine);
+pub struct Translator(Arc<Engine>);
+static RU_EN: Weights<Engine> = Weights::new();
+static EN_RU: Weights<Engine> = Weights::new();
+
+struct Archive {
+    bytes: Vec<u8>,
+    plain: &'static str,
+    size: u64,
+}
 
 /// Hint for the text box only. Never override the selected speech language.
 /// Count a bounded sample, capping long names and ignoring link addresses.
@@ -41,7 +50,7 @@ pub fn text_language(value: &str) -> Option<&'static str> {
     }
 }
 
-fn weighted_file(root: &Path, name: &str) -> Result<Vec<u8>, &'static str> {
+fn weighted_file(root: &Path, name: &str) -> Result<Archive, &'static str> {
     let mut row = MANIFEST
         .lines()
         .map(|s| s.split_ascii_whitespace())
@@ -63,31 +72,46 @@ fn weighted_file(root: &Path, name: &str) -> Result<Vec<u8>, &'static str> {
     if format!("{:x}", Sha256::digest(&bytes)) != compressed {
         return Err(CORRUPT);
     }
-    let mut out = Vec::with_capacity(size as usize);
-    StreamingDecoder::new(bytes.as_slice())
-        .map_err(|_| CORRUPT)?
-        .take(size + 1)
-        .read_to_end(&mut out)
-        .map_err(|_| CORRUPT)?;
-    if out.len() as u64 != size || format!("{:x}", Sha256::digest(&out)) != plain {
-        return Err(CORRUPT);
+    Ok(Archive { bytes, plain, size })
+}
+
+impl Archive {
+    fn unpack(self) -> Result<Vec<u8>, &'static str> {
+        let Archive { bytes, plain, size } = self;
+        let mut out = Vec::with_capacity(size as usize);
+        StreamingDecoder::new(bytes.as_slice())
+            .map_err(|_| CORRUPT)?
+            .take(size + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| CORRUPT)?;
+        if out.len() as u64 != size || format!("{:x}", Sha256::digest(&out)) != plain {
+            return Err(CORRUPT);
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 impl Translator {
     pub fn load(root: &Path, source: &str) -> Result<Self, &'static str> {
-        let pair = match source {
-            "ru" => "ruen",
-            "en" => "enru",
+        let (pair, weights) = match source {
+            "ru" => ("ruen", &RU_EN),
+            "en" => ("enru", &EN_RU),
             _ => return Err("Выбери русский или английский язык"),
         };
         let model = weighted_file(root, &format!("model.{pair}.intgemm.alphas.bin"))?;
         let vocab = weighted_file(root, &format!("vocab.{pair}.spm"))?;
-        let engine = Engine::from_bytes(&model, &vocab, &vocab).map_err(|_| CORRUPT)?;
-        drop(model);
         let lex = weighted_file(root, &format!("lex.50.50.{pair}.s2t.bin"))?;
-        Ok(Self(engine.with_shortlist_bytes(&lex)))
+        // Every archive is digest-checked on every request. Decompression
+        // and int8 weight packing are done only once while the pair is warm.
+        weights
+            .get(move || {
+                let model = model.unpack()?;
+                let vocab = vocab.unpack()?;
+                let engine = Engine::from_bytes(&model, &vocab, &vocab).map_err(|_| CORRUPT)?;
+                drop(model);
+                Ok(engine.with_shortlist_bytes(&lex.unpack()?))
+            })
+            .map(Self)
     }
 
     pub fn translate(&self, source: &str) -> String {
@@ -159,6 +183,13 @@ mod tests {
     fn both_directions_run_offline() {
         let root = std::env::var_os("DICKTATOR_TEST_TRANSLATIONS")
             .unwrap_or_else(|| "../Vendor/Models".into());
-        verify(Path::new(&root)).unwrap();
+        let root = Path::new(&root);
+        verify(root).unwrap();
+        let first = Translator::load(root, "en").unwrap();
+        let next = Translator::load(root, "en").unwrap();
+        assert!(Arc::ptr_eq(&first.0, &next.0));
+        let other = Translator::load(root, "ru").unwrap();
+        assert!(!Arc::ptr_eq(&first.0, &other.0));
+        assert!(Translator::load(Path::new("missing"), "en").is_err());
     }
 }

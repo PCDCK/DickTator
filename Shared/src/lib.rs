@@ -3,12 +3,15 @@
 mod ffi;
 pub mod studio;
 pub mod translation;
+mod weights;
 
 use std::time::Instant;
 use tinyasr::{Event, Options, Session, Word};
 pub use tinyasr::{Files, Models, SAMPLE_RATE};
 
 pub const LANGUAGES: [&str; 2] = ["ru", "en"];
+const PRIME_MS: u64 = 200;
+const PRIMING: &[f32] = &[0.; SAMPLE_RATE as usize * PRIME_MS as usize / 1000];
 
 pub struct Decoder<'a> {
     session: Session<'a>,
@@ -32,7 +35,7 @@ impl<'a> Decoder<'a> {
         let mut session = Session::new(models, language, options)?;
         // Use 200 ms of leading silence on both platforms. Never pre-record.
         if prime {
-            session.push(&[0.0; 3200]);
+            session.push(PRIMING);
         }
         Ok(Self {
             session,

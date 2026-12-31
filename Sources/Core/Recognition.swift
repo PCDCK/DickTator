@@ -1,5 +1,4 @@
 import CTinyASR
-import CryptoKit
 import Foundation
 
 public enum RecognitionError: Error {
@@ -18,27 +17,10 @@ public final class TinyASREngine {
   public static let threads: UInt32 = 4
   public init(directory: URL, threads: UInt32 = TinyASREngine.threads) throws {
     guard tinyasr_version() == 10 else { throw RecognitionError.model }
-    let asr = directory.appendingPathComponent("en-ru-uk.tzf")
-    let vad = directory.appendingPathComponent("silero_vad.onnx")
-    try Self.verify(asr)
-    try Self.verify(vad)
-    var error = [CChar](repeating: 0, count: 512)
-    guard let loaded = tinyasr_load_file(asr.path, vad.path, &error, 512) else {
+    guard let loaded = dictation_model_load(directory.path, threads) else {
       throw RecognitionError.model
     }
     model = loaded
-    tinyasr_set_threads(model, threads)
-  }
-  private static func verify(_ url: URL) throws {
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-    var hash = SHA256()
-    while let block = try handle.read(upToCount: 262144), !block.isEmpty {
-      hash.update(data: block)
-    }
-    let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
-    guard dictation_matches_model(url.lastPathComponent, digest)
-    else { throw RecognitionError.model }
   }
   public func warmUp() throws {
     let session = try makeSession()
@@ -50,7 +32,7 @@ public final class TinyASREngine {
   {
     try RecognitionSession(self, language: language, prime: prime)
   }
-  deinit { tinyasr_free(model) }
+  deinit { dictation_model_free(model) }
 }
 
 public final class RecognitionSession {

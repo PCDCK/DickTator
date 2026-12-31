@@ -1,9 +1,10 @@
 //! macOS bridge. Swift holds the model owner for the lifetime of each
 //! recognition session and confines every call to the recognition queue.
-use crate::{Decoder, Models};
+use crate::{Decoder, Models, studio::SpeechModel};
 use std::{
     ffi::{CStr, CString, c_char},
     ptr, slice,
+    sync::Arc,
 };
 
 pub struct Live {
@@ -11,24 +12,27 @@ pub struct Live {
     output: CString,
 }
 
-// SAFETY: Swift passes only NUL-terminated UTF-8 strings for the duration of
-// this call. Digest pinning uses the same build-time manifest as Windows.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn dictation_matches_model(name: *const c_char, sha256: *const c_char) -> bool {
-    if name.is_null() || sha256.is_null() {
-        return false;
+unsafe extern "C" fn dictation_model_load(directory: *const c_char, threads: u32) -> *const Models {
+    if directory.is_null() {
+        return ptr::null();
     }
-    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-    let sha256 = unsafe { CStr::from_ptr(sha256) }.to_bytes();
-    sha256.len() == 64
-        && include_str!("../../Resources/Models.lock")
-            .lines()
-            .skip(1)
-            .any(|row| {
-                let mut fields = row.split_ascii_whitespace();
-                fields.next().map(str::as_bytes) == Some(name)
-                    && fields.nth(1).map(str::as_bytes) == Some(sha256)
-            })
+    // SAFETY: Swift passes a NUL-terminated path for the duration of the call.
+    let Ok(path) = (unsafe { CStr::from_ptr(directory) }).to_str() else {
+        return ptr::null();
+    };
+    SpeechModel::Files(path.into())
+        .load_with_threads(threads.clamp(1, 64) as usize)
+        .map_or(ptr::null(), Arc::into_raw)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dictation_model_free(model: *const Models) {
+    if !model.is_null() {
+        // SAFETY: each successful dictation_model_load transfers a strong
+        // reference, released once by TinyASREngine after its last session.
+        drop(unsafe { Arc::from_raw(model) });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -37,8 +41,7 @@ unsafe extern "C" fn dictation_new(
     language: *const c_char,
     prime: bool,
 ) -> *mut Live {
-    // SAFETY: tinyasr_load_file and this function are linked into a single
-    // static library. RecognitionSession retains the model until after free.
+    // SAFETY: RecognitionSession retains the model until after dictation_free.
     let Some(model) = (unsafe { model.as_ref() }) else {
         return ptr::null_mut();
     };
@@ -123,20 +126,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_uncompressed_pinned_models_are_accepted() {
-        for row in include_str!("../../Resources/Models.lock").lines().skip(1) {
-            let mut fields = row.split_whitespace().map(|s| CString::new(s).unwrap());
-            let name = fields.next().unwrap();
-            let archive = fields.next().unwrap();
-            let digest = fields.next().unwrap();
-            unsafe {
-                assert!(dictation_matches_model(name.as_ptr(), digest.as_ptr()));
-                assert!(!dictation_matches_model(name.as_ptr(), archive.as_ptr()));
-                assert!(!dictation_matches_model(
-                    c"unknown".as_ptr(),
-                    digest.as_ptr()
-                ));
-            }
+    fn null_model_inputs_are_rejected() {
+        unsafe {
+            assert!(dictation_model_load(ptr::null(), 4).is_null());
+            assert!(dictation_new(ptr::null(), c"ru".as_ptr(), true).is_null());
+            dictation_model_free(ptr::null());
         }
     }
 

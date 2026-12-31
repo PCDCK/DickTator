@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod document;
 mod export;
+mod models;
 mod playback;
 mod record;
 mod recovery;
@@ -17,17 +18,15 @@ mod suggestions;
 pub use archive::{Restored, is_project};
 pub use audio::{MediaTrack, audio_tracks};
 pub use export::AudioExport;
+pub use models::SpeechModel;
 pub use playback::Playback;
 pub use revision::Correction;
 pub use subtitles::is_subtitle;
 pub use suggestions::{Suggestion, SuggestionJob, SuggestionStatus};
 
-use crate::{Files, LANGUAGES, Models};
+use crate::LANGUAGES;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -128,48 +127,6 @@ impl Config {
             Mode::Text if self.text.trim().is_empty() => Err("Введи текст для перевода"),
             _ => Ok(()),
         }
-    }
-}
-
-pub enum SpeechModel {
-    Embedded {
-        asr: &'static [u8],
-        vad: &'static [u8],
-    },
-    Files(PathBuf),
-}
-
-impl SpeechModel {
-    fn load(self) -> Result<Models> {
-        let mut models = match self {
-            Self::Embedded { asr, vad } => Models::load(Files { asr, vad }),
-            Self::Files(root) => {
-                for row in include_str!("../../../Resources/Models.lock")
-                    .lines()
-                    .skip(1)
-                {
-                    let mut fields = row.split_ascii_whitespace();
-                    let mut file =
-                        File::open(root.join(fields.next().ok_or(MODEL)?)).map_err(|_| MODEL)?;
-                    let mut digest = Sha256::new();
-                    let mut buffer = vec![0; 256 * 1024];
-                    loop {
-                        let n = file.read(&mut buffer).map_err(|_| MODEL)?;
-                        if n == 0 {
-                            break;
-                        }
-                        digest.update(&buffer[..n]);
-                    }
-                    if format!("{:x}", digest.finalize()) != fields.nth(1).ok_or(MODEL)? {
-                        return Err(MODEL);
-                    }
-                }
-                Models::load_file(root.join("en-ru-uk.tzf"), root.join("silero_vad.onnx"))
-            }
-        }
-        .map_err(|_| MODEL)?;
-        models.set_threads(thread::available_parallelism().map_or(1, |n| n.get().min(4)));
-        Ok(models)
     }
 }
 

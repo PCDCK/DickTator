@@ -5,8 +5,10 @@
 // The model must outlive every session. Calls on a session must be serialized.
 // Returned UTF-8 pointers are owned by the session until its next call or free.
 typedef struct dictation_session dictation_session;
-bool dictation_matches_model(const char *name, const char *sha256);
-dictation_session *dictation_new(const tinyasr_models *model, const char *language, bool prime);
+typedef struct dictation_model dictation_model;
+const dictation_model *dictation_model_load(const char *directory, uint32_t threads);
+void dictation_model_free(const dictation_model *model);
+dictation_session *dictation_new(const dictation_model *model, const char *language, bool prime);
 // Returns false on error. On success, a null preview means no change.
 bool dictation_push(dictation_session *session, const float *pcm, size_t count, const char **preview);
 const char *dictation_finish(dictation_session *session);
