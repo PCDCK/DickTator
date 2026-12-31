@@ -1,11 +1,13 @@
 //! Lightweight presentation for the native controls. The button procedure
 //! still owns focus, tab order, radio groups, accessibility and activation.
 //! In high contrast mode the system also draws the buttons and combo boxes.
+mod timeline;
 use super::{
     layout::{self, *},
     wide,
 };
 use std::{cell::Cell, ptr::null_mut};
+pub(crate) use timeline::update_waveform;
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -133,6 +135,7 @@ impl Colors {
             | 115
             | INPUT..=LAST_REMOVE
             | PLAY..=RESET_QUERY
+            | BACK_FIVE..=FORWARD_FIVE
             | FIND
             | HEADER..=RESULT
             | EMPTY
@@ -479,7 +482,18 @@ pub fn background(hwnd: HWND) {
             }
             if t.review {
                 let offset = if t.expanded && !t.editing { 130 } else { 88 };
-                canvas.fill(g.rect(x + 1, g.result_y() + offset, w - 2, 1), p.line);
+                if t.overview() > 0 {
+                    canvas.round(
+                        g.rect(x + 16, g.result_y() + 130, w - 32, t.overview() - 11),
+                        v(9),
+                        p.surface,
+                        p.surface,
+                    );
+                }
+                canvas.fill(
+                    g.rect(x + 1, g.result_y() + offset + t.overview(), w - 2, 1),
+                    p.line,
+                );
             }
         }
         EndPaint(hwnd, &ps);
@@ -561,6 +575,7 @@ fn button(id: i32) -> bool {
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
+        | BACK_FIVE..=LAST_WAVE
         | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV | WAV_FOLDER
     )
 }
@@ -575,6 +590,9 @@ fn draw_seek(hwnd: HWND, dc: HDC) {
     let mut thumb = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut area);
+        if timeline::draw(hwnd, dc, area) {
+            return;
+        }
         SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (&raw mut thumb) as isize);
         canvas.fill(area, p.field);
         let x = (thumb.left + thumb.right) / 2;
@@ -626,7 +644,20 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
         let mut color = if enabled { p.accent } else { p.dim };
         let mut bounds = area;
         canvas.fill(area, bg);
-        if in_rail(id) {
+        if (FIRST_WAVE..=LAST_WAVE).contains(&id) {
+            let (tint, solo) = timeline::indicator(id);
+            color = if enabled { tint } else { p.dim };
+            if hover || pressed {
+                canvas.round(area, v(6), p.line, p.line);
+            }
+            canvas.dot(v(9), area.bottom / 2, v(4), color);
+            if solo {
+                canvas.dot(v(9), area.bottom / 2, v(2), bg);
+            }
+            flags &= !DT_CENTER;
+            bounds.left += v(20);
+            bounds.right -= v(3);
+        } else if in_rail(id) {
             let chosen = id == g.screen.page;
             if chosen || hover || pressed {
                 let shade = if chosen || pressed {
@@ -868,6 +899,9 @@ unsafe extern "system" fn native_control(
 ) -> LRESULT {
     unsafe {
         if !colors().contrast {
+            if data as i32 == SEEK && timeline::pointer(hwnd, msg, l) {
+                return 0;
+            }
             match msg {
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
@@ -911,7 +945,7 @@ unsafe extern "system" fn native_control(
     }
 }
 
-const FONTS: [(i32, i32); 8] = [
+const FONTS: [(i32, i32); 9] = [
     (14, 400),
     (14, 600),
     (16, 600),
@@ -920,6 +954,7 @@ const FONTS: [(i32, i32); 8] = [
     (33, 600),
     (14, 400),
     (17, 400),
+    (12, 500),
 ];
 
 pub struct Fonts([HFONT; FONTS.len()]);
@@ -971,6 +1006,7 @@ impl Fonts {
             while !child.is_null() {
                 let id = GetDlgCtrlID(child);
                 let index = match id {
+                    SEEK | FIRST_WAVE..=LAST_WAVE => 8,
                     102 => 3,
                     TITLE => 4,
                     RESULT | TYPED | ORIGINAL | TRANS | 115 => 7,

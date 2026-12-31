@@ -32,7 +32,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private let settings: SettingsStore
   private let status: WelcomeStatus
-  private var lastStatus: String?
+  private struct Indicator: Equatable {
+    let title: String
+    let listening, recording, paused: Bool
+  }
+  private var lastStatus: Indicator?
+  var statusImage: NSImage? { item.button?.image }
   var activity: String?
   var recording = false
   var canPause = false
@@ -56,16 +61,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     item.menu = menu
   }
 
+  private var activityTitle: String? {
+    guard status.phase == .listening else { return activity }
+    return [PulseStatus.listening.title, activity].compactMap { $0 }.joined(separator: " · ")
+  }
+
   func refreshStatus() {
-    let value = activity ?? status.display.title
-    guard lastStatus != value else { return }
-    lastStatus = value
+    let value = activityTitle ?? status.display.title
+    let next = Indicator(title: value, listening: status.phase == .listening,
+                         recording: recording, paused: paused)
+    guard lastStatus != next else { return }
+    lastStatus = next
     item.button?.toolTip = "DickTator · " + value
     item.button?.setAccessibilityValue(value)
-    if recording || status.phase == .listening {
-      let symbol = paused ? "pause.circle.fill" : "record.circle.fill"
+    if recording || next.listening {
+      let onHold = recording && paused && !next.listening
+      let symbol = onHold ? "pause.circle.fill" : "record.circle.fill"
       let image = NSImage(systemSymbolName: symbol, accessibilityDescription: value)?
-        .withSymbolConfiguration(.init(paletteColors: [paused ? .systemOrange : .systemRed]))
+        .withSymbolConfiguration(.init(paletteColors: [onHold ? .systemOrange : .systemRed]))
       image?.isTemplate = false
       item.button?.image = image ?? PulseArt.menu
     } else { item.button?.image = PulseArt.menu }
@@ -105,7 +118,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     refreshStatus()
     menu.removeAllItems()
     let heading = NSMenuItem()
-    let header = NSHostingView(rootView: PulseMenuHeader(status: status, activity: activity))
+    let header = NSHostingView(rootView: PulseMenuHeader(status: status, activity: activityTitle))
     header.frame.size = NSSize(width: 270, height: 54)
     heading.view = header
     heading.isEnabled = false

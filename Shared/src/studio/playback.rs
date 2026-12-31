@@ -258,7 +258,7 @@ mod tests {
             .collect();
         wav.write(&audio).unwrap();
         wav.finish().unwrap();
-        let index = crate::studio::audio::decode_file(&path, None, |_, _, _| Ok(())).unwrap();
+        let (index, _) = crate::studio::audio::decode_file(&path, None, |_, _, _| Ok(())).unwrap();
         let reference = render(Source::recorded(&folder, 0, 0, 1).unwrap());
         assert_eq!(reference.len(), 48000 * 5 * 2);
         for ms in [1, 747, 1000, 3277, 4998] {

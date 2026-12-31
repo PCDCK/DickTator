@@ -3,7 +3,7 @@
 //! the source file and are not executed, fetched, or forwarded to the model.
 use super::{Control, Cue, Result, STOPPED, document, revision};
 use crate::translation::Translator;
-use std::{fs::File, io::Read, path::Path};
+use std::{borrow::Cow, fs::File, io::Read, path::Path};
 
 const FORMAT: &str = "Проверь таймкоды и разделение реплик в SRT или WebVTT.";
 const ENCODING: &str = "Сохрани субтитры в UTF-8 и повтори попытку.";
@@ -96,6 +96,32 @@ fn plain(mut input: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&amp;", "&")
+}
+
+// Some Windows editors export SubRip as Unicode (UTF-16 with BOM).
+// Never guess a legacy code page or silently insert replacement characters.
+fn decode(data: &[u8], vtt: bool) -> Result<Cow<'_, str>> {
+    let little = data.starts_with(&[0xff, 0xfe]);
+    if vtt || !(little || data.starts_with(&[0xfe, 0xff])) {
+        return std::str::from_utf8(data)
+            .map(Cow::Borrowed)
+            .map_err(|_| ENCODING);
+    }
+    let (pairs, tail) = data[2..].as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(ENCODING);
+    }
+    let units = pairs.iter().map(|&pair| {
+        if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .map(Cow::Owned)
+        .map_err(|_| ENCODING)
 }
 
 fn parse(text: &str, vtt: bool, check: impl Fn() -> Result<()>) -> Result<Vec<Cue>> {
@@ -196,11 +222,7 @@ pub(super) fn run(path: &Path, translator: Option<&Translator>, control: &Contro
     let vtt = path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("vtt"));
-    let cues = parse(
-        std::str::from_utf8(&data).map_err(|_| ENCODING)?,
-        vtt,
-        check,
-    )?;
+    let cues = parse(&decode(&data, vtt)?, vtt, check)?;
     let count = cues.len();
     control.lock().view.loading = false;
     for (i, mut cue) in cues.into_iter().enumerate() {
@@ -304,6 +326,30 @@ mod tests {
         }
         assert!(studio.playback(0, None).is_err());
         studio
+    }
+
+    #[test]
+    fn subrip_windows_unicode_preserves_russian_and_surrogate_pairs_in_both_byte_orders() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let file = dir.join("Тест.srt");
+        let body = SRT.replace("Good morning!", "Доброе утро! 🎤");
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            let data = body.encode_utf16().flat_map(encode).collect::<Vec<_>>();
+            fs::write(&file, &data).unwrap();
+            let session = open(&file, false);
+            assert_eq!(session.cues()[1].original, "Доброе утро! 🎤");
+            assert_eq!(session.cues()[1].start, 4901);
+            assert_eq!(fs::read(&file).unwrap(), data);
+            assert_eq!(decode(&data, true), Err(ENCODING));
+            assert_eq!(decode(&data[..data.len() - 1], false), Err(ENCODING));
+            assert_eq!(
+                decode(&data[2..], false).and_then(|s| parse(&s, false, || Ok(()))),
+                Err(ENCODING)
+            );
+        }
+        assert_eq!(decode(&[0xff, 0xfe, 0, 0xd8], false), Err(ENCODING));
+        assert_eq!(decode(&[0xfe, 0xff, 0xdc, 0], false), Err(ENCODING));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

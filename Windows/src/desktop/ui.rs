@@ -83,7 +83,9 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 1
             }
             WM_COMMAND => {
-                PostMessageW(hwnd, ACTION, w, l);
+                if !super::concealed() {
+                    PostMessageW(hwnd, ACTION, w, l);
+                }
                 1
             }
             WM_HSCROLL
@@ -104,21 +106,28 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 PostMessageW(hwnd, ACTION, IDCANCEL as usize, 0);
                 1
             }
-            WM_WTSSESSION_CHANGE
-                if matches!(
-                    w as u32,
-                    WTS_SESSION_LOCK
-                        | WTS_SESSION_LOGOFF
-                        | WTS_CONSOLE_DISCONNECT
-                        | WTS_REMOTE_DISCONNECT
-                ) =>
-            {
-                super::suspend();
+            WM_WTSSESSION_CHANGE => {
+                use super::Hold;
+                match w as u32 {
+                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF => super::suspend(Hold::Lock),
+                    WTS_SESSION_UNLOCK | WTS_SESSION_LOGON => super::resume(Hold::Lock),
+                    WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
+                        super::suspend(Hold::Disconnect)
+                    }
+                    WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => super::resume(Hold::Disconnect),
+                    _ => return 0,
+                }
                 PostMessageW(hwnd, RESET, 0, 0);
                 1
             }
-            WM_POWERBROADCAST if w as u32 == PBT_APMSUSPEND => {
-                super::suspend();
+            WM_POWERBROADCAST => {
+                match w as u32 {
+                    PBT_APMSUSPEND => super::suspend(super::Hold::Sleep),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
+                        super::resume(super::Hold::Sleep);
+                    }
+                    _ => return 0,
+                }
                 PostMessageW(hwnd, RESET, 0, 0);
                 1
             }
@@ -462,6 +471,9 @@ impl Ui {
     }
 
     pub fn show(&self) {
+        if super::concealed() {
+            return;
+        }
         unsafe {
             ShowWindow(self.main, SW_RESTORE);
             SetForegroundWindow(self.main);

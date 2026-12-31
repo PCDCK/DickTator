@@ -19,6 +19,11 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn cancel_suggestions(&mut self) {
+        self.translation = None;
+        self.progress.clear();
+    }
+
     pub fn pending(&self) -> bool {
         !self.changes.is_empty()
     }
@@ -337,6 +342,47 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_keeps_only_unsaved_drafts_and_handles_writers_that_finish_while_asleep() {
+        let mut job = Project::new(Mode::File);
+        job.editor = Some(Editor {
+            cues: vec![Cue::default()],
+            changes: BTreeMap::new(),
+            index: 0,
+            translation: None,
+            progress: String::new(),
+        });
+        job.editor
+            .as_mut()
+            .unwrap()
+            .update("Оригинал".into(), "Draft".into());
+        job.search.query = "Draft".into();
+        job.position = 1450;
+        job.suspend();
+        job.suspend();
+        assert!(job.save.is_none());
+        assert_eq!(job.position, 1450);
+        assert_eq!(job.search.query, "Draft");
+
+        let (tx, rx) = mpsc::channel();
+        job.save = Some(rx);
+        job.suspend();
+        tx.send(Err("Failed to save")).unwrap();
+        job.tick();
+        assert_eq!(job.editor.as_ref().unwrap().changes[&0].translated, "Draft");
+
+        let (tx, rx) = mpsc::channel();
+        job.save = Some(rx);
+        job.suspend();
+        tx.send(Ok("saved".into())).unwrap();
+        job.tick();
+        assert!(job.editor.is_none());
+        job.suspend();
+        assert_eq!(job.position, 0);
+        assert!(job.search.query.is_empty());
+    }
+
     #[test]
     fn corrections_follow_the_selected_phrase_and_can_be_undone() {
         let mut editor = Editor {

@@ -14,6 +14,7 @@ mod revision;
 mod speech;
 mod subtitles;
 mod suggestions;
+mod waveform;
 
 pub use archive::{Restored, is_project};
 pub use audio::{MediaTrack, audio_tracks};
@@ -23,6 +24,7 @@ pub use playback::Playback;
 pub use revision::Correction;
 pub use subtitles::is_subtitle;
 pub use suggestions::{Suggestion, SuggestionJob, SuggestionStatus};
+pub use waveform::Waveform;
 
 use crate::LANGUAGES;
 use serde::{Deserialize, Serialize};
@@ -291,6 +293,8 @@ impl Clock {
 }
 
 struct Control {
+    restore_waveform: std::sync::Once,
+    waveform: OnceLock<Arc<Waveform>>,
     state: Mutex<State>,
     clock: Mutex<Clock>,
     stop: AtomicBool,
@@ -352,6 +356,8 @@ impl Studio {
             cues: Vec::new(),
         };
         let control = Arc::new(Control {
+            restore_waveform: std::sync::Once::new(),
+            waveform: OnceLock::new(),
             state: Mutex::new(state),
             media: OnceLock::new(),
             stop: AtomicBool::new(false),
@@ -376,6 +382,7 @@ impl Studio {
             .spawn(move || {
                 let mut recovery = recovery::Recovery::default();
                 let outcome = speech::run(&config, assets, &worker, rx, &mut recovery);
+                worker.waveform.get_or_init(Arc::default);
                 worker.stop();
                 let mut state = worker.lock();
                 if let Err(error) = outcome

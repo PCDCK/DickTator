@@ -1,5 +1,7 @@
 //! Offline RU ↔ EN using the original compressed Firefox model attachments.
 //! No discovery or network features are linked into the translation engine.
+mod context;
+
 use crate::weights::Weights;
 use fxtranslate::engine::Engine;
 use ruzstd::decoding::StreamingDecoder;

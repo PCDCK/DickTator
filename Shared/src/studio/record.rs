@@ -23,6 +23,7 @@ pub(super) struct Block {
 }
 
 struct Source {
+    envelope: super::waveform::Envelope,
     index: usize,
     frames: u64,
     filter: Resampler,
@@ -33,6 +34,7 @@ struct Source {
 impl Source {
     fn new(index: usize, rate: u32, channels: usize, folder: Option<&Path>) -> Result<Self> {
         Ok(Self {
+            envelope: super::waveform::Envelope::new(rate, channels),
             index,
             frames: 0,
             filter: Resampler::new(rate, channels)?,
@@ -54,6 +56,7 @@ impl Source {
     ) -> Result<()> {
         if let Some(wav) = &mut self.wav {
             wav.write(samples)?;
+            self.envelope.push(samples);
             if end {
                 wav.finish()?;
             }
@@ -244,6 +247,7 @@ pub(super) fn collect(
         duration = duration.max(src.duration());
     }
     control.lock().view.duration_ms = duration.as_millis() as u64;
+    let mut rows = Vec::with_capacity(count);
     for (i, src) in sources.into_iter().enumerate() {
         // Keep the same timeline even if a selected app never played any sound.
         let mut src = match src {
@@ -253,7 +257,11 @@ pub(super) fn collect(
         };
         src.pad(duration, &speech, &mut behind)?;
         src.write(&[], true, &speech, &mut behind)?;
+        if folder.is_some() {
+            rows.push(src.envelope.finish(duration.as_millis() as u64));
+        }
     }
+    let _ = control.waveform.set(std::sync::Arc::new(rows));
     if behind {
         return Err("Дорожки записаны. Обработай их в «Файлах» для полной расшифровки.");
     }

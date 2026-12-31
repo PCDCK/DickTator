@@ -47,7 +47,8 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 
 1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
 2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
-3. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
+3. A normal launch opens the compact dictation window. Click **Открыть студию** (Open Studio) there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
+4. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
 When both a microphone and app audio are selected, DickTator connects the apps first. While macOS waits for approval, DickTator keeps the microphone off and creates no recording folder. Choose **Отмена** (Cancel) to stop setup. Approving the system prompt later will not start a recording. Press **Записать** (Record) again to start.
 
@@ -71,7 +72,8 @@ Open `session.dicktator` under **Файлы** (Files) or drop it into the window
 
 In Finder, open a project with DickTator. In Windows Explorer, choose **Open with** and select the extracted `DickTator.exe`. If that copy is already running in the tray, it restores the original window. Projects open immediately. For media and subtitles, check the language and start processing manually. Finish any ongoing task or edits in Files before opening another item.
 
-- Expand the transcript, search the source or translation and click a timecode to listen. Choose the mix or a single track. **В WAV** exports the complete selection to a new folder as 48 kHz stereo.
+- Expand the transcript, search the source or translation and click a timecode to listen. Drag along the waveform or use **−5 с** and **+5 с** to skip five seconds.
+- Click a track name to hear it alone. Click again to return to the mix. **В WAV** exports the entire selected track or mix to a new folder as 48 kHz stereo.
 - On Windows, long transcripts display 200 cues per page. Select a range above the transcript or press **Ctrl + Page Up** or **Ctrl + Page Down**. Search covers all pages. Copy and export buttons include the full transcript even with an active filter. On Mac, scroll continuously.
 - Select **Правка** (Edit) and correct either text field. **Перевести пустые поля** translates missing fields from the current originals, preserving existing translations. To translate an edited phrase again, clear its translation first.
 - Click **Сохранить копию** (Save a copy). For recordings the new `.dicktator` beside the original project uses the existing WAV files. A folder with the same stem holds a text-only version and subtitles. Original files and timing are preserved.
@@ -88,7 +90,7 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 ## Media, subtitles and text
 
 - **Audio or video.** Drop one file into the window. If it contains multiple audio streams, select one, check its language and click **Распознать** (Transcribe). Supported formats include WAV, MP3, FLAC and Opus, plus compatible streams in M4A, MP4, MKV, MKA, WebM, Ogg, AIFF and CAF. Support depends on the codec. DickTator uses RU and EN track tags to suggest a language. You can override it. Reopen the source if the file changes.
-- **Existing subtitles.** Open UTF-8 SRT or WebVTT up to 8 MiB and 50,000 cues. Click **Перевести** (Translate) with translation enabled or **Открыть** (Open) with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
+- **Existing subtitles.** Open UTF-8 SRT or WebVTT, or UTF-16 SRT with a byte order mark (BOM). Files can contain up to 8 MiB and 50,000 cues. Click **Перевести** (Translate) with translation enabled or **Открыть** (Open) with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
 - **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
 
@@ -111,7 +113,8 @@ Automatic insertion is optional. If you see **Текст готов** (Text read
 
 ## Data and updates
 
-- Only **Record** writes audio and a transcript automatically. Save other results explicitly. Save edits before locking, sleeping, starting a new task in the same section or quitting. Lock and sleep interrupt capture and clear temporary text.
+- Only **Record** writes audio and a transcript automatically. Dictation and live captions keep audio in memory. Save other results explicitly.
+- Lock and sleep stop capture and playback. Unsaved cue edits stay in memory until unlock. Reopen Studio in the same section to continue. The dictation test field and text translation input are cleared. Save a copy before quitting.
 - OS services can sync recording folders. Pick a local folder for sensitive material. Projects and subtitles can contain app names and conversation text. Clipboard history or sync may keep copied text. On macOS, insertion in some editors temporarily uses the clipboard.
 - On Mac **Проверить обновления…** (Check for updates) contacts GitHub only on request. No audio or text is sent. For stable releases the app can download a verified DMG for manual replacement. Get previews and Windows updates manually from [Releases](https://github.com/elaylama/DickTator/releases).
 - Before moving or removing the app, turn off launch at login and quit through the menu. Your projects stay in the chosen folders.

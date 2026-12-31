@@ -116,6 +116,22 @@ impl Window {
         });
         self.send(id, BM_CLICK, 0, 0);
     }
+    fn notify(&self, message: u32, code: u32) {
+        assert_eq!(owner(self.handle), self.pid);
+        let mut result = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                self.handle,
+                message,
+                code as usize,
+                0,
+                SMTO_ABORTIFHUNG,
+                5000,
+                &mut result,
+            )
+        };
+        assert_ne!(ok, 0, "Unresponsive window");
+    }
     fn exit(&self, child: &mut Instance) {
         self.click(QUIT);
         wait("clean exit", || child.0.try_wait().unwrap().is_some());
@@ -251,6 +267,29 @@ fn files(app: &std::path::Path) {
     });
     let manual = wide("Manual correction");
     assert_ne!(ui.send(TRANS, WM_SETTEXT, 0, manual.as_ptr() as isize), 0);
+    // Notify only this disposable test window. Do not lock the runner.
+    ui.notify(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+    wait("draft removed from native controls", || {
+        [TRANS, ORIGINAL, RESULT, SUBTITLE]
+            .into_iter()
+            .all(|id| ui.text(id).is_empty())
+    });
+    ui.notify(WM_POWERBROADCAST, PBT_APMSUSPEND);
+    ui.notify(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+    ui.notify(WM_COMMAND, super::ui::SHOW as u32);
+    assert_eq!(ui.text(TRANS), "");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+    ui.notify(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    wait("draft restored in memory", || {
+        ui.text(TRANS) == "Manual correction"
+    });
+    ui.notify(WM_COMMAND, super::ui::SHOW as u32);
+    wait("editor visible after restoring from tray", || unsafe {
+        IsWindowVisible(ui.child(TRANS)) != 0
+    });
+    assert_eq!(ui.text(PHRASE), "2 / 2");
+    assert_eq!(fs::read_to_string(&project).unwrap(), data);
+    println!("Extracted app: no write on lock, wake before unlock, restored unsaved correction");
     reopen(&subtitles);
     wait("the current edit is protected", || {
         ui.text(MESSAGE).contains("Заверши работу") && ui.text(TRANS) == "Manual correction"
@@ -269,6 +308,17 @@ fn files(app: &std::path::Path) {
     assert!(saved.contains("00:00:00,600 --> 00:00:00,950\nManual correction"));
     assert_eq!(fs::read_to_string(&project).unwrap(), data);
     assert_eq!(fs::read(&wave).unwrap(), pcm);
+    wait("recorded waveform loaded", || unsafe {
+        IsWindowVisible(ui.child(FORWARD_FIVE)) != 0
+    });
+    ui.click(FORWARD_FIVE);
+    wait("seek clamped to end", || {
+        ui.text(POSITION) == "00:00:01 / 00:00:01"
+    });
+    ui.click(BACK_FIVE);
+    wait("seek clamped to start", || {
+        ui.text(POSITION) == "00:00:00 / 00:00:01"
+    });
     // Hide only our own test window. A headless runner may not have a tray.
     ui.click(TEXT);
     unsafe { ShowWindowAsync(ui.handle, SW_HIDE) };

@@ -157,6 +157,8 @@ impl Studio {
                 "Открыт текст. Проверь, что все дорожки WAV целы и лежат рядом с проектом.".into();
         }
         let control = Arc::new(Control {
+            restore_waveform: std::sync::Once::new(),
+            waveform: Default::default(),
             media: Default::default(),
             state: Mutex::new(State {
                 view,
@@ -169,6 +171,9 @@ impl Studio {
                 gains: vec![],
             }),
         });
+        if !audio {
+            let _ = control.waveform.set(Arc::default());
+        }
         let (tx, _) = mpsc::sync_channel(0);
         Ok(Self {
             control,
@@ -220,6 +225,17 @@ mod tests {
         {
             let project = Studio::open_project(&file).unwrap();
             assert!(project.snapshot().restored.unwrap().audio);
+            let timeout = std::time::Instant::now() + Duration::from_secs(5);
+            let rows = loop {
+                if let Some(rows) = project.waveform() {
+                    break rows;
+                }
+                assert!(std::time::Instant::now() < timeout);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].iter().all(|&x| x > 0));
+            assert!(Arc::ptr_eq(&rows, &project.waveform().unwrap()));
             assert_eq!(project.cues_matching("прив"), cues);
             let mut out = [0.; 960];
             assert_eq!(
@@ -237,6 +253,7 @@ mod tests {
         let project = Studio::open_project(&file).unwrap();
         assert_eq!(project.cues(), cues);
         assert!(!project.snapshot().restored.unwrap().audio);
+        assert!(project.waveform().unwrap().is_empty());
         assert!(project.playback(0, None).is_err());
         assert!(!project.snapshot().error.is_empty());
         fs::remove_dir_all(dir).unwrap();

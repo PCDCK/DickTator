@@ -45,6 +45,7 @@ type StopFlag = Arc<AtomicBool>;
 thread_local! {
     static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    static HOLDS: Cell<u8> = const { Cell::new(0) };
     static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
     static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
     static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
@@ -58,10 +59,22 @@ fn interrupt() {
         }
     });
 }
-fn suspend() {
+#[derive(Clone, Copy)]
+enum Hold {
+    Sleep = 1,
+    Lock = 2,
+    Disconnect = 4,
+}
+
+fn concealed() -> bool {
+    SUSPENDED.get() || HOLDS.get() != 0
+}
+
+fn suspend(reason: Hold) {
     interrupt();
     activation::take();
     SUSPENDED.set(true);
+    HOLDS.set(HOLDS.get() | reason as u8);
     PLAYBACK_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
             stop.store(true, Ordering::Release);
@@ -72,6 +85,24 @@ fn suspend() {
             stop.store(true, Ordering::Release);
         }
     });
+}
+
+fn resume(reason: Hold) {
+    HOLDS.set(HOLDS.get() & !(reason as u8));
+}
+
+#[test]
+fn waking_or_reconnecting_does_not_unlock_the_editor() {
+    suspend(Hold::Lock);
+    suspend(Hold::Sleep);
+    suspend(Hold::Disconnect);
+    SUSPENDED.set(false);
+    resume(Hold::Sleep);
+    resume(Hold::Disconnect);
+    assert!(concealed());
+    resume(Hold::Lock);
+    assert!(!concealed());
+    INTERRUPTED.set(false);
 }
 
 use windows::Win32::System::Com::{
@@ -480,7 +511,7 @@ impl App {
             RECORD..=layout::TRAY_PAUSE
             | layout::AUTO_LANGUAGE
             | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::PAGE_RANGE => {
+            | layout::EDIT..=layout::CANCEL_SCRUB => {
                 self.studio.action(&self.ui, id, notification);
                 self.update_studio();
             }
@@ -542,12 +573,33 @@ impl App {
 
     fn dispatch(&mut self, msg: &MSG) -> bool {
         if SUSPENDED.replace(false) {
+            if self.tray {
+                unsafe {
+                    ShowWindow(self.ui.main, SW_HIDE);
+                }
+            }
             self.reset();
             self.ui.clear_test();
             self.studio.suspend(&self.ui);
             self.update_studio();
         } else if INTERRUPTED.replace(false) && matches!(self.phase, Phase::Active(_)) {
             self.reset();
+        }
+        if concealed() {
+            // Keep draining already-started work, including explicit saves.
+            // Discard queued commands and hotkeys until wake AND unlock.
+            if msg.hwnd == self.ui.main && msg.message == WM_DROPFILES {
+                let _ = files::dropped(msg.wParam as _);
+                return true;
+            }
+            if matches!(
+                msg.message,
+                WM_HOTKEY | ACTION | TRAY | activation::OPEN_FILE | WM_KEYDOWN
+            ) {
+                return true;
+            }
+        } else if self.studio.resume(&self.ui) {
+            self.update_studio();
         }
         if msg.message == WM_KEYDOWN
             && !matches!(self.phase, Phase::Active(_))

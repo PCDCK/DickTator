@@ -53,7 +53,7 @@ Translations и Licenses. Интернет, установщик и права �
   «Распознать». Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, MKV,
   WebM, OGG, AIFF и CAF результат зависит от кодека.
 • В «Файлах» можно открыть или перевести готовые субтитры SRT и WebVTT
-  в UTF-8 до 8 МиБ и 50 000 реплик. Время сохраняется с точностью до
+  в UTF-8 и SRT в UTF-16 с BOM. До 8 МиБ и 50 000 реплик. Точность до
   миллисекунды. Оформление и расположение строк в копию не переносятся.
 • Во вкладке «Перевод» введи текст и нажми «Перевести». «Авто» выбирает
   направление по кириллице и латинице. Проверь короткие и смешанные тексты.
@@ -75,9 +75,10 @@ Translations и Licenses. Интернет, установщик и права �
 Управление
 Ctrl+1…5 меняет вкладки. Ctrl+Enter запускает или останавливает обработку.
 Закрытие окна сворачивает приложение в трей. Во время записи в меню значка
-есть пауза и остановка. Перед блокировкой или сном сохрани правки. Захват
-остановится, временный текст и несохранённые изменения очистятся. Заверши
-приложение через «Выйти» и дождись закрытия файлов перед извлечением диска.
+есть пауза и остановка. При блокировке и сне захват останавливается.
+Правки реплик остаются в памяти. После входа вернись в тот же раздел.
+На шкале можно перемотать звук и нажать имя дорожки для её прослушивания.
+Нажми «Выйти» и дождись закрытия файлов перед извлечением диска.
 
 DickTator for Windows x64 · 0.5.0-preview.1
 
@@ -104,9 +105,9 @@ This unsigned preview runs locally without an installer or administrator rights.
 • Файлы (Files). Drop or select a media file, choose an audio stream if
   several are available, set its language and press Распознать (Transcribe).
   WAV, MP3, FLAC and Opus are supported. M4A, MP4, MKV, WebM, Ogg, AIFF and
-  CAF support depends on the codec. Open or translate UTF-8 SRT and WebVTT
-  files up to 8 MiB and 50,000 cues. Copies preserve millisecond timing but
-  discard styles and layout.
+  CAF support depends on the codec. Open UTF-8 SRT or WebVTT files, or
+  UTF-16 SRT files with a BOM. The limits are 8 MiB and 50,000 cues.
+  Copies preserve millisecond timing and discard styles and layout.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
@@ -132,6 +133,8 @@ This unsigned preview runs locally without an installer or administrator rights.
   within 30 seconds. Check the editor first to avoid inserting twice.
 • Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
   Closing the window keeps the app running in the tray. Right-click its icon
-  to pause, stop or quit. Save edits before lock or sleep. Capture stops and
-  temporary text and edits are cleared. Wait for pending writes before
-  removing the drive. Disable launch at login before moving the app.
+  to pause, stop or quit. Lock and sleep stop capture. Unsaved cue edits
+  stay in memory. Reopen the same tab after unlocking to continue.
+  Drag on the waveform to seek. Click a track name to hear it alone.
+  Wait for pending writes before removing the drive. Disable launch at
+  login before moving the app.

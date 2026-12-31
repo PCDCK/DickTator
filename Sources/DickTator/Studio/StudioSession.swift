@@ -144,6 +144,12 @@ final class StudioSession: @unchecked Sendable {
     return try decoder.decode(StudioSnapshot.self, from: Data(json.utf8))
   }
 
+  func waveform() -> [[UInt8]]? {
+    guard let data = studio_waveform(handle) else { return nil }
+    let json = Self.take(data)
+    return (try? JSONDecoder().decode([[UInt8]].self, from: Data(json.utf8))) ?? []
+  }
+
   func text(translated: Bool) -> String { Self.take(studio_text(handle, translated)) }
   func cues(matching query: String = "") throws -> [StudioSnapshot.Cue] {
     let json = Self.take(studio_cues(handle, query))

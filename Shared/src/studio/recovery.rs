@@ -64,6 +64,14 @@ impl Recovery {
 // Number of stereo playback frames actually backed by this part, not just
 // by a time in the manifest. A write may have stopped between two tracks.
 fn flushed(path: &Path) -> Option<u64> {
+    let (spec, data) = open_part(path)?;
+    let frames = data.limit() / (u64::from(spec.channels) * 2);
+    Some((frames * RATE).div_ceil(u64::from(spec.sample_rate)))
+}
+
+/// Bounded PCM16 data only, shared with the overview reader. An interrupted
+/// writer can leave a tail beyond the last flushed header.
+pub(super) fn open_part(path: &Path) -> Option<(hound::WavSpec, std::io::Take<File>)> {
     if !archive::regular_file(path) {
         return None;
     }
@@ -76,16 +84,19 @@ fn flushed(path: &Path) -> Option<u64> {
     if !(8_000..=192_000).contains(&spec.sample_rate)
         || !(1..=2).contains(&spec.channels)
         || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
     {
         return None;
     }
     let frames = u64::from(reader.duration());
-    let header = 128 - reader.into_inner().limit();
-    if header + frames * u64::from(spec.channels) * 2 > bytes {
+    let input = reader.into_inner();
+    let header = 128 - input.limit();
+    let length = frames * u64::from(spec.channels) * 2;
+    if header + length > bytes {
         return None;
     }
     let converted = (frames * RATE).div_ceil(u64::from(spec.sample_rate));
-    (converted <= PART).then_some(converted)
+    (converted <= PART).then(|| (spec, input.into_inner().take(length)))
 }
 
 /// End positions in playback frames. Inspect only the last checkpoint's

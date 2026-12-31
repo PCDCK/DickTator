@@ -57,7 +57,7 @@ pub unsafe fn receive(window: HWND, sender: HWND, data: isize) -> bool {
     if data == 0
         || sender.is_null()
         || unsafe { IsWindowEnabled(window) } == 0
-        || super::SUSPENDED.get()
+        || super::concealed()
         || super::DICTATION_STOP.with_borrow(Option::is_some)
         || PENDING.with_borrow(Option::is_some)
         || peer(sender).is_none()

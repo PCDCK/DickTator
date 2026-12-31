@@ -44,7 +44,7 @@ struct StudioResult: View {
             }.buttonStyle(PulseButton(compact: true)).disabled(job.saving)
               .help(isText ? "Экспорт оригинала и перевода в TXT" : "Экспорт TXT, SRT и WebVTT")
           }
-          if !isText && job.snapshot.done && job.hasResult {
+          if !isText && job.snapshot.done && (job.hasResult || job.reviewable) {
             if job.expanded {
               Button(action: job.collapse) {
                 Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -186,7 +186,7 @@ struct StudioResult: View {
       .frame(width: 59, alignment: .leading).padding(.top, 3)
       VStack(alignment: .leading, spacing: 4) {
         if job.tracks.count > 1 && job.tracks.indices.contains(track) {
-          Text(job.tracks[track].name).font(.system(size: 11, weight: .semibold)).foregroundStyle(p.accent)
+          Text(job.tracks[track].name).font(.system(size: 11, weight: .semibold)).foregroundStyle(p.track(track))
         }
         Text(text).foregroundStyle(time == nil ? p.secondary : p.ink)
         if !translation.isEmpty { Text(translation).foregroundStyle(p.mint) }
@@ -237,63 +237,91 @@ private struct StudioSearch: View {
 struct StudioReview: View {
   @ObservedObject var job: StudioJob
   @Environment(\.colorScheme) private var scheme
-  @State private var target: Double?
+  @State private var target: Int?
   @State private var resume = false
 
   var body: some View {
     let p = PulsePalette(scheme)
     let duration = job.snapshot.durationMs
-    let current = Int(target ?? Double(job.positionMs))
-    HStack(spacing: 10) {
-      Button {
-        if job.playing { job.pausePlayback() }
-        else { job.seek(job.positionMs, play: true) }
-      } label: {
-        Image(systemName: job.playing ? "pause.fill" : "play.fill")
-          .frame(width: 30, height: 27)
-          .foregroundStyle(p.onAccent)
-          .background(p.accent, in: RoundedRectangle(cornerRadius: 8))
-      }.buttonStyle(.plain)
-        .accessibilityLabel(job.playing ? "Пауза воспроизведения" : "Слушать запись")
-        .help(job.playing ? "Пауза" : "Воспроизвести")
-      Text(StudioSnapshot.timestamp(current)).foregroundStyle(p.ink)
-      Slider(value: Binding(get: { target ?? Double(job.positionMs) }, set: { target = $0 }),
-             in: 0...Double(max(1, duration))) { editing in
-        if editing {
-          resume = job.playing
-          job.pausePlayback()
-        } else {
-          job.seek(Int(target ?? Double(job.positionMs)), play: resume)
-          target = nil
-        }
-      }
-      .tint(p.accent).accessibilityLabel("Позиция воспроизведения")
-      .accessibilityValue(StudioSnapshot.timestamp(current))
-      Text(StudioSnapshot.timestamp(duration)).foregroundStyle(p.secondary)
-      if job.tracks.count > 1 {
-        let name = job.tracks.indices.contains(job.solo) ? job.tracks[job.solo].name : "Все дорожки"
-        Menu {
-          Button("Все дорожки") { job.isolate(-1) }
-          Divider()
-          ForEach(Array(job.tracks.enumerated()), id: \.offset) { i, track in
-            Button(track.name) { job.isolate(i) }
-          }
+    let current = target ?? job.positionMs
+    let wide = job.expanded && job.editing == nil && !job.waveform.isEmpty
+    return VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        Button {
+          if job.playing { job.pausePlayback() }
+          else { job.seek(job.positionMs, play: true) }
         } label: {
-          Text(name).lineLimit(1).truncationMode(.middle)
+          Image(systemName: job.playing ? "pause.fill" : "play.fill")
+            .frame(width: 30, height: 27)
+            .foregroundStyle(p.onAccent)
+            .background(p.accent, in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain)
+          .accessibilityLabel(job.playing ? "Пауза воспроизведения" : "Слушать запись")
+          .help(job.playing ? "Пауза" : "Воспроизвести")
+        if wide {
+          Button { job.seek(max(0, job.positionMs - 5000)) } label: {
+            Image(systemName: "gobackward.5").frame(width: 22, height: 27)
+          }.buttonStyle(.plain).help("Назад на 5 секунд").accessibilityLabel("Назад на 5 секунд")
+          Button {
+            let end = min(job.positionMs + 5000, duration)
+            job.seek(end, play: job.playing && end < duration)
+          } label: {
+            Image(systemName: "goforward.5").frame(width: 22, height: 27)
+          }.buttonStyle(.plain).help("Вперёд на 5 секунд").accessibilityLabel("Вперёд на 5 секунд")
         }
-        .menuStyle(.borderlessButton).frame(maxWidth: 154)
-        .disabled(job.wavProgress != nil)
-        .accessibilityLabel("Слушать · " + name).help("Выбери дорожку для прослушивания")
+        Text(StudioSnapshot.timestamp(current)).foregroundStyle(p.ink)
+        if wide {
+          Text("/").foregroundStyle(p.secondary)
+        } else if !job.waveform.isEmpty {
+          StudioTimeline(job: job, target: $target, expanded: false)
+        } else {
+          Slider(value: Binding(get: { Double(current) }, set: { target = Int($0) }),
+                 in: 0...Double(max(1, duration))) { editing in
+            if editing {
+              resume = job.playing
+              job.pausePlayback()
+            } else {
+              job.seek(target ?? job.positionMs, play: resume && current < duration)
+              target = nil
+            }
+          }
+          .tint(p.accent).accessibilityLabel("Позиция воспроизведения")
+          .accessibilityValue(StudioSnapshot.timestamp(current))
+        }
+        Text(StudioSnapshot.timestamp(duration)).foregroundStyle(p.secondary)
+        if wide { Spacer(minLength: 0) }
+        if job.tracks.count > 1 {
+          let name = job.tracks.indices.contains(job.solo) ? job.tracks[job.solo].name : "Все дорожки"
+          Menu {
+            Button("Все дорожки") { job.isolate(-1) }
+            Divider()
+            ForEach(Array(job.tracks.enumerated()), id: \.offset) { i, track in
+              Button(track.name) { job.isolate(i) }
+            }
+          } label: {
+            Text(name).lineLimit(1).truncationMode(.middle)
+          }
+          .menuStyle(.borderlessButton).frame(maxWidth: 154)
+          .disabled(job.wavProgress != nil)
+          .accessibilityLabel("Слушать · " + name).help("Выбери дорожку для прослушивания")
+        }
+        if job.editing == nil {
+          Button(job.wavProgress.map { "Стоп \($0)%" } ?? "В WAV") { job.exportAudio() }
+            .buttonStyle(PulseButton(compact: true))
+            .disabled(job.saving && job.wavProgress == nil)
+            .help(job.wavProgress == nil ? "Сохранить выбранный звук целиком в WAV" : "Остановить экспорт WAV")
+        }
       }
-      if job.editing == nil {
-        Button(job.wavProgress.map { "Стоп \($0)%" } ?? "В WAV") { job.exportAudio() }
-          .buttonStyle(PulseButton(compact: true))
-          .disabled(job.saving && job.wavProgress == nil)
-          .help(job.wavProgress == nil ? "Сохранить выбранный звук целиком в WAV" : "Остановить экспорт WAV")
+      .font(.system(size: 12, weight: .medium)).monospacedDigit()
+      .frame(height: 42)
+      if wide {
+        StudioTimeline(job: job, target: $target, expanded: true)
+          .padding(.vertical, 8).padding(.horizontal, 10)
+          .background(p.surface, in: RoundedRectangle(cornerRadius: 9))
+          .padding(.top, 1).padding(.bottom, 11)
       }
     }
-    .font(.system(size: 12, weight: .medium)).monospacedDigit()
-    .padding(.horizontal, 16).frame(height: 42)
+    .padding(.horizontal, 16)
   }
 }
 

@@ -11,7 +11,7 @@ import Core
   private lazy var keys = HotkeyManager(settings)
   private var permissionCheck: Timer?
   private var monitoring = false
-  private var suspended = false
+  private var suspended: Bool { studio.suspended }
   private var ready = false
   private var pendingFiles: [URL] = []
 
@@ -24,8 +24,8 @@ import Core
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
     configureEditing()
-    menu.showSetup = { [weak self] in self?.studio.show(.dictation) }
-    menu.showStudio = { [weak self] in self?.studio.show(self?.studio.current?.page) }
+    menu.showSetup = { [weak self] in self?.studio.showDictation() }
+    menu.showStudio = { [weak self] in self?.studio.showStudio() }
     menu.pauseStudio = { [weak self] in self?.studio.recording?.pause() }
     menu.stopStudio = { [weak self] in self?.studio.current?.stop() }
     menu.checkUpdates = { [weak self] in self?.updates.show() }
@@ -52,7 +52,7 @@ import Core
       self?.menu.refreshStatus()
     }
     keys.onAction = { [weak self] action in
-      guard let self, self.studio.recording == nil else { return false }
+      guard let self, !self.suspended, self.studio.recording == nil else { return false }
       self.studio.stopPlayback()
       return self.dictation.handle(action)
     }
@@ -63,7 +63,7 @@ import Core
     if !pendingFiles.isEmpty {
       studio.openFiles(pendingFiles)
       pendingFiles.removeAll()
-    } else if reason != OSType(keyAELaunchedAsLogInItem) { studio.show() }
+    } else if reason != OSType(keyAELaunchedAsLogInItem) { studio.showDictation() }
     let workspace = NSWorkspace.shared.notificationCenter
     for event in [
       NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
@@ -82,10 +82,10 @@ import Core
       name: NSWorkspace.didActivateApplicationNotification, object: nil)
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(suspend),
-      name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+      name: StudioInterruption.locked, object: nil)
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(resume),
-      name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+      name: StudioInterruption.unlocked, object: nil)
     scheduleChecks()
   }
 
@@ -113,7 +113,7 @@ import Core
 
   private func scheduleChecks() {
     permissionCheck?.invalidate()
-    let timer = Timer(timeInterval: monitoring || studio.page != .dictation ? 5 : 1, repeats: true) {
+    let timer = Timer(timeInterval: monitoring || !studio.showingDictation ? 5 : 1, repeats: true) {
       [weak self] _ in Task { @MainActor in self?.checkPermissions() }
     }
     timer.tolerance = 0.25
@@ -122,7 +122,7 @@ import Core
   }
   private func checkPermissions() {
     status.refresh()
-    if studio.visible && studio.page == .dictation {
+    if studio.showingDictation {
       let inputs = Microphone.available()
       if status.inputs != inputs { status.inputs = inputs }
     }
@@ -139,18 +139,18 @@ import Core
   }
   @objc private func focusChanged(_ note: Notification) { dictation.invalidateTarget() }
   @objc private func suspend(_ note: Notification) {
-    suspended = true
-    studio.suspend()
+    guard let reason = StudioInterruption(note.name) else { return }
+    studio.suspend(reason)
     checkPermissions()
     dictation.cancel()
   }
   @objc private func resume(_ note: Notification) {
-    suspended = false
-    studio.resume()
+    guard let reason = StudioInterruption(note.name) else { return }
+    studio.resume(reason)
     checkPermissions()
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    studio.show()
+    studio.reopen()
     return true
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

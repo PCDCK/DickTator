@@ -350,22 +350,28 @@ pub(super) fn decode_file(
     path: &Path,
     selected: Option<u32>,
     mut emit: impl FnMut(&[f32], u64, Option<u64>) -> Result<()>,
-) -> Result<SeekIndex> {
+) -> Result<(SeekIndex, super::waveform::Envelope)> {
     let mut file = AudioFile::open(path, 0, selected)?;
     let mut index = SeekIndex::new(path, file.id)?;
     let mut converter: Option<Resampler> = None;
+    let mut envelope = None;
     while let Some((rate, channels)) = file.read_indexed(Some(&mut index))? {
         let filter = match &mut converter {
             Some(c) if c.rate != rate || c.channels != channels => return Err(FORMAT),
             Some(c) => c,
             None => converter.insert(Resampler::new(rate, channels)?),
         };
+        // Preserve activity in stereo recordings even if channels cancel
+        // each other when mixed down to mono for speech recognition.
+        envelope
+            .get_or_insert_with(|| super::waveform::Envelope::new(rate, channels))
+            .push(&file.raw);
         let samples = filter.convert(&file.raw, false);
         emit(&samples, file.frames, file.total)?;
     }
     let mut converter = converter.ok_or("Аудиодорожка пуста")?;
     emit(&converter.convert(&[], true), file.frames, file.total)?;
-    Ok(index)
+    Ok((index, envelope.ok_or("Аудиодорожка пуста")?))
 }
 
 #[cfg(test)]

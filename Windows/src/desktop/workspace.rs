@@ -39,6 +39,7 @@ pub struct Workspace {
     choices: [Vec<Choice>; 3],
     rendered: Rendered,
     copied_at: Option<Instant>,
+    hidden_for_lock: bool,
 }
 
 impl Workspace {
@@ -51,6 +52,7 @@ impl Workspace {
             choices: Default::default(),
             rendered: Rendered::default(),
             copied_at: None,
+            hidden_for_lock: false,
         };
         s.refresh(ui);
         s
@@ -62,6 +64,10 @@ impl Workspace {
     pub fn timer_needed(&self) -> bool {
         self.busy()
             || self.copied_at.is_some()
+            || (!self.hidden_for_lock
+                && self.jobs.get(self.index()).is_some_and(|job| {
+                    job.waveform.is_none() && job.reviewable() && job.session.is_some()
+                }))
             || self.jobs.iter().any(|j| {
                 j.player.is_some()
                     || j.search.pending.is_some()
@@ -117,7 +123,8 @@ impl Workspace {
     fn read_editor(&mut self, ui: &Ui) {
         let index = self.index();
         let screen = layout::get().screen;
-        if screen.editing
+        if !self.hidden_for_lock
+            && screen.editing
             && screen.page == self.page
             && let Some(job) = self.jobs.get_mut(index)
             && !job.busy()
@@ -134,6 +141,9 @@ impl Workspace {
             .iter()
             .position(|job| !job.busy() && job.editor.as_ref().is_some_and(|e| e.pending()));
         let Some(i) = pending else { return false };
+        if self.hidden_for_lock {
+            return true;
+        }
         self.select(RECORD + i as i32, ui);
         ui.show();
         true
@@ -155,17 +165,36 @@ impl Workspace {
         }
     }
     pub fn suspend(&mut self, ui: &Ui) {
+        if self.hidden_for_lock {
+            return;
+        }
+        self.read_editor(ui);
+        self.hidden_for_lock = true;
         for job in &mut self.jobs {
             job.suspend();
         }
         ui.hide_captions();
-        ui.title(TYPED, "");
-        ui.title(ORIGINAL, "");
-        ui.title(TRANS, "");
-        ui.title(QUERY, "");
-        ui.title(RESULT, "");
+        for id in [
+            TYPED, ORIGINAL, TRANS, QUERY, RESULT, MESSAGE, SPEAKER, SUBTITLE, FOLDER, CHOOSE,
+        ] {
+            ui.title(id, "");
+        }
+        for id in FIRST_WAVE..=LAST_WAVE {
+            ui.title(id, "");
+        }
+        for id in [SOLO, AUDIO_STREAM, INPUT, FIRST_APP, SECOND_APP] {
+            ui.choices(id, &[]);
+        }
+        paint::update_waveform(ui.main, None, None, 0);
         self.rendered = Rendered::default();
+    }
+
+    pub fn resume(&mut self, ui: &Ui) -> bool {
+        if !std::mem::take(&mut self.hidden_for_lock) {
+            return false;
+        }
         self.render(ui, true);
+        true
     }
 
     pub fn select(&mut self, page: i32, ui: &Ui) {
@@ -332,7 +361,7 @@ impl Workspace {
                     }
                     return;
                 }
-                PLAY | SOLO | SEEK => {}
+                PLAY | SOLO | SEEK | START_SCRUB | CANCEL_SCRUB => {}
                 _ => {
                     if job.editor_action(ui, id, capturing) {
                         self.render(ui, true);
@@ -361,7 +390,11 @@ impl Workspace {
             START | PROCESS if job.search.expanded => return,
             START | PROCESS if job.running => job.stop(),
             PAUSE => job.pause(),
-            EXPAND | FIND if !job.running && job.mode != Mode::Text && job.state.count > 0 => {
+            EXPAND | FIND
+                if !job.running
+                    && job.mode != Mode::Text
+                    && (job.state.count > 0 || job.reviewable()) =>
+            {
                 let expand = id == FIND || !job.search.expanded;
                 job.search.expanded = expand;
                 if !expand {
@@ -404,13 +437,43 @@ impl Workspace {
                     job.seek(job.position, true);
                 }
             }
+            START_SCRUB if job.reviewable() => {
+                let playing = job.player.is_some();
+                job.pause_playback();
+                job.resume_after_drag = playing;
+            }
+            CANCEL_SCRUB => job.resume_after_drag = false,
+            FIRST_WAVE..=LAST_WAVE
+                if job.reviewable() && job.wav.is_none() && job.search.expanded =>
+            {
+                let i = (id - FIRST_WAVE) as usize;
+                if i < job.tracks.len() {
+                    job.solo = (job.solo != Some(i)).then_some(i);
+                    job.seek(job.position, !capturing && job.player.is_some());
+                }
+            }
+            BACK_FIVE | FORWARD_FIVE if job.reviewable() => {
+                let time = if id == BACK_FIVE {
+                    job.position.saturating_sub(5000)
+                } else {
+                    job.position.saturating_add(5000)
+                };
+                job.seek(
+                    time,
+                    !capturing && job.player.is_some() && time < job.state.duration_ms,
+                );
+            }
             SEEK if job.reviewable() => {
                 let position = job
                     .state
                     .duration_ms
                     .saturating_mul(u64::from(notification.min(10_000)))
                     / 10_000;
-                job.seek(position, job.player.is_some());
+                let resume = std::mem::take(&mut job.resume_after_drag) || job.player.is_some();
+                job.seek(
+                    position,
+                    !capturing && resume && position < job.state.duration_ms,
+                );
             }
             WAV_FOLDER if job.notice.folder.is_some() => {
                 if let Some(folder) = &job.notice.folder
@@ -598,6 +661,9 @@ impl Workspace {
         }
         let i = self.index();
         for (index, job) in self.jobs.iter_mut().enumerate() {
+            if !self.hidden_for_lock && index == i && job.poll_waveform() {
+                changed = true;
+            }
             if job.poll_translation() && index == i {
                 changed = true;
             }
@@ -664,10 +730,14 @@ impl Workspace {
     }
 
     fn render(&mut self, ui: &Ui, full: bool) {
+        if self.hidden_for_lock {
+            return;
+        }
         self.overlay(ui);
         let active = self.active().map_or(0, |i| RECORD + i as i32);
         if self.page == DICTATION {
             if full {
+                paint::update_waveform(ui.main, None, None, 0);
                 ui.title(TITLE, "Диктовка");
                 layout::apply(
                     ui.main,
@@ -693,6 +763,12 @@ impl Workspace {
         }
         let job = &self.jobs[self.index()];
         if full {
+            paint::update_waveform(
+                ui.main,
+                job.waveform.as_ref(),
+                job.solo,
+                job.state.duration_ms,
+            );
             controls(ui, job);
             if let Some(editor) = &job.editor {
                 editor.render(ui, job);
@@ -954,6 +1030,21 @@ fn controls(ui: &Ui, job: &Project) {
         ui.enable(EDIT, idle && job.search.count(job.state.count) > 0);
     }
     if job.reviewable() {
+        ui.title(BACK_FIVE, "−5 с");
+        ui.title(FORWARD_FIVE, "+5 с");
+        for id in FIRST_WAVE..=LAST_WAVE {
+            let track = job.tracks.get((id - FIRST_WAVE) as usize);
+            let title = track.map_or("", |value| value.name.as_str());
+            ui.title(
+                id,
+                if title == "Системный микрофон" {
+                    "Микрофон"
+                } else {
+                    title
+                },
+            );
+            ui.enable(id, job.wav.is_none());
+        }
         if job.wav.is_none() {
             ui.title(SAVE_WAV, "В WAV");
         }

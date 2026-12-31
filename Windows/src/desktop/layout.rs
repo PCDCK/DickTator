@@ -93,6 +93,12 @@ pub const DISCARD: i32 = 523;
 pub const SAVE_COPY: i32 = 524;
 pub const SUGGEST: i32 = 525;
 pub const PAGE_RANGE: i32 = 526;
+pub const BACK_FIVE: i32 = 527;
+pub const FORWARD_FIVE: i32 = 528;
+pub const FIRST_WAVE: i32 = 529;
+pub const LAST_WAVE: i32 = 532;
+pub const START_SCRUB: i32 = 533;
+pub const CANCEL_SCRUB: i32 = 534;
 
 pub const RAIL: i32 = 200;
 pub const LEFT: i32 = RAIL + 28;
@@ -110,6 +116,7 @@ pub struct Screen {
     pub translation: bool,
     pub export: bool,
     pub review: bool,
+    pub wave_rows: i32,
     pub expanded: bool,
     pub editing: bool,
     pub paged: bool,
@@ -133,6 +140,7 @@ impl Default for Screen {
             translation: false,
             export: false,
             review: false,
+            wave_rows: 0,
             expanded: false,
             editing: false,
             paged: false,
@@ -142,6 +150,20 @@ impl Default for Screen {
             clear: false,
             message: false,
             wav_folder: false,
+        }
+    }
+}
+
+impl Screen {
+    pub fn wave_height(self) -> i32 {
+        if self.wave_rows > 2 { 25 } else { 32 }
+    }
+
+    pub fn overview(self) -> i32 {
+        if self.review && self.expanded && !self.editing && self.wave_rows > 0 {
+            45 + self.wave_height() * self.wave_rows
+        } else {
+            0
         }
     }
 }
@@ -269,7 +291,8 @@ impl Geometry {
         let stream = matches!(t.page, RECORD | LIVE);
         let result = self.result_y();
         let search = if t.expanded && !t.editing { 42 } else { 0 };
-        let bar = search + if t.review { 42 } else { 0 };
+        let overview = t.overview();
+        let bar = search + if t.review { 42 } else { 0 } + overview;
         let wav = if t.editing { 0 } else { 105 };
         let solo = if t.multi {
             if w < 700 { 141 } else { 170 }
@@ -351,6 +374,22 @@ impl Geometry {
             WAV_FOLDER if t.wav_folder => (r - 153, result - 32, 153, 26),
             PAGE_RANGE if t.paged && !t.editing => (x + 10, result + 8, 178, 250),
             HEADER if t.paged && !t.editing => return None,
+            BACK_FIVE | FORWARD_FIVE if overview > 0 => (
+                x + 110 + 48 * (id - BACK_FIVE),
+                result + search + 52,
+                44,
+                30,
+            ),
+            FIRST_WAVE..=LAST_WAVE
+                if overview > 0 && t.wave_rows > 1 && id - FIRST_WAVE < t.wave_rows =>
+            {
+                (
+                    x + 23,
+                    result + 139 + (id - FIRST_WAVE) * t.wave_height(),
+                    103,
+                    t.wave_height(),
+                )
+            }
             _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
@@ -411,14 +450,21 @@ impl Geometry {
             COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 417, result + 8, 84, 30),
             COPY_TRANSLATED if t.translation => (r - 332, result + 8, 106, 30),
             EXPORT if t.export => (r - 221, result + 8, 134, 30),
-            EXPAND if !t.running && t.copy && t.page != TEXT => (r - 82, result + 8, 33, 30),
+            EXPAND if !t.running && (t.copy || t.review) && t.page != TEXT => {
+                (r - 82, result + 8, 33, 30)
+            }
             CLEAR_RESULT if t.clear => (r - 44, result + 8, 33, 30),
             FIND if t.expanded => (x + 16, result + 52, 60, 30),
             QUERY if t.expanded => (x + 92, result + 58, w - 413, 21),
             MATCHES if t.expanded => (r - 292, result + 52, 106, 30),
             RESET_QUERY if t.expanded => (r - 183, result + 52, 88, 30),
             PLAY if t.review => (x + 16, result + search + 52, 87, 30),
+            POSITION if overview > 0 => (x + 208, result + search + 52, 145, 30),
             POSITION if t.review => (x + 117, result + search + 52, 145, 30),
+            SEEK if overview > 0 => {
+                let left = if t.wave_rows > 1 { 128 } else { 19 };
+                (x + left, result + 131, w - left - 19, overview - 13)
+            }
             SEEK if t.review => (
                 x + 270,
                 result + search + 52,
@@ -521,6 +567,7 @@ mod tests {
                                 translation: true,
                                 export: !busy,
                                 review: !busy && matches!(page, RECORD | FILE),
+                                wave_rows: if three { 4 } else { 2 },
                                 multi: true,
                                 expanded: expanded && matches!(page, RECORD | LIVE | FILE),
                                 editing: editing && matches!(page, RECORD | LIVE | FILE),
@@ -534,7 +581,7 @@ mod tests {
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=PAGE_RANGE {
+                        for id in 1..=LAST_WAVE {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(
                                     id,

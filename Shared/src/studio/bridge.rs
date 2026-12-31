@@ -118,6 +118,13 @@ unsafe extern "C" fn studio_snapshot(handle: *const Studio) -> *mut c_char {
     serde_json::to_vec(&s.snapshot()).map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_waveform(handle: *const Studio) -> *mut c_char {
+    let Some(rows) = (unsafe { handle.as_ref() }).and_then(Studio::waveform) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(rows.as_ref()).map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_cues(handle: *const Studio, query: *const c_char) -> *mut c_char {
     let Some(s) = (unsafe { handle.as_ref() }) else {
         return ptr::null_mut();

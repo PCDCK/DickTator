@@ -61,6 +61,8 @@ struct StudioLane: Identifiable, Equatable {
   @Published var error = ""
   @Published var copied: Bool?
   @Published private(set) var positionMs = 0
+  @Published var waveform = [[UInt8]]()
+  private var waveformTask: Task<Void, Never>?
   @Published private(set) var solo = -1
   @Published private(set) var playing = false
   @Published private(set) var playbackError = ""
@@ -152,6 +154,26 @@ struct StudioLane: Identifiable, Equatable {
   private var suppressResults = false
   private var resources: URL?
 
+  // A locked session has no published transcript, search, editor or playback
+  // target. Keep the editor and its backing session privately in RAM only.
+  // The arrays and dictionary are copy-on-write, including long transcripts.
+  private struct SuspendedEdit {
+    let session: StudioSession
+    let file: URL?
+    let media: [StudioMediaTrack]
+    let selected: UInt32?
+    let snapshot: StudioSnapshot
+    let tracks: [StudioTrack]
+    let history: [StudioSnapshot.Cue]
+    let index: Int
+    let changes: [Int: StudioCorrection]
+    let position, solo: Int
+    let query: String
+    var error: String
+  }
+  private var suspendedEdit: SuspendedEdit?
+  var hasSuspendedEdits: Bool { suspendedEdit != nil }
+
   init(_ page: StudioPage, preferences: UserDefaults = .standard,
        resources: URL? = Bundle.main.resourceURL, makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
     self.page = page
@@ -229,7 +251,7 @@ struct StudioLane: Identifiable, Equatable {
     "webm", "aiff", "aif", "caf", "mka", "mkv", "srt", "vtt", "dicktator",
   ]
   func selectAudio(_ url: URL) {
-    guard !running, !saving, editing == nil else { return }
+    guard !hasSuspendedEdits, !running, !saving, editing == nil else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
       error = "Выбери медиафайл, субтитры SRT или WebVTT либо проект DickTator."
       return
@@ -324,7 +346,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func start() {
-    guard !running, !saving, editing == nil else { return }
+    guard !hasSuspendedEdits, !running, !saving, editing == nil else { return }
     guard canStart() else {
       error = "Сначала останови активную запись или диктовку."
       return
@@ -464,11 +486,23 @@ struct StudioLane: Identifiable, Equatable {
       self.running = false
       self.closing = false
       if self.suppressResults { self.clear() }
-      else if self.snapshot.restored != nil { self.expand() }
+      else {
+        if self.snapshot.restored != nil { self.expand() }
+        self.loadWaveform()
+      }
       self.stateChanged()
     }
   }
   func suspend() {
+    guard !hasSuspendedEdits else { return }
+    if let session, let editing, !corrections.isEmpty {
+      suspendedEdit = SuspendedEdit(
+        session: session, file: file, media: mediaTracks, selected: selectedTrack,
+        snapshot: snapshot, tracks: tracks, history: history, index: editing,
+        changes: corrections, position: positionMs, solo: solo, query: query, error: error)
+      self.session = nil
+    }
+    clearWaveform()
     pausePlayback()
     endEditing()
     collapse()
@@ -483,14 +517,38 @@ struct StudioLane: Identifiable, Equatable {
     wavFolder = nil
     snapshot = StudioSnapshot()
     history = []
+    tracks = []
     levels = []
     message = ""
     error = ""
     if !running && !saving { clear() }
   }
 
+  func resume() {
+    guard let edit = suspendedEdit else { return }
+    suspendedEdit = nil
+    suppressResults = false
+    session = edit.session
+    file = edit.file
+    mediaTracks = edit.media
+    selectedTrack = edit.selected
+    snapshot = edit.snapshot
+    tracks = edit.tracks
+    history = edit.history
+    positionMs = edit.position
+    solo = edit.solo
+    expanded = true
+    editing = edit.index
+    corrections = edit.changes
+    query = edit.query
+    error = edit.error
+    loadWaveform()
+    stateChanged()
+  }
+
   func clear() {
     guard !running, !saving else { return }
+    clearWaveform()
     pausePlayback()
     endEditing()
     collapse()
@@ -513,7 +571,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func expand() {
-    guard !running, snapshot.done, hasResult, page != .text else { return }
+    guard !running, snapshot.done, hasResult || reviewable, page != .text else { return }
     expanded = true
   }
 
@@ -664,6 +722,12 @@ struct StudioLane: Identifiable, Equatable {
       DispatchQueue.main.async {
         self.saving = false
         if self.suppressResults {
+          // The user explicitly started Save Copy before locking. Never
+          // resurrect committed edits, and never lose a failed writer's draft.
+          switch result {
+          case .success: self.suspendedEdit = nil
+          case .failure(let error): self.suspendedEdit?.error = error.localizedDescription
+          }
           self.clear()
         } else {
           switch result {
@@ -702,6 +766,27 @@ struct StudioLane: Identifiable, Equatable {
       } catch {
         guard !Task.isCancelled else { return }
         self?.error = "Не удалось найти фразы в расшифровке."
+      }
+    }
+  }
+
+  private func clearWaveform() {
+    waveformTask?.cancel()
+    waveformTask = nil
+    waveform = []
+  }
+
+  private func loadWaveform() {
+    guard reviewable, let session else { return }
+    waveformTask = Task { [weak self, weak session] in
+      // Imports and new recordings already have levels. A reopened project
+      // reads its WAV parts off the main thread, without delaying playback.
+      while !Task.isCancelled, session != nil, self?.session === session {
+        if let rows = session?.waveform() {
+          self?.waveform = rows
+          return
+        }
+        try? await Task.sleep(for: .milliseconds(150))
       }
     }
   }

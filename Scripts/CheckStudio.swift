@@ -30,27 +30,47 @@ import Foundation
     return [Float](repeating: 0, count: 8000)
   }
 
-  static func feed(_ pipe: StudioPipe, _ pcm: [Float], stereo: Bool) throws {
-    let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000,
-      channels: stereo ? 2 : 1, interleaved: stereo)!
-    let buffer = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: 1024)!
-    for start in stride(from: 0, to: pcm.count, by: 1024) {
-      let frames = min(1024, pcm.count - start)
-      buffer.frameLength = UInt32(frames)
-      for i in 0..<frames {
+  static func feed(_ pipes: [StudioPipe], _ sources: [[Float]]) {
+    // A freshly resumed capture must discard any part of a driver packet
+    // recorded before resume. Feed both synthetic devices on the same clock,
+    // after their actual sampling interval, with first-frame host times.
+    let buffers = [1, 2].map { count in
+      let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000,
+        channels: AVAudioChannelCount(count), interleaved: true)!
+      return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+    }
+    let total = sources.map(\.count).max() ?? 0
+    let start = mach_absolute_time()
+    for offset in stride(from: 0, to: total, by: 1024) {
+      let frames = min(1024, total - offset)
+      let first = start + AVAudioTime.hostTime(forSeconds: Double(offset) / 16000)
+      let deadline = start + AVAudioTime.hostTime(forSeconds: Double(offset + frames) / 16000)
+      let now = mach_absolute_time()
+      if now < deadline {
+        Thread.sleep(forTimeInterval: AVAudioTime.seconds(forHostTime: deadline - now))
+      }
+      for lane in pipes.indices {
+        let pcm = sources[lane]
+        let buffer = buffers[lane]
+        buffer.frameLength = UInt32(frames)
         let raw = buffer.floatChannelData![0]
-        if stereo {
-          raw[i * 2] = pcm[start + i]
-          raw[i * 2 + 1] = pcm[start + i] * 0.75
+        for i in 0..<frames {
+          let sample = offset + i < pcm.count ? pcm[offset + i] : 0
+          if lane == 0 {
+            raw[i] = sample
+          } else {
+            raw[i * 2] = sample
+            raw[i * 2 + 1] = sample * 0.75
+          }
+        }
+        if lane == 0 {
+          pipes[lane].push(buffer.audioBufferList, frames: UInt32(frames), hostTime: first)
         } else {
-          raw[i] = pcm[start + i]
+          pipes[lane].pushTap(buffer.audioBufferList, hostTime: first)
         }
       }
-      if stereo { pipe.pushTap(buffer.audioBufferList) }
-      else { pipe.push(buffer.audioBufferList, frames: UInt32(frames)) }
-      Thread.sleep(forTimeInterval: 0.002)
     }
-    pipe.finish()
+    for pipe in pipes { pipe.finish() }
   }
 
   static func checkTapBuffers() {
@@ -272,15 +292,18 @@ import Foundation
     let paused = try session.snapshot()
     precondition(paused.paused)
     session.pause(false)
-    try feed(pipes[0], samples("ru"), stereo: false)
-    try feed(pipes[1], samples("en"), stereo: true)
+    let sources = try [samples("ru"), samples("en")]
+    feed(pipes, sources)
     session.stop()
     let result = try wait(session)
     let folder = URL(fileURLWithPath: result.folder!)
     let mono = try AVAudioFile(forReading: folder.appendingPathComponent("track-01.wav"))
     let pair = try AVAudioFile(forReading: folder.appendingPathComponent("track-02.wav"))
     precondition(mono.processingFormat.channelCount == 1 && pair.processingFormat.channelCount == 2)
-    precondition(mono.length == pair.length && mono.length >= 8000)
+    precondition(mono.length == pair.length && mono.length >= Int64(sources.map(\.count).max()!))
+    let levels = session.waveform() ?? []
+    precondition(levels.count == 2 && levels.allSatisfy { $0.count == 2048 })
+    precondition(levels.allSatisfy { ($0.max() ?? 0) > 0 } == hasSpeech)
     let archive = StudioConfig(mode: "file", tracks: [ru], translate: false,
                                input: folder.appendingPathComponent("session.dicktator").path)
     let opened = try StudioSession(archive, resources: folder)
@@ -290,6 +313,14 @@ import Foundation
     precondition(restored.done && restored.restored?.tracks == [ru, en] && restored.restored?.audio == true)
     precondition(original == replay && restored.durationMs == result.durationMs)
     _ = try opened.playback(at: 15, track: 1)
+    let timeout = Date().addingTimeInterval(5)
+    while opened.waveform() == nil && Date() < timeout { Thread.sleep(forTimeInterval: 0.01) }
+    let rebuilt = opened.waveform() ?? []
+    precondition(rebuilt.count == levels.count)
+    for (a, b) in zip(rebuilt, levels) {
+      precondition(a.count == b.count && zip(a, b).allSatisfy { abs(Int($0) - Int($1)) <= 1 })
+    }
+    print("Independent waveform levels and project reload OK")
     print("Project OK · speech, tracks and seek without loading models")
     if hasSpeech {
       let cues = try session.cues()

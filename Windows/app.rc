@@ -123,10 +123,16 @@ BEGIN
     LABEL(513)
     PRESS(514)
     PRESS(441)
+    PRESS(527)
+    PRESS(528)
     LABEL(443)
-    CONTROL "", 442, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
     CHOICE(444)
     PRESS(478)
+    PRESS(529)
+    PRESS(530)
+    PRESS(531)
+    PRESS(532)
+    CONTROL "Позиция воспроизведения", 442, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
     PRESS(515)
     LABEL(516)
     PRESS(517)

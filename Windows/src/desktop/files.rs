@@ -49,7 +49,7 @@ pub fn choose(owner: RawWindow, folder: bool) -> Result<PathBuf> {
                     pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.opus;*.webm;*.aif;*.aiff;*.caf;*.mka;*.mkv;*.srt;*.vtt;*.dicktator"),
                 },
                 COMDLG_FILTERSPEC {
-                    pszName: w!("Субтитры UTF-8"),
+                    pszName: w!("Субтитры SRT и WebVTT"),
                     pszSpec: w!("*.srt;*.vtt"),
                 },
                 COMDLG_FILTERSPEC {

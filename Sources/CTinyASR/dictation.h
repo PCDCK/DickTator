@@ -21,6 +21,8 @@ studio_handle *studio_start(const char *config, const char *resources, char **er
 bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,
                  const float *pcm, size_t count, uint64_t first_age_ns);
 char *studio_snapshot(const studio_handle *);
+// Returns NULL while scanning, then an array of peak rows in track order.
+char *studio_waveform(const studio_handle *);
 char *studio_cues(const studio_handle *, const char *query);
 char *studio_cue_indices(const studio_handle *, const char *query);
 char *studio_audio_tracks(const char *path, char **error);

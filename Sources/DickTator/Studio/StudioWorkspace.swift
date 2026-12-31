@@ -6,6 +6,23 @@ private final class StudioWindow: NSWindow {
   override func miniaturize(_ sender: Any?) { performClose(sender) }
 }
 
+// Display wake can precede login. Keep capture and private content disabled
+// until every independently reported reason for suspending has cleared.
+enum StudioInterruption: Hashable {
+  case system, display, session, lock
+  static let locked = Notification.Name("com.apple.screenIsLocked")
+  static let unlocked = Notification.Name("com.apple.screenIsUnlocked")
+  init?(_ name: Notification.Name) {
+    switch name {
+    case NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification: self = .system
+    case NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification: self = .display
+    case NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification: self = .session
+    case Self.locked, Self.unlocked: self = .lock
+    default: return nil
+    }
+  }
+}
+
 @MainActor final class StudioWorkspace: NSObject, ObservableObject, NSWindowDelegate {
   @Published var page: StudioPage = .record
   let settings: SettingsStore
@@ -13,12 +30,16 @@ private final class StudioWindow: NSWindow {
   let jobs: [StudioPage: StudioJob]
   var changed: () -> Void = {}
   private var window: NSWindow?
+  private var compact: NSWindow?
   private var captions: NSPanel?
   private var terminating = false
-  private var suspended = false
+  private var interruptions = Set<StudioInterruption>()
+  var suspended: Bool { !interruptions.isEmpty }
   private var quitting = false
 
-  var visible: Bool { window?.isVisible == true }
+  var showingDictation: Bool {
+    compact?.isVisible == true || (window?.isVisible == true && page == .dictation)
+  }
   var recording: StudioJob? {
     if let job = jobs[.record], job.running { return job }
     if let job = jobs[.live], job.running { return job }
@@ -36,6 +57,7 @@ private final class StudioWindow: NSWindow {
     jobs = Dictionary(uniqueKeysWithValues: StudioPage.allCases.filter { $0 != .dictation }
       .map { ($0, StudioJob($0, preferences: preferences)) })
     super.init()
+    status.openStudio = { [weak self] in self?.showStudio() }
     for job in jobs.values {
       job.stateChanged = { [weak self] in self?.sync() }
       job.mayPlay = { [weak self] in
@@ -73,7 +95,42 @@ private final class StudioWindow: NSWindow {
     if job.file == url && job.isProject { job.start() }
   }
 
+  func showDictation() {
+    guard !suspended, !terminating else { return }
+    if window?.isVisible == true { hide() }
+    status.refresh()
+    status.inputs = Microphone.available()
+    if compact == nil {
+      let host = NSHostingController(rootView: WelcomeView(status: status, settings: settings))
+      host.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+      let w = StudioWindow(contentViewController: host)
+      w.styleMask = [.titled, .closable, .miniaturizable]
+      w.title = "DickTator"
+      w.titleVisibility = .hidden
+      w.titlebarAppearsTransparent = true
+      w.backgroundColor = PulsePalette.window
+      w.isReleasedWhenClosed = false
+      w.isRestorable = false
+      w.delegate = self
+      w.center()
+      compact = w
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    compact?.makeKeyAndOrderFront(nil)
+  }
+
+  func reopen() {
+    if window?.isVisible == true { show() }
+    else { showDictation() }
+  }
+
+  func showStudio() {
+    show(current?.page ?? (page == .dictation ? .record : page))
+  }
+
   func show(_ requested: StudioPage? = nil) {
+    guard !suspended, !terminating else { return }
+    if compact?.isVisible == true { hide() }
     select(requested ?? page)
     if window == nil {
       let host = NSHostingController(rootView: StudioView(studio: self))
@@ -101,6 +158,7 @@ private final class StudioWindow: NSWindow {
 
   func hide() {
     stopPlayback()
+    compact?.orderOut(nil)
     window?.orderOut(nil)
     status.testID = UUID()
   }
@@ -110,7 +168,7 @@ private final class StudioWindow: NSWindow {
     return false
   }
   private func sync() {
-    let hold = working || jobs.values.contains { $0.editing != nil }
+    let hold = working || jobs.values.contains { $0.editing != nil || $0.hasSuspendedEdits }
     if status.studioWorking != hold { status.studioWorking = hold }
     objectWillChange.send()
     changed()
@@ -147,7 +205,7 @@ private final class StudioWindow: NSWindow {
     if terminating && !working && !quitting {
       // A failed save leaves its editor open. Keep that draft available
       // even when Quit was requested while the writer was running.
-      if let failed = jobs.values.first(where: { !$0.corrections.isEmpty }) {
+      if let failed = jobs.values.first(where: { !$0.corrections.isEmpty || $0.hasSuspendedEdits }) {
         terminating = false
         DispatchQueue.main.async { [weak self] in
           NSApp.reply(toApplicationShouldTerminate: false)
@@ -160,15 +218,20 @@ private final class StudioWindow: NSWindow {
     }
   }
 
-  func suspend() {
-    suspended = true
+  func suspend(_ reason: StudioInterruption) {
+    guard interruptions.insert(reason).inserted, interruptions.count == 1 else { return }
     hide()
     for job in jobs.values { job.suspend() }
     sync()
   }
-  func resume() { suspended = false }
+  func resume(_ reason: StudioInterruption) {
+    guard interruptions.remove(reason) != nil, !suspended else { return }
+    for job in jobs.values { job.resume() }
+    sync()
+  }
   func quit() -> NSApplication.TerminateReply {
     stopPlayback()
+    if jobs.values.contains(where: { $0.hasSuspendedEdits && !$0.saving }) { return .terminateCancel }
     let edits = jobs.values.filter { !$0.saving && !$0.corrections.isEmpty }
     if let job = edits.first {
       show(job.page)

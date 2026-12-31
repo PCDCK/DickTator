@@ -157,9 +157,33 @@ private final class PendingAudioInput: StudioInput {
         precondition(selected.count == 1 && selected.first?.representedObject as? String == value)
       }
     }
+    // The background activity may keep exactly the same title across a
+    // microphone transition. Check the image AppKit actually receives.
+    status.phase = .ready
+    controller.activity = "Файлы · Распознаю…"
+    controller.refreshStatus()
+    precondition(controller.statusImage === PulseArt.menu)
+    status.phase = .listening
+    controller.refreshStatus()
+    precondition(controller.statusImage != nil && controller.statusImage !== PulseArt.menu)
+    controller.activity = "Перевод · Перевожу…"
+    controller.refreshStatus()
+    precondition(controller.statusImage !== PulseArt.menu)
+    status.phase = .processing
+    controller.refreshStatus()
+    precondition(controller.statusImage === PulseArt.menu)
     controller.recording = true
+    controller.refreshStatus()
+    let red = controller.statusImage
+    precondition(red != nil && red !== PulseArt.menu)
+    controller.paused = true
+    controller.refreshStatus()
+    precondition(controller.statusImage != nil && controller.statusImage !== red)
+    controller.paused = false
+    print("Menu microphone during file recognition and translation, recording and pause OK")
     controller.activity = "Подключаю…"
     controller.menuNeedsUpdate(menu)
+    precondition(menu.item(withTitle: "Открыть студию") != nil)
     precondition(menu.item(withTitle: "Пауза") == nil)
     precondition(menu.item(withTitle: "Остановить запись") != nil)
     controller.canPause = true
@@ -192,6 +216,10 @@ private final class PendingAudioInput: StudioInput {
     precondition(files.matches == [49_999])
     files.editVisible(at: 0)
     files.update(\.original, value: "Последняя строка")
+    files.suspend()
+    precondition(files.history.isEmpty && files.hasSuspendedEdits)
+    files.resume()
+    precondition(files.editing == 49_999 && files.draft?.original == "Последняя строка")
     files.persistCorrections(to: temp)
     while files.saving && Date() < until { wait(0.05) }
     precondition(files.corrections.isEmpty && files.matches == nil)
@@ -369,7 +397,11 @@ private final class PendingAudioInput: StudioInput {
       files.update(\.translated, value: "Прогноз погоды")
       // Passing a file as a directory must leave all drafts intact for retry.
       files.persistCorrections(to: manifest)
+      files.suspend()
       while files.saving && Date() < until { wait(0.05) }
+      precondition(files.history.isEmpty && files.error.isEmpty && files.hasSuspendedEdits)
+      files.resume()
+      precondition(files.corrections[0]?.translated == "Manual translation")
       precondition(!files.error.isEmpty && files.editing == entry && !files.confirmed)
       precondition(files.history[entry] == cue && files.draft?.translated == "Прогноз погоды")
       files.persistCorrections(to: temp)
@@ -388,16 +420,32 @@ private final class PendingAudioInput: StudioInput {
     }
     files.query = "погод"
     files.edit(at: 0)
-    files.update(\.original, value: "Forget on suspend")
+    let originalContents = try Data(contentsOf: files.file!)
+    let previousFiles = try FileManager.default.contentsOfDirectory(atPath: temp.path).sorted()
+    let position = files.positionMs, solo = files.solo
+    files.update(\.original, value: "Keep only in memory")
     files.update(\.translated, value: "")
     files.translateGaps()
     precondition(files.translationProgress != nil)
+    files.suspend()
     files.suspend()
     wait(0.25)
     precondition(files.translationProgress == nil)
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
-    print("Portable project, search, selection and suspend OK · \(total) phrases")
+    precondition(files.file == nil && files.tracks.isEmpty && files.waveform.isEmpty && files.hasSuspendedEdits)
+    files.resume()
+    files.resume()
+    let untouched = try Data(contentsOf: files.file!)
+    let afterWake = try FileManager.default.contentsOfDirectory(atPath: temp.path).sorted()
+    precondition(untouched == originalContents && previousFiles == afterWake)
+    precondition(files.draft?.original == "Keep only in memory" && files.draft?.translated == "")
+    precondition(files.query == "погод" && files.history.count == total && files.expanded)
+    precondition(files.solo == solo && files.positionMs == position && !files.playing && !files.hasSuspendedEdits)
+    files.endEditing()
+    files.suspend()
+    precondition(!files.hasSuspendedEdits && files.history.isEmpty)
+    print("Private RAM draft, duplicate sleep, cancelled suggestions and playback position OK · \(total) phrases")
     let duplicates = temp.appendingPathComponent("duplicates.dicktator")
     let repeated = """
     {"version":1,"audio":false,"duration_ms":4000,"tracks":[{"name":"Player","language":"en"}],
@@ -417,7 +465,13 @@ private final class PendingAudioInput: StudioInput {
     files.update(\.original, value: "Second")
     precondition(files.editing == 2 && files.corrections[2]?.original == "Second")
     precondition(files.corrections[1] == nil)
+    files.persistCorrections(to: temp)
     files.suspend()
+    while files.saving && Date() < opened { wait(0.02) }
+    files.resume()
+    precondition(files.corrections.isEmpty && files.history.isEmpty && files.editing == nil)
+    let unchanged = try String(contentsOf: duplicates, encoding: .utf8)
+    precondition(unchanged == repeated)
     print("Repeated subtitle kept its original index after search")
     try checkLargeTranscript(files, temp: temp)
     if let recovery = ProcessInfo.processInfo.environment["DICKTATOR_TEST_RECOVERY"] {
@@ -514,6 +568,18 @@ private final class PendingAudioInput: StudioInput {
     status.ax = true
     status.phase = .ready
     let workspace = StudioWorkspace(settings: SettingsStore(defaults), status: status, preferences: defaults)
+    precondition(StudioInterruption(NSWorkspace.screensDidSleepNotification) == .display)
+    precondition(StudioInterruption(StudioInterruption.unlocked) == .lock)
+    workspace.suspend(.display)
+    workspace.suspend(.lock)
+    workspace.suspend(.display)
+    workspace.resume(.display)
+    workspace.resume(.system)
+    precondition(workspace.suspended)
+    workspace.showDictation()
+    precondition(!workspace.showingDictation)
+    workspace.resume(.lock)
+    precondition(!workspace.suspended && !workspace.showingDictation)
     status.phase = .ready
     precondition(!status.holdsInstallation)
     let check = workspace.jobs[.file]!
@@ -557,6 +623,15 @@ private final class PendingAudioInput: StudioInput {
     job.snapshot.done = true
     job.snapshot.folder = "/tmp/studio-test"
     job.history = job.snapshot.recent
+    // Stand-in levels for the two independent inputs in this layout fixture.
+    job.waveform = [0, 1].map { track in
+      (0..<2048).map { i in
+        let t = Double(i) / 2048
+        let phase = sin(t * 28.2 + Double(track) * 3.14)
+        let amplitude = abs(cos(t * 203.3) * sin(t * 1001.2))
+        return UInt8(max(0, phase + 0.12) * (54 + amplitude * 169))
+      }
+    }
     try render(view, theme + "-studio-review", small.width, small.height)
     job.seek(2310)
     job.isolate(1)
@@ -564,12 +639,15 @@ private final class PendingAudioInput: StudioInput {
     job.expand()
     precondition(job.expanded)
     try render(view, theme + "-studio-search", small.width, small.height)
+    job.isolate(-1)
+    job.seek(36_930)
+    try render(view, theme + "-studio-timeline", ideal.width, ideal.height)
     job.edit(at: 1)
     job.update(\.translated, value: "Начнём после перерыва.")
     try render(view, theme + "-studio-editor", small.width, small.height)
     job.endEditing()
     job.clear()
-    precondition(!job.expanded && job.query.isEmpty && job.matches == nil)
+    precondition(!job.expanded && job.query.isEmpty && job.matches == nil && job.waveform.isEmpty)
     precondition(!job.reviewable && job.positionMs == 0 && job.solo == -1)
     for page in [StudioPage.live, .file, .text, .dictation] {
       workspace.page = page
@@ -811,7 +889,8 @@ private final class PendingAudioInput: StudioInput {
         name + "-focused", width, focusInput: true)
       // The left edge of the editor should change even if the shortcut is already highlighted.
       let x = 26 * held.pixelsWide / Int(width)
-      let y = held.pixelsHigh - 110 * held.pixelsWide / Int(width)
+      // Anchor to the input, independent of wrapping in the privacy footer.
+      let y = 335 * held.pixelsWide / Int(width)
       precondition(held.colorAt(x: x, y: y) != focused.colorAt(x: x, y: y))
       status.phase = .modelError
       precondition(!status.canFinish)

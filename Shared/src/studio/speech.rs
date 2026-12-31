@@ -21,13 +21,9 @@ struct Lane<'a> {
 struct Phrases<'a> {
     index: usize,
     translator: Option<&'a Translator>,
+    lead_ms: u64,
     last_word: Option<Word>,
     last_end: u64,
-}
-
-fn time(seconds: f32) -> u64 {
-    // Remove the priming silence shared with dictation.
-    ((seconds * 1000.).round() as u64).saturating_sub(PRIME_MS)
 }
 
 impl<'a> Phrases<'a> {
@@ -35,6 +31,7 @@ impl<'a> Phrases<'a> {
         Self {
             index,
             translator,
+            lead_ms: PRIME_MS,
             last_word: None,
             last_end: 0,
         }
@@ -46,42 +43,111 @@ impl<'a> Phrases<'a> {
         if let Some(w) = words.last() {
             self.last_word = Some(w.clone());
         }
-        let words = &words[skip..];
-        let mut start = 0;
-        for i in 0..words.len() {
-            let last = &words[i];
-            let split = i + 1 == words.len()
-                || (!words[i + 1].join
-                    && (last.end - words[start].start >= 6.
-                        || i - start >= 13
-                        || last.text.ends_with(['.', '?', '!'])));
-            if !split {
+        let mut words = &words[skip..];
+        while !words.is_empty() {
+            let end = words
+                .windows(2)
+                .position(|pair| {
+                    !pair[1].join
+                        && (sentence_end(&pair[0].text) || pair[1].start - pair[0].end >= 1.2)
+                })
+                .map_or(words.len(), |i| i + 1);
+            let (sentence, rest) = words.split_at(end);
+            words = rest;
+            let mut cues = self.break_lines(sentence, limit_ms);
+            if let Some(engine) = self.translator {
+                let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
+                if let Some(translations) = engine.sentence(&parts) {
+                    for (cue, translated) in cues.iter_mut().zip(translations) {
+                        cue.translated = translated;
+                    }
+                } else {
+                    for cue in &mut cues {
+                        cue.translated = engine.translate(&cue.original);
+                    }
+                }
+            }
+            let mut state = control.lock();
+            for cue in cues {
+                state.commit(cue);
+            }
+        }
+    }
+
+    fn break_lines(&mut self, mut words: &[Word], limit_ms: u64) -> Vec<Cue> {
+        let mut cues = Vec::new();
+        while !words.is_empty() {
+            let (line, rest) = words.split_at(line_end(words));
+            words = rest;
+            let mut original = String::new();
+            append(&mut original, line);
+            if original.is_empty() {
                 continue;
             }
-            let mut original = String::new();
-            append(&mut original, &words[start..=i]);
-            if !original.is_empty() {
-                let (begin, end) = interval(&words[start], last, self.last_end, limit_ms);
-                self.last_end = end;
-                let translated = self
-                    .translator
-                    .map_or_else(String::new, |engine| engine.translate(&original));
-                let cue = Cue {
-                    track: self.index,
-                    start: begin,
-                    end,
-                    original,
-                    translated,
-                };
-                control.lock().commit(cue);
-            }
-            start = i + 1;
+            let (start, end) = interval(
+                &line[0],
+                &line[line.len() - 1],
+                self.last_end,
+                limit_ms,
+                self.lead_ms,
+            );
+            self.last_end = end;
+            cues.push(Cue {
+                track: self.index,
+                start,
+                end,
+                original,
+                translated: String::new(),
+            });
         }
+        cues
     }
 }
 
+fn sentence_end(value: &str) -> bool {
+    value
+        .trim_end_matches(['"', '»', '”', ')', ']'])
+        .ends_with(['.', '?', '!', '…'])
+}
+
+// Prefer clauses and audible pauses. Balance a short final remainder
+// instead of sending the last one or two words to a cue of their own.
+fn line_end(words: &[Word]) -> usize {
+    let mut limit = 0;
+    let mut chars = 0;
+    for (i, word) in words.iter().enumerate() {
+        chars += word.text.chars().count() + usize::from(i > 0 && !word.join);
+        if words.get(i + 1).is_some_and(|next| next.join) {
+            continue;
+        }
+        if limit > 0 && (i >= 14 || word.end - words[0].start > 6. || chars > 84) {
+            break;
+        }
+        limit = i + 1;
+    }
+    if limit == words.len() {
+        return limit;
+    }
+    let target = if words.len() - limit < 4 {
+        words.len().div_ceil(2).min(limit)
+    } else {
+        limit
+    };
+    (1..=limit)
+        .filter(|&i| !words[i].join && i >= target.div_ceil(2))
+        .max_by_key(|&i| {
+            let clause = words[i - 1].text.ends_with([',', ';', ':', '—']);
+            let pause = (words[i].start - words[i - 1].end).clamp(0., 0.5);
+            i32::from(clause) * 6 + (pause * 12.) as i32
+                - i.abs_diff(target) as i32
+                - i32::from(words.len() - i < 3) * 8
+        })
+        .unwrap_or(limit)
+}
+
 // TinyASR pads a partial final frame with zeros. Never export the padding.
-fn interval(first: &Word, last: &Word, previous: u64, limit: u64) -> (u64, u64) {
+fn interval(first: &Word, last: &Word, previous: u64, limit: u64, lead_ms: u64) -> (u64, u64) {
+    let time = |s: f32| ((s * 1000.).round() as u64).saturating_sub(lead_ms);
     let begin = time(first.start).max(previous).min(limit.saturating_sub(1));
     (begin, time(last.end).max(begin + 1).min(limit))
 }
@@ -271,10 +337,15 @@ fn transcribe(
     translator: Option<&Translator>,
 ) -> Result<()> {
     let path = config.input.as_deref().ok_or("Выбери аудиофайл")?;
-    let mut decoder = Transcription::new(models, &config.tracks[0].language, DEFAULT_BEAM)
-        .map_err(|_| INFERENCE)?;
-    decoder.push(PRIMING);
+    let language = &config.tracks[0].language;
+    let mut decoder = Transcription::new(models, language, DEFAULT_BEAM).map_err(|_| INFERENCE)?;
+    // On the FLEURS development split a shorter pre-roll reduced Russian
+    // word errors. Keep the full 200 ms for English and all live streams.
     let mut phrases = Phrases::new(0, translator);
+    if language == "ru" {
+        phrases.lead_ms = 80;
+    }
+    decoder.push(&PRIMING[..phrases.lead_ms as usize * SAMPLE_RATE as usize / 1000]);
     let mut count = 0_u64;
     control.lock().view.loading = false;
     let mut drain = |decoder: &mut Transcription<'_>, count: u64| {
@@ -294,31 +365,34 @@ fn transcribe(
     // AAC etc. Only the recognizer holds the PCM, never a second buffer.
     const WINDOW: usize = SAMPLE_RATE as usize * 8;
     let mut remaining = WINDOW;
-    let index = audio::decode_file(path, config.audio_track, |mut pcm, frames, total| {
-        if control.stopped() {
-            return Err(super::STOPPED);
-        }
-        while !pcm.is_empty() {
-            let (chunk, rest) = pcm.split_at(pcm.len().min(remaining));
-            decoder.push(chunk);
-            pcm = rest;
-            count += chunk.len() as u64;
-            remaining -= chunk.len();
-            if remaining == 0 {
-                drain(&mut decoder, count)?;
-                remaining = WINDOW;
+    let (index, envelope) =
+        audio::decode_file(path, config.audio_track, |mut pcm, frames, total| {
+            if control.stopped() {
+                return Err(super::STOPPED);
             }
-        }
-        let mut state = control.lock();
-        state.view.duration_ms = count * 1000 / u64::from(SAMPLE_RATE);
-        state.view.progress = total
-            .filter(|&n| n > 0)
-            .map(|n| (frames.saturating_mul(100) / n).min(99) as u8);
-        Ok(())
-    })?;
+            while !pcm.is_empty() {
+                let (chunk, rest) = pcm.split_at(pcm.len().min(remaining));
+                decoder.push(chunk);
+                pcm = rest;
+                count += chunk.len() as u64;
+                remaining -= chunk.len();
+                if remaining == 0 {
+                    drain(&mut decoder, count)?;
+                    remaining = WINDOW;
+                }
+            }
+            let mut state = control.lock();
+            state.view.duration_ms = count * 1000 / u64::from(SAMPLE_RATE);
+            state.view.progress = total
+                .filter(|&n| n > 0)
+                .map(|n| (frames.saturating_mul(100) / n).min(99) as u8);
+            Ok(())
+        })?;
     decoder.finish();
     drain(&mut decoder, count)?;
     let _ = control.media.set(index);
+    let row = envelope.finish(count * 1000 / u64::from(SAMPLE_RATE));
+    let _ = control.waveform.set(std::sync::Arc::new(vec![row]));
     control.lock().view.progress = Some(100);
     Ok(())
 }
@@ -328,6 +402,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captions_prefer_pauses_and_do_not_leave_orphan_words() {
+        let words: Vec<Word> =
+            "I will send you a message once our train finally arrives at the next station."
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, text)| {
+                    let start = i as f32 * 0.25 + if i >= 6 { 0.5 } else { 0. };
+                    Word {
+                        text: text.into(),
+                        start,
+                        end: start + 0.25,
+                        join: false,
+                    }
+                })
+                .collect();
+        let cues = Phrases::new(1, None).break_lines(&words, 6000);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].original, "I will send you a message");
+        assert_eq!(
+            cues[1].original,
+            "once our train finally arrives at the next station."
+        );
+        assert!(cues[0].end < cues[1].start);
+        assert!(cues.iter().all(|cue| cue.track == 1));
+    }
+
+    #[test]
+    fn quoted_endings_and_joined_tokens_survive_line_breaks() {
+        assert!(sentence_end("да!»"));
+        let mut words: Vec<Word> = (0..29)
+            .map(|i| Word {
+                text: "слово".to_string(),
+                start: i as f32 * 0.35,
+                end: (i + 1) as f32 * 0.35,
+                join: false,
+            })
+            .collect();
+        words[14].join = true;
+        words[14].text = "-то".into();
+        let cues = Phrases::new(0, None).break_lines(&words, u64::MAX);
+        assert!(cues.iter().any(|c| c.original.contains("слово-то")));
+        assert!(cues.iter().all(|c| c.original.chars().count() <= 84));
+        let mut original = String::new();
+        append(&mut original, &words);
+        assert_eq!(
+            cues.iter()
+                .map(|c| c.original.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            original
+        );
+    }
+
+    #[test]
     fn file_cue_ignores_leading_and_trailing_padding() {
         let word = Word {
             text: "ok".into(),
@@ -335,8 +463,9 @@ mod tests {
             start: 0.19,
             end: 1.24,
         };
-        assert_eq!(interval(&word, &word, 0, 1001), (0, 1001));
-        assert_eq!(interval(&word, &word, 950, 1001), (950, 1001));
-        assert_eq!(interval(&word, &word, 0, u64::MAX), (0, 1040));
+        assert_eq!(interval(&word, &word, 0, 1001, PRIME_MS), (0, 1001));
+        assert_eq!(interval(&word, &word, 950, 1001, PRIME_MS), (950, 1001));
+        assert_eq!(interval(&word, &word, 0, u64::MAX, PRIME_MS), (0, 1040));
+        assert_eq!(interval(&word, &word, 0, u64::MAX, 80).1, 1160);
     }
 }

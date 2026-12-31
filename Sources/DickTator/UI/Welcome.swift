@@ -10,6 +10,7 @@ final class WelcomeStatus: ObservableObject {
   @Published var studioWorking = false
   @Published var phase: PulseStatus = .loading
   var finish: () -> Void = {}
+  var openStudio: () -> Void = {}
 
   var permissions: Bool { mic && ax }
   var canFinish: Bool { permissions && phase != .loading && phase != .modelError && !phase.busy }
@@ -64,12 +65,19 @@ struct WelcomeView: View {
           .font(.callout).foregroundStyle(palette.warning)
           .fixedSize(horizontal: false, vertical: true)
       }
-      HStack(spacing: 9) {
+      HStack(alignment: .top, spacing: 9) {
         Image(systemName: "lock.fill").foregroundStyle(palette.mint)
           .font(.system(size: 14)).accessibilityHidden(true)
-        Text("Речь обрабатывается на Mac.\nАудиозаписи не сохраняются.")
+        Text("При диктовке и в живых субтитрах звук остаётся в памяти Mac.\n«Запись» сохраняет WAV и расшифровку в выбранную папку.")
           .font(.system(size: 12)).foregroundStyle(palette.secondary).lineSpacing(1.5)
           .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack {
+        if !embedded {
+          Button(action: status.openStudio) {
+            Label("Открыть студию", systemImage: "waveform")
+          }.buttonStyle(PulseButton())
+        }
         Spacer()
         Button("Готово", action: status.finish)
           .buttonStyle(PulseButton(primary: true))

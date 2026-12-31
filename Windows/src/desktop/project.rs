@@ -4,8 +4,8 @@ use super::{
 };
 use crate::recognition::{LANGUAGES, suffix};
 use dicktator_core::studio::{
-    AudioExport, Config, MediaTrack, Mode, Snapshot, Studio, Track, audio_tracks, is_project,
-    is_subtitle,
+    AudioExport, Config, MediaTrack, Mode, Snapshot, Studio, Track, Waveform, audio_tracks,
+    is_project, is_subtitle,
 };
 use std::{
     path::PathBuf,
@@ -127,6 +127,8 @@ pub struct Project {
     pub player: Option<Player>,
     pub position: u64,
     pub solo: Option<usize>,
+    pub waveform: Option<Arc<Waveform>>,
+    pub resume_after_drag: bool,
     pub playback_error: String,
     pub three: bool,
     pub translate: bool,
@@ -192,6 +194,8 @@ impl Project {
             player: None,
             position: 0,
             solo: None,
+            waveform: None,
+            resume_after_drag: false,
             playback_error: String::new(),
             three: false,
             translate,
@@ -309,7 +313,20 @@ impl Project {
                 && (self.state.restored.is_some() || self.state.progress == Some(100)))
                 || (self.mode == Mode::Record && self.state.folder.is_some()))
     }
+    pub fn poll_waveform(&mut self) -> bool {
+        if self.waveform.is_some() || !self.reviewable() {
+            return false;
+        }
+        self.waveform = self
+            .session
+            .as_ref()
+            .and_then(|session| session.studio.as_ref())
+            .and_then(|studio| studio.waveform());
+        self.waveform.is_some()
+    }
+
     pub fn pause_playback(&mut self) {
+        self.resume_after_drag = false;
         if let Some(player) = self.player.take() {
             self.position = player.position().min(self.state.duration_ms);
             super::PLAYBACK_STOP.replace(None);
@@ -522,6 +539,7 @@ impl Project {
             translation: self.translated(),
             export: !self.running && (self.state.count > 0 || self.state.folder.is_some()),
             review: self.reviewable(),
+            wave_rows: self.waveform.as_ref().map_or(0, |rows| rows.len() as i32),
             expanded: self.search.expanded,
             editing: self.editor.is_some(),
             paged: self.paged(),
@@ -656,7 +674,14 @@ impl Project {
         }
     }
     pub fn suspend(&mut self) {
+        self.waveform = None;
         self.pause_playback();
+        if let Some(editor) = &mut self.editor
+            && editor.pending()
+        {
+            editor.cancel_suggestions();
+            return;
+        }
         self.search = Search::default();
         self.editor = None;
         self.file = None;
@@ -676,6 +701,7 @@ impl Project {
         self.pause_playback();
         self.position = 0;
         self.solo = None;
+        self.waveform = None;
         self.playback_error.clear();
         self.session = None;
         self.search = Search::default();
