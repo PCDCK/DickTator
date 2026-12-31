@@ -27,6 +27,377 @@ index b8dfaa7..f831820 100644
  }
  
  #[cfg(test)]
+diff --git a/Shared/src/language/dictation.rs b/Shared/src/language/dictation.rs
+index ddac5be..13b3c49 100644
+--- a/Shared/src/language/dictation.rs
++++ b/Shared/src/language/dictation.rs
+@@ -144,20 +144,32 @@ impl Segments<'_> {
+             ),
+         };
+         let draft = decoder.push(chunk.pcm);
+-        if let Some(text) = &draft
+-            && let Some(language) = latest_language(text)
+-        {
+-            self.hint = Some(language);
+-        }
+-        if self.committed.is_empty() || (draft.is_none() && !changed) {
+-            return Ok(draft);
+-        }
+-        let mut text = suffix(&self.committed, 300).to_owned();
+-        if let Some(draft) = draft {
+-            join(&mut text, &draft);
++        if let Some(text) = &draft {
++            if text.is_empty() {
++                self.hint = None;
++            } else if let Some(language) = latest_language(text) {
++                self.hint = Some(language);
++            }
+         }
+-        Ok(Some(suffix(&text, 300).to_owned()))
++        Ok(preview(&self.committed, draft, changed))
++    }
++}
++
++// On a switch the old decoder may have withdrawn its only draft at finish.
++// Publish the committed text even if the new decoder has nothing to show yet.
++// With no switch, None means the visible draft should stay as it is.
++fn preview(committed: &str, draft: Option<String>, changed: bool) -> Option<String> {
++    if committed.is_empty() {
++        return draft.or_else(|| changed.then(String::new));
++    }
++    if draft.is_none() && !changed {
++        return None;
++    }
++    let mut text = suffix(committed, 300).to_owned();
++    if let Some(draft) = draft {
++        join(&mut text, &draft);
+     }
++    Some(suffix(&text, 300).to_owned())
+ }
+ 
+ fn join(prefix: &mut String, text: &str) {
+@@ -170,6 +182,22 @@ fn join(prefix: &mut String, text: &str) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_language_switch_retires_the_previous_draft_even_when_both_results_are_empty() {
++        assert_eq!(preview("", None, false), None);
++        assert_eq!(preview("", None, true).as_deref(), Some(""));
++        assert_eq!(preview("Да.", None, false), None);
++        assert_eq!(preview("Да.", None, true).as_deref(), Some("Да."));
++        assert_eq!(
++            preview("Да.", Some(String::new()), false).as_deref(),
++            Some("Да.")
++        );
++        assert_eq!(
++            preview("Да.", Some("Yes.".into()), true).as_deref(),
++            Some("Да. Yes.")
++        );
++    }
++
+     #[test]
+     fn badge_uses_only_the_latest_phrase() {
+         let both = "Какой сегодня день? Hello, how are you?";
+diff --git a/Shared/src/language/stream.rs b/Shared/src/language/stream.rs
+index 8faed32..97b63d5 100644
+--- a/Shared/src/language/stream.rs
++++ b/Shared/src/language/stream.rs
+@@ -15,6 +15,8 @@ const FIRST_PAUSE: usize = 24 * FRAME;
+ const SILENT_LEAD: usize = 4 * crate::SAMPLE_RATE as usize;
+ const MIN_EVIDENCE: usize = 6 * FRAME;
+ const WINDOW: usize = 38 * FRAME;
++const SHORT_LIMIT: usize = 34 * FRAME;
++const FIRST_LOOK: usize = 20;
+ const STEP: usize = 10 * FRAME;
+ const MAX_ONSET: usize = 88;
+ const ONSET_PROBES: [usize; 5] = [26, 32, 46, 62, MAX_ONSET];
+@@ -50,6 +52,18 @@ impl Score {
+         self.probability >= probability && self.share >= share
+     }
+ 
++    // A brief interjection in a long monologue needs stronger support
++    // than an isolated word or a reply between clearly separated turns.
++    fn accept_short(&self, active: Option<&str>, distinct: bool) -> bool {
++        if distinct {
++            self.strong(0.03, 0.90)
++        } else if active.is_some_and(|lang| lang != self.language) {
++            self.strong(0.35, 0.99)
++        } else {
++            self.strong(0.08, 0.90)
++        }
++    }
++
+     // Calibrated on FLEURS dev, with the same bounds in both directions.
+     // Very short excerpts bias the forced choice toward Russian.
+     fn enough(&self, frames: usize) -> bool {
+@@ -75,6 +89,7 @@ impl Score {
+                     self.strong(0.35, 0.95)
+                         || (frames >= ONSET_PROBES[2] && self.strong(0.20, 0.985))
+                 }
++                None => frames == ONSET_PROBES[0] && self.strong(0.65, 0.999),
+                 _ => false,
+             }
+     }
+@@ -94,6 +109,7 @@ pub struct StreamingDetector<'a> {
+     quiet: usize,
+     silent: usize,
+     changing: bool,
++    previous_short: bool,
+     pending: Vec<f32>,
+     start_sample: u64,
+ }
+@@ -127,6 +143,7 @@ impl<'a> StreamingDetector<'a> {
+             quiet: 0,
+             silent: 0,
+             changing: false,
++            previous_short: false,
+             pending: Vec::new(),
+             start_sample: 0,
+         })
+@@ -242,13 +259,88 @@ impl<'a> StreamingDetector<'a> {
+         ready && self.pending[n - FRAME..].iter().map(|x| x * x).sum::<f32>() < FRAME as f32 * 1e-5
+     }
+ 
++    // A short reply can end before the first normal probe. A 48 ms
++    // digital gap or a sustained drop in level can mark its boundary.
++    fn short_boundary(&self) -> Option<&'static str> {
++        let Phase::Onset(start) = self.phase else {
++            return None;
++        };
++        let n = self.pending.len();
++        let end = n.saturating_sub(self.quiet);
++        if self.quiet == 0 || end < start + MIN_EVIDENCE || end > start + WINDOW {
++            return None;
++        }
++        // A quiet consonant or a low noise floor can cross -80 dBFS.
++        // Only a run of exact zeros signals a digitally separated turn.
++        let edge = n - FRAME * 3 / 2;
++        let digital = self.silent >= FRAME
++            && self.pending[edge..].iter().all(|&v| v == 0.)
++            && self.pending[edge - FRAME..edge].iter().any(|&v| v != 0.);
++        // At the very start a brief hesitation can belong to a longer
++        // sentence. Until its language is known, require a digital gap or
++        // let the regular detector wait for more words.
++        let pause = self.active.is_some() && self.quiet == RESET_VAD && self.silent == 0 && {
++            let power = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32;
++            power(&self.pending[n - 2 * FRAME..]) < 0.02 * power(&self.pending[start..end])
++        };
++        if digital || pause {
++            self.short_language(start, end, digital || self.previous_short)
++        } else {
++            None
++        }
++    }
++
++    fn short_language(&self, start: usize, end: usize, distinct: bool) -> Option<&'static str> {
++        if end > start + WINDOW {
++            return None;
++        }
++        let input = &self.pending[start..(end + FRAME).min(self.pending.len())];
++        let peak = input.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
++        if peak < 0.0005 {
++            return None;
++        }
++        // Keep 20 ms around the audible part. TinyLID is sensitive to the
++        // amount of leading quiet on one-word inputs. Symmetric context is
++        // for language identification only. The decoder receives the exact PCM.
++        const EDGE: usize = crate::SAMPLE_RATE as usize / 50;
++        let audible = |x: &f32| x.abs() >= peak * 0.02;
++        let a = input.iter().position(audible)?.saturating_sub(EDGE);
++        let b = (input.iter().rposition(audible)? + 1 + EDGE).min(input.len());
++        if !(MIN_EVIDENCE..=SHORT_LIMIT).contains(&(b - a)) {
++            return None;
++        }
++        const CONTEXT: usize = 12 * FRAME;
++        let mut window = vec![0.; b - a + 2 * CONTEXT];
++        window[CONTEXT..CONTEXT + b - a].copy_from_slice(&input[a..b]);
++        // Transferring weight from related languages can overwhelm a single
++        // word. Use the two original probabilities for this decision.
++        let score = self.pair(&self.models.language_probabilities(&self.lid, &window));
++        score
++            .accept_short(self.active, distinct)
++            .then_some(score.language)
++    }
++
++    // Give the first word a chance at 640 ms. Both the unmodified
++    // distribution and the one including related languages must agree.
++    fn early_language(&self, audio: &[f32]) -> Option<&'static str> {
++        let raw = self.models.language_probabilities(&self.lid, audio);
++        let direct = self.pair(&raw);
++        if !direct.strong(0.35, 0.99) {
++            return None;
++        }
++        let grouped = self.pair(&self.lid.restrict(&raw, &LANGUAGES));
++        (direct.language == grouped.language && grouped.strong(0.35, 0.95))
++            .then_some(direct.language)
++    }
++
+     fn advance(&mut self, emit: &mut Emit<'_>) -> Result<()> {
+         let n = self.pending.len();
+         let voice = self.hear_frame();
+         let pause = self.quiet >= FIRST_PAUSE
+             || (matches!(self.phase, Phase::Speech) && self.quiet >= PAUSE)
+             || self.turn_pause();
+-        let early = !pause && self.digital_boundary();
++        let short = if pause { None } else { self.short_boundary() };
++        let early = short.is_some() || (!pause && self.digital_boundary());
+         match self.phase {
+             Phase::Quiet if voice => self.phase = Phase::Onset(n.saturating_sub(PAD)),
+             Phase::Quiet => {
+@@ -260,13 +352,18 @@ impl<'a> StreamingDetector<'a> {
+                     STEP
+                 };
+                 if n >= PAD + lead {
++                    self.previous_short = false;
+                     self.send(n - PAD, self.current(), emit)?;
+                 }
+             }
+             _ if pause || early => {
++                self.previous_short = short.is_some();
++                if let Some(language) = short {
++                    self.active = Some(language);
++                }
+                 let keep = (self.quiet / (2 * FRAME) * FRAME).min(PAD);
+                 if early {
+-                    // digital_boundary already checked this window.
++                    // The detected boundary already established its language.
+                     self.send(n.saturating_sub(keep), self.current(), emit)?;
+                 } else {
+                     self.resolve(keep, emit)?;
+@@ -279,7 +376,12 @@ impl<'a> StreamingDetector<'a> {
+             }
+             Phase::Onset(start) => {
+                 let frames = (n - start) / FRAME;
+-                if ONSET_PROBES.contains(&frames) {
++                if self.active.is_none() && frames == FIRST_LOOK && self.quiet == 0 {
++                    let Some(lang) = self.early_language(&self.pending[start..]) else {
++                        return Ok(());
++                    };
++                    self.active = Some(lang);
++                } else if ONSET_PROBES.contains(&frames) {
+                     let score = self.score(&self.pending[start..]);
+                     if score.accept_onset(frames, self.active, self.changing) {
+                         self.active = Some(score.language);
+@@ -288,10 +390,13 @@ impl<'a> StreamingDetector<'a> {
+                             && score.strong(0.20, 0.80);
+                         return Ok(());
+                     }
+-                    self.changing = false;
+-                    self.send(n, self.current(), emit)?;
+-                    self.phase = Phase::Speech;
++                } else {
++                    return Ok(());
+                 }
++                self.changing = false;
++                self.previous_short = false;
++                self.send(n, self.current(), emit)?;
++                self.phase = Phase::Speech;
+             }
+             Phase::Speech => self.monitor(emit)?,
+             Phase::Ended => unreachable!(),
+@@ -353,6 +458,11 @@ impl<'a> StreamingDetector<'a> {
+         let end = self.pending.len().saturating_sub(self.quiet);
+         match self.phase {
+             Phase::Onset(start) if end >= start + MIN_EVIDENCE => {
++                let distinct = self.previous_short || (keep == 0 && self.active.is_none());
++                if let Some(lang) = self.short_language(start, end, distinct) {
++                    self.active = Some(lang);
++                    return self.send(n, lang, emit);
++                }
+                 let duration = end - start;
+                 let score = self.score(&self.pending[start..end]);
+                 if score.enough(duration / FRAME)
+@@ -392,7 +502,10 @@ impl<'a> StreamingDetector<'a> {
+ 
+     fn score(&self, audio: &[f32]) -> Score {
+         let raw = self.models.language_probabilities(&self.lid, audio);
+-        let probabilities = self.lid.restrict(&raw, &LANGUAGES);
++        self.pair(&self.lid.restrict(&raw, &LANGUAGES))
++    }
++
++    fn pair(&self, probabilities: &[f32]) -> Score {
+         let [a, b] = self.indices.map(|i| probabilities[i]);
+         let probability = a.max(b);
+         Score {
+@@ -536,6 +649,44 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ambiguous_short_reply_cannot_change_a_long_monologue() {
++        let uncertain = Score {
++            language: "en",
++            probability: 0.08,
++            share: 0.76,
++        };
++        assert!(!uncertain.accept_short(None, true));
++        let clear = Score {
++            language: "en",
++            probability: 0.12,
++            share: 0.98,
++        };
++        assert!(clear.accept_short(None, true));
++        assert!(clear.accept_short(Some("ru"), true));
++        assert!(!clear.accept_short(Some("ru"), false));
++
++        let continuation = Score {
++            language: "en",
++            probability: 0.31,
++            share: 0.995,
++        };
++        assert!(!continuation.accept_short(Some("ru"), false));
++        assert!(continuation.accept_short(Some("en"), false));
++    }
++
++    #[test]
++    fn early_confidence_only_relaxes_the_initial_vote() {
++        let strong = Score {
++            language: "en",
++            probability: 0.70,
++            share: 0.9995,
++        };
++        assert!(strong.accept_onset(ONSET_PROBES[0], None, false));
++        assert!(!strong.accept_onset(ONSET_PROBES[0], Some("ru"), false));
++        assert!(!strong.accept_onset(ONSET_PROBES[0], Some("en"), false));
++    }
++
+     #[test]
+     fn first_vote_following_a_pause_cannot_reuse_a_weak_previous_language() {
+         let previous = Score {
+diff --git a/Shared/src/lib.rs b/Shared/src/lib.rs
+index 305fbf7..b2e51ba 100644
+--- a/Shared/src/lib.rs
++++ b/Shared/src/lib.rs
+@@ -156,6 +156,28 @@ mod tests {
+         assert_eq!(t.committed, "Пять.");
+     }
+ 
++    #[test]
++    fn an_empty_partial_retracts_only_uncommitted_words() {
++        let mut transcript = Transcript::default();
++        let empty = || Event::Partial {
++            open: vec![],
++            tail: vec![],
++        };
++        assert_eq!(
++            transcript
++                .apply(vec![Event::Partial {
++                    open: vec![],
++                    tail: vec![word("Yes", 0.)],
++                }])
++                .as_deref(),
++            Some("Yes")
++        );
++        assert!(transcript.apply(vec![]).is_none());
++        assert_eq!(transcript.apply(vec![empty()]).as_deref(), Some(""));
++        transcript.apply(vec![Event::Commit(vec![word("Да.", 1.)])]);
++        assert_eq!(transcript.apply(vec![empty()]).as_deref(), Some("Да."));
++    }
++
+     #[test]
+     fn partial_after_a_pause_keeps_the_committed_prefix() {
+         let mut t = Transcript::default();
 diff --git a/Shared/src/studio/archive.rs b/Shared/src/studio/archive.rs
 index 6b7266e..c47ef66 100644
 --- a/Shared/src/studio/archive.rs
@@ -566,8 +937,24 @@ index febdeb0..ccb0121 100644
 +        }
 +    }
 +}
+diff --git a/Vendor/tinyasr/src/file.rs b/Vendor/tinyasr/src/file.rs
+index e676d49..0cc8597 100644
+--- a/Vendor/tinyasr/src/file.rs
++++ b/Vendor/tinyasr/src/file.rs
+@@ -358,6 +358,11 @@ impl Transcription<'_> {
+                     aligned(self.m.asr.full(&x, self.lang, self.beam, false, cg), &map)
+                 }
+             };
++            if ws.is_empty() && self.ctx == 0 {
++                let recovered = crate::session::retry_short(self.audio_slice(a, b), self.vf_slice(a, b), a as i64,
++                    |padded| self.m.asr.full(padded, self.lang, self.beam, false, cg));
++                ws = words(&self.m.asr.pieces, &recovered, 0.0);
++            }
+             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
+                 heard_until(w, t);
+             }
 diff --git a/Vendor/tinyasr/src/model.rs b/Vendor/tinyasr/src/model.rs
-index 984b800..9ccb0da 100644
+index 984b800..103e615 100644
 --- a/Vendor/tinyasr/src/model.rs
 +++ b/Vendor/tinyasr/src/model.rs
 @@ -1324,6 +1324,9 @@ struct DecConv2 {
@@ -580,7 +967,27 @@ index 984b800..9ccb0da 100644
      head: Option<Head>,
      embed: Option<Embed>,
      stacks: Vec<Stack>,
-@@ -1767,6 +1770,7 @@ impl Model {
+@@ -1359,6 +1362,7 @@ pub struct Model {
+ pub struct LangInfo {
+     pub code: String,
+     /// `code` NUL-terminated (the C API hands it out).
++    #[cfg(feature = "c-api")]
+     pub code0: String,
+     /// The full stop a sentence gets when the model wrote none.
+     pub full_stop: char,
+@@ -1387,7 +1391,10 @@ pub enum Units {
+ 
+ impl LangInfo {
+     pub(crate) fn new(code: &str) -> LangInfo {
+-        LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
++        LangInfo { code: code.into(),
++                   #[cfg(feature = "c-api")]
++                   code0: crate::compat::cat2(code, "\0"),
++                   full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
+                    ends: String::new(), trim: String::new() }
+     }
+ }
+@@ -1767,6 +1774,7 @@ impl Model {
          let head = Head::load(&mut w, enc_dim, dec_dim)?;
          let (vad_on, vad_off) = vad_thresholds(&w.text)?;
          Ok(Model {
@@ -588,7 +995,7 @@ index 984b800..9ccb0da 100644
              head,
              embed,
              stacks,
-@@ -2421,7 +2425,7 @@ impl Model {
+@@ -2421,7 +2429,7 @@ impl Model {
          if t < 16 {
              return None;
          }
@@ -597,7 +1004,7 @@ index 984b800..9ccb0da 100644
          Some(self.encode_full(&feats, t, lang))
      }
  
-@@ -2532,7 +2536,6 @@ impl Decoding {
+@@ -2532,7 +2540,6 @@ impl Decoding {
  pub struct Stream<'m> {
      m: &'m Model,
      lang: usize,
@@ -605,7 +1012,7 @@ index 984b800..9ccb0da 100644
      audio: Vec<f32>, // samples from `audio0` on (what the next feature frames read)
      audio0: usize,
      feats: Vec<f32>, // feature frames from `feat0` on (what the next chunks read)
-@@ -2543,7 +2546,6 @@ pub struct Stream<'m> {
+@@ -2543,7 +2550,6 @@ pub struct Stream<'m> {
      states: Vec<Vec<LayerState>>,
      processed: usize, // 50 Hz frames through the encoder
      dec: Decoding,
@@ -613,7 +1020,7 @@ index 984b800..9ccb0da 100644
      /// Encoder output of every chunk so far (frames x 512), kept when `keep_enc` is set (tests).
      pub keep_enc: bool,
      pub enc: Vec<f32>,
-@@ -2573,7 +2575,6 @@ impl<'m> Stream<'m> {
+@@ -2573,7 +2579,6 @@ impl<'m> Stream<'m> {
          Stream {
              m,
              lang,
@@ -621,7 +1028,7 @@ index 984b800..9ccb0da 100644
              audio: Vec::new(),
              audio0: 0,
              feats: Vec::new(),
-@@ -2584,7 +2585,6 @@ impl<'m> Stream<'m> {
+@@ -2584,7 +2589,6 @@ impl<'m> Stream<'m> {
              states,
              processed: 0,
              dec: Decoding::new(m, lang),
@@ -629,7 +1036,7 @@ index 984b800..9ccb0da 100644
              keep_enc: false,
              enc: Vec::new(),
              zap_feats: Vec::new(),
-@@ -2599,9 +2599,11 @@ impl<'m> Stream<'m> {
+@@ -2599,9 +2603,11 @@ impl<'m> Stream<'m> {
      pub fn accept(&mut self, x: &[f32]) -> Vec<Token> {
          self.audio.extend_from_slice(x);
          let n = self.audio0 + self.audio.len();
@@ -643,7 +1050,7 @@ index 984b800..9ccb0da 100644
              self.feats.extend_from_slice(&f);
              self.nfeat = ready;
          }
-@@ -2627,15 +2629,6 @@ impl<'m> Stream<'m> {
+@@ -2627,15 +2633,6 @@ impl<'m> Stream<'m> {
          out
      }
  
@@ -660,7 +1067,7 @@ index 984b800..9ccb0da 100644
          let m = self.m;
          let win = self.window();
 diff --git a/Vendor/tinyasr/src/session.rs b/Vendor/tinyasr/src/session.rs
-index 9606f57..624695d 100644
+index 9606f57..4572eba 100644
 --- a/Vendor/tinyasr/src/session.rs
 +++ b/Vendor/tinyasr/src/session.rs
 @@ -45,6 +45,14 @@ pub(crate) const CAP: i64 = 20 * SR;
@@ -758,7 +1165,20 @@ index 9606f57..624695d 100644
          let prev = core::mem::take(&mut self.open);
          // the left context's own words are dropped
          let o0 = self.open0 as f64 / SR as f64 - 0.02;
-@@ -477,8 +502,10 @@ impl<'m> Session<'m> {
+@@ -398,6 +423,12 @@ impl<'m> Session<'m> {
+             keep.extend(open);
+             open = keep;
+         }
++        if final_pass && open.is_empty() && self.ctx_len == 0 {
++            let (fr, v) = self.frames(a, b);
++            let recovered = retry_short(fr, v, a, |padded|
++                self.m.asr.full(padded, self.lang, beam, true, self.ctx_graph.as_ref()));
++            open = words(&self.m.asr.pieces, &recovered, 0.0);
++        }
+         if wrote {
+             self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
+         }
+@@ -477,8 +508,10 @@ impl<'m> Session<'m> {
          let o0 = self.open0 as f64 / SR as f64;
          let after = self.open.last().map_or(o0, |w| w.te + 0.04);
          let lim = p0 as f64 / SR as f64 + 0.5;
@@ -771,7 +1191,7 @@ index 9606f57..624695d 100644
          self.spoke = false;
          self.unfinished = false;
          self.turn0 = self.pos;
-@@ -507,9 +534,19 @@ impl<'m> Session<'m> {
+@@ -507,9 +540,19 @@ impl<'m> Session<'m> {
          }
          let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
          let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
@@ -794,7 +1214,7 @@ index 9606f57..624695d 100644
          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
          if let Some(last) = self.open.last_mut() {
              last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
-@@ -518,6 +555,8 @@ impl<'m> Session<'m> {
+@@ -518,6 +561,8 @@ impl<'m> Session<'m> {
  
      /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
      fn frame(&mut self, fr: &[f32]) {
@@ -803,7 +1223,7 @@ index 9606f57..624695d 100644
          let mut f = vec![0.0; FR as usize];
          f[..fr.len()].copy_from_slice(fr);
          self.aud.extend_from_slice(&f);
-@@ -562,6 +601,7 @@ impl<'m> Session<'m> {
+@@ -562,6 +607,7 @@ impl<'m> Session<'m> {
              if head && !self.opt.low_cpu && q == 6 {
                  let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
                  if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
@@ -811,7 +1231,7 @@ index 9606f57..624695d 100644
                      self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                      if p > 0.5 {
                          self.eou = true;
-@@ -585,6 +625,7 @@ impl<'m> Session<'m> {
+@@ -585,6 +631,7 @@ impl<'m> Session<'m> {
                              };
                              self.gap += 3.0 * secs * SR as f64;
                          }
@@ -819,7 +1239,41 @@ index 9606f57..624695d 100644
                          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                          end = p > 0.5;
                          self.unfinished = !end;
-@@ -672,6 +713,26 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
+@@ -622,6 +669,33 @@ impl<'m> Session<'m> {
+     }
+ }
+ 
++// TinyASR may emit no words for a short, clearly voiced reply at one
++// frame alignment. Retry an empty final pass once with 160 ms before
++// and 120 ms after, instead of a long trailing pause. The recorded audio,
++// word positions and the start of the next turn keep the original clock.
++pub(crate) fn retry_short(
++    audio: &[f32], voice: &[bool], first: i64, decode: impl FnOnce(&[f32]) -> Vec<Token>,
++) -> Vec<Token> {
++    const PREFIX: usize = 4;
++    const SUFFIX: usize = 3;
++    const MIN_VOICE: usize = 8;
++    let frames = audio.len() / FR as usize;
++    let voice = &voice[..voice.len().min(frames)];
++    if !(MIN_VOICE..=50).contains(&frames) || !voice.windows(MIN_VOICE).any(|w| w.iter().all(|&v| v)) {
++        return Vec::new();
++    }
++    let mut input = Vec::with_capacity((PREFIX + SUFFIX) * FR as usize + audio.len());
++    input.resize(PREFIX * FR as usize, 0.);
++    input.extend_from_slice(audio);
++    input.resize(input.len() + SUFFIX * FR as usize, 0.);
++    let mut tokens = decode(&input);
++    for token in &mut tokens {
++        let frame = token.frame.saturating_sub(PREFIX as u32).min((frames - 1) as u32);
++        token.frame = first.saturating_add(i64::from(frame)).clamp(0, i64::from(u32::MAX)) as u32;
++    }
++    tokens
++}
++
+ /// What a full pass sees of frames starting at frame `a`: silence before the first speech cut to 1 s, pauses over
+ /// 1.6 s to 0.8 + 0.8 s (Silero can mark speech ~0.5 s late; ~2 s of leading silence made the model write nothing for a
+ /// whole sentence), and 0.8 s of silence after. Returns the audio and the original frame of each kept frame.
+@@ -672,6 +746,26 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
      best
  }
  
@@ -846,10 +1300,43 @@ index 9606f57..624695d 100644
  /// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
  /// style has no mark at the end of a message (and no "...").
  pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
-@@ -690,6 +751,28 @@ mod tests {
+@@ -690,6 +784,61 @@ mod tests {
      use super::*;
      use crate::model::LangInfo;
  
++    #[test]
++    fn short_recovery_requires_continuous_voice_and_a_bounded_window() {
++        let check = |frames: usize, voice: &[bool]| {
++            let samples = vec![0.0; frames * FR as usize];
++            let skipped = retry_short(&samples, voice, 0, |_| panic!("unexpected second pass"));
++            assert!(skipped.is_empty());
++        };
++        check(0, &[]);
++        check(7, &[true; 8]);
++        check(51, &[true; 51]);
++        check(48, &[]);
++        check(24, &[false; 24]);
++        let mut split = [true; 15];
++        split[7] = false;
++        check(15, &split);
++    }
++
++    #[test]
++    fn short_recovery_maps_padded_frames_back_to_the_original_audio() {
++        let frame = FR as usize;
++        let samples = vec![0.75; 12 * frame];
++        let voice = [true; 8]; // some trailing flags may not have arrived yet
++        let tokens = retry_short(&samples, &voice, 81, |pcm| {
++            assert_eq!(pcm.len(), (4 + 12 + 3) * frame);
++            assert!(pcm[..4 * frame].iter().all(|&s| s == 0.));
++            assert_eq!(&pcm[4 * frame..16 * frame], samples.as_slice());
++            assert!(pcm[16 * frame..].iter().all(|&s| s == 0.));
++            [1, 4, 9, 15, 18].map(|frame| Token { id: 22, frame, logp: -0.25 }).to_vec()
++        });
++        assert_eq!(tokens.iter().map(|t| t.frame).collect::<Vec<_>>(), [81, 81, 86, 92, 92]);
++        assert!(tokens.iter().all(|t| t.id == 22 && t.logp == -0.25));
++    }
++
 +    #[test]
 +    fn a_late_copy_from_the_stream_is_not_an_extra_spoken_word() {
 +        let word = |s: &str, t| W { w: s.into(), t, tw: t, te: t, ..W::default() };
