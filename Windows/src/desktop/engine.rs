@@ -9,7 +9,7 @@ use crate::recognition;
 use std::{
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread,
@@ -60,10 +60,49 @@ impl Cancel {
     }
 }
 
+// RegisterHotKey does not deliver a key-up. Both existing observers (the
+// capture worker and the active HUD tick) can see it, even if one stalls.
+// Latch the first release so another press can never reopen this gesture.
+struct Hold {
+    started: Instant,
+    last_down_ns: AtomicU64,
+    released: OnceLock<Instant>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_down_ns: AtomicU64::new(0),
+            released: OnceLock::new(),
+        }
+    }
+
+    fn observe(&self, down: bool, now: Instant) -> Option<Instant> {
+        if let Some(&end) = self.released.get() {
+            return Some(end);
+        }
+        if down {
+            let ns = now.saturating_duration_since(self.started).as_nanos() as u64;
+            self.last_down_ns.fetch_max(ns, Ordering::Relaxed);
+            return self.released.get().copied();
+        }
+        // If neither observer ran for several polls, the return time of
+        // a blocked driver isn't evidence that the key was still held.
+        let last = self.started + Duration::from_nanos(self.last_down_ns.load(Ordering::Relaxed));
+        let end = if now.saturating_duration_since(last) > Duration::from_millis(50) {
+            last
+        } else {
+            now
+        };
+        Some(*self.released.get_or_init(|| end))
+    }
+}
+
 pub struct Recording {
     events: Receiver<Event>,
     pub(super) cancelled: Arc<Cancel>,
-    released: Arc<AtomicBool>,
+    hold: Arc<Hold>,
     watch: Arc<Watch>,
 }
 
@@ -71,7 +110,11 @@ impl Recording {
     // Another non-repeating hotkey is also proof of key-up, even if the
     // capture thread was inside a slow device call when the key went up.
     pub fn release(&self) {
-        self.released.store(true, Ordering::Release);
+        self.observe_key(false);
+    }
+
+    pub fn observe_key(&self, down: bool) {
+        self.hold.observe(down, Instant::now());
     }
 
     pub fn poll(&self) -> Option<Event> {
@@ -198,7 +241,7 @@ impl Engine {
         held: impl Fn() -> bool + Send + 'static,
     ) -> Result<Recording, StartError> {
         let lease = device.reserve().map_err(StartError::Audio)?;
-        let started = Instant::now();
+        let hold = Arc::new(Hold::new());
         let (reports, events) = mpsc::channel();
         // At most 80 batches of ~50 ms. Abort instead of dropping words on overload.
         let (tx, samples) = mpsc::sync_channel(80);
@@ -218,21 +261,19 @@ impl Engine {
                     "Wait for transcription to finish and press again.",
                 )),
             })?;
-        let released = Arc::new(AtomicBool::new(false));
         let watch = Arc::new(Watch::new());
         let recording = Recording {
             events,
-            released: released.clone(),
+            hold: hold.clone(),
             cancelled: cancelled.clone(),
             watch: watch.clone(),
         };
         thread::Builder::new()
             .name("dictation-capture".into())
             .spawn(move || {
-                let held = || !released.load(Ordering::Acquire) && held();
                 let result = record(
                     &device,
-                    started,
+                    &hold,
                     held,
                     &cancelled.requested,
                     &tx,
@@ -268,7 +309,7 @@ impl Engine {
 
 fn record(
     device: &DictationMic,
-    started: Instant,
+    hold: &Hold,
     held: impl Fn() -> bool,
     cancelled: &AtomicBool,
     samples: &SyncSender<Vec<f32>>,
@@ -288,7 +329,13 @@ fn record(
         )
     }
     let key_down = held;
-    let held = || key_down() && watch.opening();
+    let cutoff = || {
+        hold.released
+            .get()
+            .copied()
+            .or_else(|| hold.observe(key_down(), Instant::now()))
+    };
+    let held = || cutoff().is_none() && watch.opening();
     let Some(mut capture) = Capture::open(device, || !cancelled.load(Ordering::Acquire) && held())
         .map_err(|error| {
             if error.code() == windows::Win32::Foundation::E_CHANGED_STATE {
@@ -314,25 +361,32 @@ fn record(
         )
     });
     loop {
-        // A native move/resize loop or a slow accessibility provider must
-        // never keep the mic open after key-up. No UI timer is needed here.
+        // Stop independently of the HUD, e.g. during native move/resize.
         if cancelled.load(Ordering::Acquire) {
             return Ok(Duration::ZERO);
         }
-        let released = (!key_down()).then(|| started.elapsed());
+        let released = cutoff().map(|end| end.saturating_duration_since(hold.started));
         let finish = released.is_some();
         if let Some(elapsed) = released {
             if elapsed >= MIN_HOLD {
                 let _ = ui.send(Event::Released(elapsed));
             }
             capture.stop().map_err(|_| device_error())?;
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(Duration::ZERO);
+            }
+            watch.progress()?;
         }
         if let Some((mixer, input)) = &mut stereo {
             input.clear();
-            capture.read(input).map_err(|_| device_error())?;
+            capture
+                .read_with_cutoff(input, &cutoff)
+                .map_err(|_| device_error())?;
             mixer.push(input, finish, &mut pcm);
         } else {
-            capture.read(&mut pcm).map_err(|_| device_error())?;
+            capture
+                .read_with_cutoff(&mut pcm, &cutoff)
+                .map_err(|_| device_error())?;
         }
         watch.progress()?;
         if pcm.len() >= 800 || (finish && !pcm.is_empty()) {
@@ -343,11 +397,20 @@ fn record(
                 .map_err(|_| busy_error())?;
             last = Instant::now();
         }
-        if last.elapsed() > Duration::from_secs(2) {
-            return Err(device_error());
-        }
         if let Some(elapsed) = released {
             return Ok(elapsed);
+        }
+        if hold.released.get().is_some() {
+            // A release inside GetBuffer still needs Stop + stereo flush.
+            continue;
+        }
+        if last.elapsed() > Duration::from_secs(2) {
+            // A stalled GetNextPacketSize can return zero, bypassing
+            // the packet callback. Flush a released phrase in that case.
+            if cutoff().is_some() {
+                continue;
+            }
+            return Err(device_error());
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -358,13 +421,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_up_during_a_driver_stall_is_latched_across_a_fresh_press() {
+        let hold = Hold::new();
+        let last = hold.started + Duration::from_secs(1);
+        let release = last + Duration::from_millis(20);
+        assert_eq!(hold.observe(true, last), None);
+        assert_eq!(hold.observe(false, release), Some(release));
+        assert_eq!(
+            hold.observe(true, last + Duration::from_secs(3)),
+            Some(release)
+        );
+        assert_eq!(
+            hold.observe(false, last + Duration::from_secs(4)),
+            Some(release)
+        );
+    }
+
+    #[test]
+    fn if_both_key_observers_stall_use_the_last_confirmed_hold() {
+        let hold = Hold::new();
+        let last = hold.started + Duration::from_secs(2);
+        assert_eq!(hold.observe(true, last), None);
+        assert_eq!(hold.observe(true, last - Duration::from_millis(10)), None);
+        assert_eq!(
+            hold.observe(false, last + Duration::from_secs(1)),
+            Some(last)
+        );
+    }
+
+    #[test]
     fn key_up_before_capture_does_not_open_the_device() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let (reports, events) = mpsc::channel();
         let cancelled = AtomicBool::new(false);
         let elapsed = record(
             &DictationMic::Selected("nonexistent".into()),
-            Instant::now(),
+            &Hold::new(),
             || false,
             &cancelled,
             &tx,
@@ -439,15 +531,15 @@ mod tests {
         let samples = Arc::new(samples);
         let cancelled = Arc::new(Cancel::new(&samples));
         let (old_tx, events) = mpsc::channel();
-        let released = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(Hold::new());
         let old = Recording {
             events,
             cancelled: cancelled.clone(),
-            released: released.clone(),
+            hold: hold.clone(),
             watch: Arc::new(Watch::new()),
         };
         old.release();
-        assert!(released.load(Ordering::Acquire));
+        assert!(hold.released.get().is_some());
         assert!(!cancelled.requested.load(Ordering::Acquire));
         let (_new_tx, other) = mpsc::channel::<Event>();
         drop(old);

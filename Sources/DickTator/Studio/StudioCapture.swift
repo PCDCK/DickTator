@@ -74,10 +74,18 @@ final class StudioPipe: @unchecked Sendable {
   }
   func attach(_ session: StudioSession) {
     queue.sync {
+      // A registered pipe may already have been sealed when attach returns.
+      // Enabling it belongs to the same critical section as the stop boundary.
+      if let link = session.inputLink, !link.connect(self) { return }
       self.session = session
       _ = session.feed(index, rate: rate, channels: channels, pcm: samples, count: 0)
-      fifo_enable(ring, true)
+      if session.inputLink == nil { enable() }
     }
+  }
+  fileprivate func enable() { fifo_enable(ring, true) }
+  fileprivate func seal() {
+    fifo_enable(ring, false)
+    signal.cancel()
   }
   func push(_ audio: UnsafePointer<AudioBufferList>, frames: UInt32, hostTime: UInt64 = 0) {
     fifo_push_at(ring, audio, frames, hostTime)
@@ -88,7 +96,7 @@ final class StudioPipe: @unchecked Sendable {
     signal.add(data: 1)
   }
   func finish() {
-    signal.cancel()
+    seal()
     queue.sync {
       drain()
       session = nil
@@ -177,7 +185,10 @@ private final class StudioMicrophone: StudioInput {
   func attach(_ session: StudioSession) {
     observer = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange, object: device, queue: nil
-    ) { [weak session] _ in session?.fail(StudioCaptureIssue.changed.rawValue) }
+    ) { [weak session] _ in
+      if let link = session?.inputLink { link.changed() }
+      else { session?.fail(StudioCaptureIssue.changed.rawValue) }
+    }
     pipe.attach(session)
   }
 
@@ -368,16 +379,29 @@ final class StudioDeviceReservations {
 
 // Each capture creates and tears down its inputs on its own device queue.
 final class StudioCapture {
+  // A completed StudioSession can outlive its capture. A late device callback
+  // must neither reopen a pipe nor replace a successful stop with an error.
+  struct InputLink {
+    weak var owner: StudioCapture?
+    fileprivate func connect(_ pipe: StudioPipe) -> Bool { owner?.connect(pipe) ?? false }
+    func changed() { owner?.stop(error: StudioCaptureIssue.changed.rawValue) }
+  }
+
   private static let devices = StudioDeviceReservations.shared
   static func checkAvailable(_ sources: [StudioSource]) throws { try devices.check(sources) }
 
   typealias MakeInput = (StudioSource, Int) throws -> StudioInput
   private let makeInput: MakeInput
   private let queue = DispatchQueue(label: "DickTator.studio.devices", qos: .userInitiated)
+  private let finalization = DispatchQueue(label: "DickTator.studio.finish", qos: .userInitiated)
   private var inputs: [StudioInput] = []
   private var monitor: DispatchSourceTimer?
-  private var session: StudioSession?
+  // The lock protects the startup/stop boundary only. It is never held for
+  // driver calls, PCM delivery, Rust work or waiting for another queue.
   private let cancelled = NSLock()
+  private var session: StudioSession?
+  private var startReply: (() -> Void)?
+  private var pipes: [StudioPipe] = []
   private var stopping = false
   private var preparing = true
 
@@ -431,6 +455,22 @@ final class StudioCapture {
     }
   }
 
+  private func connect(_ pipe: StudioPipe) -> Bool {
+    cancelled.withLock {
+      guard !stopping else { return false }
+      pipes.append(pipe)
+      pipe.enable()
+      return true
+    }
+  }
+
+  // Called under cancelled. Either the last attach or a concurrent Stop
+  // returns the session to the UI, so a late attachment cannot strand a job.
+  private func takeStartReply() -> (() -> Void)? {
+    defer { startReply = nil }
+    return startReply
+  }
+
   func start(
     config: StudioConfig, sources: [StudioSource], resources: URL, deadline: DispatchTime? = nil,
     completion: @escaping (Result<StudioSession, Error>) -> Void
@@ -455,36 +495,75 @@ final class StudioCapture {
           try input.activate()
         }
         try checkPreparation(deadline, commit: true)
-        let session = try StudioSession(config, resources: resources)
-        self.session = session
-        for input in inputs { input.attach(session) }
+        let session = try StudioSession(config, resources: resources, capture: inputs.isEmpty ? nil : self)
+        let active = cancelled.withLock {
+          guard !stopping else { return false }
+          self.session = session
+          startReply = { completion(.success(session)) }
+          return true
+        }
+        guard active else {
+          session.stop()
+          DispatchQueue.main.async { completion(.success(session)) }
+          return
+        }
         if !inputs.isEmpty {
+          for input in inputs {
+            if cancelled.withLock({ stopping }) { return }
+            input.attach(session)
+          }
+          if cancelled.withLock({ stopping }) { return }
           let timer = DispatchSource.makeTimerSource(queue: queue)
           timer.schedule(deadline: .now() + 2, repeating: 1)
           timer.setEventHandler { [weak self] in
             guard let self else { return }
-            do { for input in self.inputs { try input.check() } }
-            catch { self.finish(StudioCaptureIssue.reason(error)) }
+            do {
+              for input in self.inputs {
+                if self.cancelled.withLock({ self.stopping }) { return }
+                try input.check()
+              }
+            }
+            catch { self.stop(error: StudioCaptureIssue.reason(error)) }
           }
           monitor = timer
           timer.activate()
         }
-        DispatchQueue.main.async { completion(.success(session)) }
+        if let reply = cancelled.withLock({ takeStartReply() }) {
+          DispatchQueue.main.async { reply() }
+        }
       } catch {
-        finish(nil)
         DispatchQueue.main.async { completion(.failure(error)) }
+        releaseInputs()
       }
     }
   }
 
-  func stop(completion: @escaping () -> Void = {}) {
-    cancelled.withLock { stopping = true }
-    queue.async { [self] in
-      finish(nil)
-      DispatchQueue.main.async { completion() }
+  // Seal every producer before returning to the user. A hung check() or
+  // device.stop() must never delay draining accepted audio and ending Rust
+  // input. Repeated completions queue behind that same drain, not the driver.
+  func stop(error: String? = nil, completion: (() -> Void)? = nil) {
+    let release = cancelled.withLock {
+      let first = !stopping
+      stopping = true
+      if let session {
+        self.session = nil
+        let reply = takeStartReply()
+        let pending = pipes
+        pipes.removeAll()
+        for pipe in pending { pipe.seal() }
+        finalization.async {
+          for pipe in pending { pipe.finish() }
+          if let error { session.fail(error) } else { session.stop() }
+          if let reply { DispatchQueue.main.async { reply() } }
+        }
+      }
+      if let completion { finalization.async { DispatchQueue.main.async { completion() } } }
+      return first
     }
+    if release { queue.async { [self] in releaseInputs() } }
   }
-  private func finish(_ error: String?) {
+
+  private func releaseInputs() {
     monitor?.cancel()
     monitor = nil
     for input in inputs.reversed() {
@@ -492,7 +571,5 @@ final class StudioCapture {
       Self.devices.releaseLast(for: self)
     }
     inputs.removeAll()
-    if let error { session?.fail(error) } else { session?.stop() }
-    session = nil
   }
 }

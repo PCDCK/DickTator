@@ -618,6 +618,67 @@ mod tests {
     }
 
     #[test]
+    fn a_split_commit_updates_only_its_own_track_and_keeps_real_replies() {
+        use super::super::{
+            Clock, Meter,
+            SpokenLanguage::{English, Russian},
+        };
+        let control = Control {
+            restore_waveform: std::sync::Once::new(),
+            state: Default::default(),
+            waveform: Default::default(),
+            media: Default::default(),
+            stop: Default::default(),
+            clock: std::sync::Mutex::new(Clock {
+                start: None,
+                end: None,
+                before: Duration::ZERO,
+                gains: Vec::new(),
+            }),
+        };
+        control.lock().view.meters = vec![Meter::default(); 2];
+        let mut a = Phrases::new(0, None);
+        let mut b = Phrases::new(1, None);
+        a.language = Some(Russian);
+        b.language = Some(Russian);
+        a.offset_ms = 5000;
+        let word = |text: &str, start: f32, end: f32| Word {
+            text: text.to_owned(),
+            start,
+            end,
+            join: false,
+        };
+        a.commit(
+            &control,
+            &[
+                word("The", 0.2, 0.4),
+                word("weather", 0.4, 0.9),
+                word("is", 0.9, 1.),
+                word("nice", 1., 1.2),
+            ],
+            2000,
+        )
+        .unwrap();
+        let tail = word("today.", 1.2, 1.6);
+        a.commit(&control, std::slice::from_ref(&tail), 2000)
+            .unwrap();
+        b.commit(&control, &[tail], 2000).unwrap();
+        {
+            let state = control.lock();
+            assert_eq!(state.cues[1].language, Some(English));
+            assert_eq!((state.cues[1].start, state.cues[1].end), (6000, 6400));
+            assert_eq!(state.cues[2].language, Some(Russian));
+            assert_eq!(state.view.meters[0].language, Some(English));
+            assert_eq!(state.view.meters[1].language, Some(Russian));
+        }
+        a.commit(&control, &[word("Да.", 1.6, 1.92)], 2000).unwrap();
+        let state = control.lock();
+        assert_eq!(state.cues[3].language, Some(Russian));
+        assert_eq!(state.cues[3].original, "Да.");
+        assert_eq!(state.view.meters[0].language, Some(Russian));
+    }
+
+    #[test]
     fn captions_prefer_pauses_and_do_not_leave_orphan_words() {
         let words: Vec<Word> =
             "I will send you a message once our train finally arrives at the next station."

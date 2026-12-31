@@ -309,6 +309,7 @@ impl State {
 
 struct Clock {
     start: Option<Instant>,
+    end: Option<Arc<OnceLock<Instant>>>,
     before: Duration,
     gains: Vec<Gain>,
 }
@@ -343,8 +344,16 @@ impl Gain {
 }
 
 impl Clock {
+    fn cutoff(&self) -> Option<Instant> {
+        self.end.as_ref()?.get().copied()
+    }
     fn duration(&self) -> Duration {
-        self.before + self.start.map_or(Duration::ZERO, |t| t.elapsed())
+        self.before
+            + self.start.map_or(Duration::ZERO, |start| {
+                self.cutoff()
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(start)
+            })
     }
     fn set_paused(&mut self, paused: bool) {
         self.before = self.duration();
@@ -436,6 +445,18 @@ impl Studio {
     /// before the first device started. This preserves the first frames while
     /// allowing all devices to start before any recording files are created.
     pub fn start_with_origin(config: Config, assets: Assets, origin: Instant) -> Result<Self> {
+        Self::start_with_input_clock(config, assets, origin, None)
+    }
+
+    /// Freeze the recording timeline at the user's stop request, independently
+    /// of device shutdown. The driver limits each packet to frames before
+    /// this same instant, drains those frames, then calls stop() as usual.
+    pub fn start_with_input_clock(
+        config: Config,
+        assets: Assets,
+        origin: Instant,
+        end: Option<Arc<OnceLock<Instant>>>,
+    ) -> Result<Self> {
         config.validate()?;
         if config.mode == Mode::File
             && let Some(file) = config.input.as_deref().filter(|p| is_project(p))
@@ -458,6 +479,7 @@ impl Studio {
             stop: AtomicBool::new(false),
             clock: Mutex::new(Clock {
                 start: Some(origin),
+                end,
                 before: Duration::ZERO,
                 gains: (0..config.tracks.len())
                     .map(|i| Gain {
@@ -554,7 +576,7 @@ impl Studio {
     /// never change the microphone, speaker or other application's volume.
     pub fn set_gain(&self, track: usize, percent: u16) -> bool {
         let mut clock = self.control.time();
-        if !self.mode.streams() || self.stopping() || percent > 200 {
+        if !self.mode.streams() || self.stopping() || clock.cutoff().is_some() || percent > 200 {
             return false;
         }
         let now = clock.duration();
@@ -600,6 +622,12 @@ impl Studio {
         let frames = samples.len() / channels;
         let elapsed = start.elapsed();
         let (skip, end, timed) = clock.placement(elapsed, age, rate, frames);
+        // When the last packet arrives late, the driver's clock can be a
+        // few frames ahead of ours. Do not extend the file to callback time.
+        let end = match clock.cutoff() {
+            Some(limit) => end.min(clock.before + limit.saturating_duration_since(start)),
+            None => end,
+        };
         if frames > 0 && skip == frames {
             return !self.stopping();
         }
@@ -629,7 +657,7 @@ impl Studio {
             return;
         }
         let mut clock = self.control.time();
-        if !self.stopping() {
+        if !self.stopping() && clock.cutoff().is_none() {
             clock.set_paused(paused);
         }
     }
@@ -823,11 +851,8 @@ mod tests {
         assert_eq!(matching_indices(&repeats, " "), [0, 1, 2]);
     }
 
-    #[test]
-    #[ignore = "requires the pinned speech models"]
-    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
-        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
-        let job = Studio::start(
+    fn recording(dir: &Path) -> (Config, Assets) {
+        (
             Config {
                 mode: Mode::Record,
                 tracks: vec![Track {
@@ -837,7 +862,7 @@ mod tests {
                 translate: false,
                 text: String::new(),
                 input: None,
-                output: Some(dir.clone()),
+                output: Some(dir.to_owned()),
                 audio_track: None,
                 fallback_language: None,
                 initial_gain: vec![],
@@ -847,7 +872,46 @@ mod tests {
                 translations: "unused".into(),
             },
         )
-        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn a_late_driver_drains_the_last_packet_without_extending_the_saved_wave() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let (config, assets) = recording(&dir);
+        let stop = Arc::new(OnceLock::new());
+        let at = Instant::now() - Duration::from_secs(1);
+        let origin = at - Duration::from_millis(100);
+        let job =
+            Studio::start_with_input_clock(config, assets, origin, Some(stop.clone())).unwrap();
+        stop.set(at).unwrap();
+        // The already-captured packet returns after Stop. Neither late controls
+        // nor device teardown may shift its time or extend the WAV with silence.
+        job.pause(true);
+        assert!(!job.set_gain(0, 0));
+        assert!(job.feed_timed(0, 48_000, 1, &[0.5; 4800], Some(origin.elapsed())));
+        job.stop();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !job.snapshot().done {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let view = job.snapshot();
+        assert_eq!(view.error, "");
+        assert_eq!(view.duration_ms, 100);
+        let path = view.folder.unwrap().join(export::wave_name(0, 1));
+        let wav = hound::WavReader::open(path).unwrap();
+        assert_eq!(wav.duration(), 4800);
+        assert!(wav.into_samples::<i16>().all(|s| s.unwrap() == 16_384));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let (config, assets) = recording(&dir);
+        let job = Studio::start(config, assets).unwrap();
         assert!(job.feed(0, 16000, 1, &[0.2; 8000]));
         assert!(job.feed(0, 44100, 1, &[0.2; 441]));
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -975,9 +1039,28 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_buffered_device_freezes_the_clock_before_it_returns() {
+        let stop = Arc::new(OnceLock::new());
+        let at = Instant::now() - Duration::from_secs(3);
+        let mut clock = Clock {
+            start: Some(at - Duration::from_millis(650)),
+            before: Duration::from_secs(2),
+            end: Some(stop.clone()),
+            gains: vec![],
+        };
+        assert!(clock.duration() >= Duration::from_millis(5650));
+        assert!(stop.set(at).is_ok());
+        assert_eq!(clock.duration(), Duration::from_millis(2650));
+        assert!(stop.set(Instant::now()).is_err());
+        clock.set_paused(true);
+        assert_eq!(clock.duration(), Duration::from_millis(2650));
+    }
+
+    #[test]
     fn resume_cuts_pre_boundary_samples_out_of_a_delayed_device_buffer() {
         let paused = Clock {
             start: None,
+            end: None,
             before: Duration::from_secs(8),
             gains: vec![],
         };

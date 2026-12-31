@@ -13,8 +13,7 @@ use dicktator_core::{
 };
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
@@ -27,7 +26,7 @@ pub struct Session {
     opening: Option<Receiver<Start>>,
     driver: Option<Arc<Watch>>,
     pub studio: Option<Arc<Studio>>,
-    pub stop: Arc<AtomicBool>,
+    pub stop: Arc<OnceLock<Instant>>,
 }
 
 fn failed_error() -> &'static str {
@@ -48,7 +47,7 @@ impl Session {
                 opening: Some(waiting),
                 driver: None,
                 studio: None,
-                stop: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(OnceLock::new()),
             },
             ready,
         )
@@ -67,7 +66,7 @@ impl Session {
             .name("studio-capture".into())
             .spawn(move || {
                 let setup = || {
-                    let wanted = || !quit.load(Ordering::Acquire);
+                    let wanted = || quit.get().is_none();
                     let assets = while_requested(&wanted, recognition::assets)?
                         .ok_or_else(cancelled_error)?;
                     if sources.is_empty() {
@@ -110,20 +109,21 @@ impl Session {
                         },
                         |client| client.start().map_err(|_| lost_error()),
                     )?;
-                    // After the last Start no driver call may intervene between
-                    // the final permission check and creating the project.
-                    let studio = while_requested(&requested, || {
-                        Studio::start_with_origin(config, assets, origin)
-                    })?
-                    .ok_or_else(cancelled_error)?;
-                    for (i, client) in captures.iter().enumerate() {
-                        if !studio.feed(i, client.rate, client.channels, &[]) {
-                            return Err(failed_error());
-                        }
-                    }
+                    // Claim the active state before creating any files. A Stop
+                    // before this point cancels opening. A later one must drain
+                    // and publish the project even if the UI hasn't polled yet.
                     watch.progress()?;
                     if !wanted() {
                         return Err(cancelled_error());
+                    }
+                    let studio =
+                        Studio::start_with_input_clock(config, assets, origin, Some(quit.clone()))?;
+                    for (i, client) in captures.iter().enumerate() {
+                        if !studio.feed(i, client.rate, client.channels, &[]) {
+                            // A worker can already have failed (e.g. full disk).
+                            // Deliver its error and recovery path to the UI.
+                            break;
+                        }
                     }
                     Ok((Arc::new(studio), captures))
                 };
@@ -162,9 +162,9 @@ impl Session {
         let failure = self
             .driver
             .as_ref()
-            .and_then(|watch| watch.poll(self.stop.load(Ordering::Acquire)));
+            .and_then(|watch| watch.poll(self.stop.get().is_some()));
         if failure.is_some() {
-            self.stop.store(true, Ordering::Release);
+            self.stop.get_or_init(Instant::now);
         }
         if let Some(rx) = &self.opening {
             let result = match rx.try_recv() {
@@ -187,7 +187,7 @@ impl Session {
     }
 
     pub fn stop(&self, streams: bool) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.get_or_init(Instant::now);
         if !streams && let Some(studio) = &self.studio {
             studio.stop();
         }
@@ -259,28 +259,34 @@ fn start_inputs<T>(
 fn record(
     studio: &Studio,
     clients: &mut [Capture],
-    stop: &AtomicBool,
+    stop: &OnceLock<Instant>,
     watch: &Watch,
 ) -> Result<(), &'static str> {
     let mut last = vec![Instant::now(); clients.len()];
     let mut pcm = Vec::with_capacity(2048);
     while !studio.stopping() {
-        let finish = stop.load(Ordering::Acquire);
+        let finish = stop.get().is_some();
         if finish {
             for capture in clients.iter_mut() {
                 capture.stop().map_err(|_| lost_error())?;
+                watch.progress()?;
             }
         }
         for (i, client) in clients.iter_mut().enumerate() {
             pcm.clear();
-            let age = client.read_timed(&mut pcm).map_err(|_| lost_error())?;
+            let age = client
+                .read_until(&mut pcm, stop)
+                .map_err(|_| lost_error())?;
             watch.progress()?;
             if !pcm.is_empty() {
                 last[i] = Instant::now();
                 if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
                     return Ok(());
                 }
-            } else if client.is_microphone() && last[i].elapsed() > Duration::from_secs(3) {
+            } else if stop.get().is_none()
+                && client.is_microphone()
+                && last[i].elapsed() > Duration::from_secs(3)
+            {
                 return Err(tr(
                     "Нет данных от микрофона. Проверь доступ в настройках Windows.",
                     "No microphone input. Check permissions in Windows Settings.",
@@ -299,6 +305,7 @@ fn record(
 mod tests {
     use super::*;
     use dicktator_core::studio::{Mode, Track};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn cancelling_connect_does_not_wait_for_or_rearm_a_late_driver() {
@@ -307,10 +314,25 @@ mod tests {
         session.driver = Some(watch.clone());
         assert!(matches!(session.poll(), Ok(None)));
         session.stop(true);
+        let first = session.stop.get().copied().unwrap();
+        session.stop(true);
+        assert_eq!(session.stop.get(), Some(&first));
         assert!(matches!(session.poll(), Err(error) if error == cancelled_error()));
         assert!(!watch.opening());
         assert_eq!(watch.progress(), Err(cancelled_error()));
         assert!(ready.send(Err("late driver")).is_err());
+    }
+
+    #[test]
+    fn stop_after_client_start_keeps_the_project_receiver_until_delivery() {
+        let (mut session, ready) = Session::pending();
+        let watch = Arc::new(Watch::new());
+        session.driver = Some(watch.clone());
+        watch.progress().unwrap();
+        session.stop(true);
+        assert!(matches!(session.poll(), Ok(None)));
+        assert!(ready.send(Err("project result")).is_ok());
+        assert!(matches!(session.poll(), Err("project result")));
     }
 
     #[test]

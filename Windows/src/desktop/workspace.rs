@@ -1420,7 +1420,6 @@ mod tests {
     #[test]
     fn escape_while_connecting_cancels_only_the_visible_stream() {
         use crate::desktop::session::Session;
-        use std::sync::atomic::Ordering;
 
         let ui = Ui::create().unwrap();
         let mut studio = Workspace::new(&ui);
@@ -1432,14 +1431,14 @@ mod tests {
         studio.jobs[i].running = true;
         studio.jobs[i].session = Some(session);
         assert!(!studio.cancel_connecting(&ui));
-        assert!(!stop.load(Ordering::Acquire));
+        assert!(stop.get().is_none());
         studio.compact = false;
         studio.page = LIVE;
         studio.render(&ui, true);
         assert_eq!(studio.status(), Some(tr("Подключаю…", "Connecting…")));
         assert_eq!(ui.read(EMPTY), tr("Подключаю…", "Connecting…"));
         assert!(studio.cancel_connecting(&ui));
-        assert!(stop.load(Ordering::Acquire));
+        assert!(stop.get().is_some());
         assert_eq!(studio.status(), Some(tr("Завершаю…", "Finishing…")));
         assert_eq!(ui.read(EMPTY), tr("Завершаю…", "Finishing…"));
         assert!(!studio.cancel_connecting(&ui));
@@ -1522,7 +1521,6 @@ mod tests {
     #[test]
     fn text_translation_during_dictation_never_retargets_or_opens_a_capture() {
         use crate::desktop::{CAPTURE_STOP, session::Session};
-        use std::sync::atomic::Ordering;
 
         let ui = Ui::create().unwrap();
         let mut studio = Workspace::new(&ui);
@@ -1550,7 +1548,7 @@ mod tests {
         studio.jobs[i].running = true;
         studio.jobs[i].session = Some(session);
         studio.action(&ui, PROCESS, BN_CLICKED, true);
-        assert!(stop.load(Ordering::Acquire));
+        assert!(stop.get().is_some());
         assert!(!studio.streaming());
         assert!(CAPTURE_STOP.with_borrow(Option::is_none));
         assert_eq!(unsafe { GetFocus() }, focus);

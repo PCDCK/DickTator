@@ -349,6 +349,9 @@ impl App {
             self.reset();
             return;
         }
+        if !gesture.released {
+            gesture.recording.observe_key(down(KEYS[self.prefs.key].1));
+        }
         if gesture.target.as_ref().is_some_and(|t| !t.current()) {
             gesture.target = None;
         }

@@ -116,6 +116,9 @@ struct StudioCorrection: Codable, Equatable, Sendable {
 // it alive until their last buffer. No callbacks from Rust into Swift.
 final class StudioSession: @unchecked Sendable {
   private let handle: OpaquePointer
+  // Only live capture has an input gate. File jobs and direct PCM imports
+  // keep their existing session lifetime.
+  let inputLink: StudioCapture.InputLink?
 
   fileprivate static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
     guard let pointer else { return "" }
@@ -133,7 +136,8 @@ final class StudioSession: @unchecked Sendable {
     })
   }
 
-  init(_ config: StudioConfig, resources: URL) throws {
+  init(_ config: StudioConfig, resources: URL, capture: StudioCapture? = nil) throws {
+    inputLink = capture.map { StudioCapture.InputLink(owner: $0) }
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     let json = String(decoding: try encoder.encode(config), as: UTF8.self)

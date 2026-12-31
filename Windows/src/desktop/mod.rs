@@ -46,7 +46,7 @@ thread_local! {
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static HOLDS: Cell<u8> = const { Cell::new(0) };
     static DICTATION_STOP: RefCell<Option<Arc<engine::Cancel>>> = const { RefCell::new(None) };
-    static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+    static CAPTURE_STOP: RefCell<Option<Arc<std::sync::OnceLock<Instant>>>> = const { RefCell::new(None) };
     static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
 }
 
@@ -81,7 +81,7 @@ fn suspend(reason: Hold) {
     });
     CAPTURE_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
-            stop.store(true, Ordering::Release);
+            stop.get_or_init(Instant::now);
         }
     });
 }

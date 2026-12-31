@@ -176,6 +176,7 @@ impl Studio {
             stop: AtomicBool::new(true),
             clock: Mutex::new(Clock {
                 start: None,
+                end: None,
                 before: Duration::ZERO,
                 gains: vec![],
             }),

@@ -679,7 +679,7 @@ struct StudioLane: Identifiable, Equatable {
       finished(readHistory: state.count > 0)
     } catch {
       self.error = tr("Не удалось получить результат.", "Couldn’t load the result.")
-      session.stop()
+      // Use the capture boundary even if the snapshot could not be decoded.
       finished()
     }
   }
@@ -762,6 +762,10 @@ struct StudioLane: Identifiable, Equatable {
   }
   func suspend() {
     guard !hasSuspendedEdits else { return }
+    // Seal live PCM before touching playback, editors or window state. Let
+    // any export already writing a user-requested copy finish privately.
+    suppressResults = running || saving
+    stop()
     cancelRefresh()
     if let session, let editing, !corrections.isEmpty {
       suspendedEdit = SuspendedEdit(
@@ -777,10 +781,6 @@ struct StudioLane: Identifiable, Equatable {
     input = ""
     cancelProbe()
     file = nil
-    // An export may already be writing a user-requested copy. Let it finish,
-    // but do not repopulate the view with its path or text when it returns.
-    suppressResults = running || saving
-    stop()
     confirmation = ""
     wavFolder = nil
     snapshot = StudioSnapshot()

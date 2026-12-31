@@ -1176,6 +1176,56 @@ private final class PendingAudioInput: StudioInput {
     print("draft suffixes OK")
   }
 
+  // Exercise the actual close and minimize selectors inside this process.
+  // No global shortcuts, display capture or audio devices are needed.
+  static func checkMenuBarWindows() {
+    let suite = "DickTator.MenuBar." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let status = WelcomeStatus()
+    let workspace = StudioWorkspace(
+      settings: SettingsStore(defaults), status: status, preferences: defaults)
+    defer { workspace.suspend(.system) }
+
+    func shown() -> NSWindow {
+      let windows = NSApp.windows.filter { $0.delegate === workspace && $0.isVisible }
+      precondition(windows.count == 1 && NSApp.activationPolicy() == .accessory)
+      precondition(!windows[0].isMiniaturized)
+      return windows[0]
+    }
+
+    func hidden(_ window: NSWindow) {
+      precondition(!window.isVisible && !window.isMiniaturized && !workspace.showingDictation)
+      precondition(!NSApp.windows.contains { $0.delegate === workspace && $0.isVisible })
+    }
+
+    workspace.showDictation()
+    let compact = shown()
+    precondition(workspace.showingDictation && !compact.styleMask.contains(.resizable))
+    compact.performClose(nil)
+    hidden(compact)
+    workspace.reopen()
+    precondition(shown() === compact)
+    compact.performMiniaturize(nil)
+    hidden(compact)
+
+    workspace.show(.text)
+    let studio = shown()
+    precondition(studio !== compact && studio.styleMask.contains(.resizable))
+    let draft = workspace.jobs[.text]!
+    draft.input = "Сохрани эту строку."
+    studio.performMiniaturize(nil)
+    hidden(studio)
+    workspace.reopen()
+    precondition(shown() === compact)
+    status.openStudio()
+    precondition(shown() === studio && workspace.page == .text)
+    precondition(workspace.jobs[.text]?.input == "Сохрани эту строку.")
+    studio.performClose(nil)
+    hidden(studio)
+    print("Compact dictation and Studio close, minimize and reopen in the menu bar")
+  }
+
   static func main() throws {
     let a = NSApplication.shared
     a.setActivationPolicy(.accessory)
@@ -1192,6 +1242,7 @@ private final class PendingAudioInput: StudioInput {
     if composited {
       checkScrubber()
       checkStudioFocus()
+      checkMenuBarWindows()
     }
     checkCaptionDrafts()
     checkMenu()
