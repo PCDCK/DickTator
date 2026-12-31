@@ -18,6 +18,7 @@ struct NextPart {
     folder: PathBuf,
     track: usize,
     number: usize,
+    last: usize,
 }
 
 struct Source {
@@ -39,10 +40,10 @@ impl Source {
         })
     }
 
-    fn recorded(folder: &Path, track: usize, start: u64) -> Result<Self> {
+    fn recorded(folder: &Path, track: usize, start: u64, last: usize) -> Result<Self> {
         let part = (start / HOUR) as usize + 1;
         let path = folder.join(wave_name(track, part));
-        if !super::archive::regular_file(&path) {
+        if part > last || !super::archive::regular_file(&path) {
             return Err(ERROR);
         }
         let mut source = Self::single(&path, start % HOUR, None)?;
@@ -50,6 +51,7 @@ impl Source {
             folder: folder.into(),
             track,
             number: part + 1,
+            last,
         });
         Ok(source)
     }
@@ -90,14 +92,17 @@ impl Source {
             );
         }
         if end {
-            if let Some(next) = &mut self.next {
+            if let Some(next) = &mut self.next
+                && next.number <= next.last
+            {
                 let path = next.folder.join(wave_name(next.track, next.number));
-                if super::archive::regular_file(&path) {
-                    self.file = AudioFile::open(&path, 0, None)?;
-                    self.filters.clear();
-                    next.number += 1;
-                    return Ok(());
+                if !super::archive::regular_file(&path) {
+                    return Err(ERROR);
                 }
+                self.file = AudioFile::open(&path, 0, None)?;
+                self.filters.clear();
+                next.number += 1;
+                return Ok(());
             }
             self.ended = true;
         }
@@ -117,7 +122,10 @@ impl Source {
 }
 
 pub struct Playback {
-    sources: Vec<Source>,
+    // A seek into a recovered tail can be past the end of just one lane.
+    // Keep its slot for mix gain and render silence without touching the WAV.
+    sources: Vec<Option<Source>>,
+    recovered_frames: Option<u64>,
 }
 
 impl Studio {
@@ -131,22 +139,47 @@ impl Studio {
         {
             return Err(ERROR);
         }
+        let mut recovered_frames = None;
         let sources = match self.mode {
             Mode::Record => {
                 let folder = view.folder.as_deref().ok_or(ERROR)?;
+                let frames_per_ms = u64::from(Playback::RATE) / 1000;
+                let start = start_ms.saturating_mul(frames_per_ms);
+                let ends = if view.restored.as_ref().is_some_and(|r| r.recovery) {
+                    let ends = super::recovery::ends(folder, self.tracks.len(), view.duration_ms)
+                        .ok_or(ERROR)?;
+                    let end = ends.iter().copied().max().ok_or(ERROR)?;
+                    recovered_frames = Some(end.checked_sub(start).ok_or(ERROR)?);
+                    Some(ends)
+                } else {
+                    None
+                };
                 (0..self.tracks.len())
                     .filter(|&i| track.is_none_or(|t| t == i))
-                    .map(|i| Source::recorded(folder, i, start_ms))
+                    .map(|i| {
+                        let last = if let Some(ends) = &ends {
+                            if start >= ends[i] {
+                                return Ok(None);
+                            }
+                            ends[i].div_ceil(HOUR * frames_per_ms)
+                        } else {
+                            view.duration_ms.div_ceil(HOUR)
+                        };
+                        Source::recorded(folder, i, start_ms, last as usize).map(Some)
+                    })
                     .collect::<Result<Vec<_>>>()?
             }
-            Mode::File => vec![Source::single(
+            Mode::File => vec![Some(Source::single(
                 self.input.as_deref().ok_or(ERROR)?,
                 start_ms,
                 self.audio_track,
-            )?],
+            )?)],
             Mode::Live | Mode::Text => return Err(ERROR),
         };
-        Ok(Playback { sources })
+        Ok(Playback {
+            sources,
+            recovered_frames,
+        })
     }
 }
 
@@ -162,7 +195,18 @@ impl Playback {
         }
         buffer.fill(0.);
         let mut size = 0;
-        for source in &mut self.sources {
+        let buffer = if let Some(left) = &mut self.recovered_frames {
+            let count = (*left).min((buffer.len() / 2) as u64);
+            if count == 0 {
+                return Ok(0);
+            }
+            *left -= count;
+            size = count as usize * 2;
+            &mut buffer[..size]
+        } else {
+            buffer
+        };
+        for source in self.sources.iter_mut().flatten() {
             size = size.max(source.mix(buffer)?);
         }
         let gain = 1. / self.sources.len() as f32;
@@ -180,6 +224,53 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_declared_parts_play_and_missing_required_parts_fail_export() {
+        use crate::studio::{AudioExport, Track, archive};
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let tracks = [Track {
+            name: "Test".into(),
+            language: "ru".into(),
+        }];
+        let mut wav = Wave::new(&folder, 0, 48000, 1).unwrap();
+        wav.write(&[0.25; 4800]).unwrap();
+        wav.finish().unwrap();
+        let extra = folder.join(wave_name(0, 2));
+        fs::copy(folder.join(wave_name(0, 1)), &extra).unwrap();
+        archive::save(
+            &folder,
+            archive::NAME,
+            Mode::Record,
+            100,
+            &tracks,
+            &[],
+            false,
+        )
+        .unwrap();
+        {
+            let project = Studio::open_project(&folder.join(archive::NAME)).unwrap();
+            let mut player = project.playback(0, None).unwrap();
+            let mut pcm = vec![0.; 16384];
+            assert_eq!(player.read(&mut pcm).unwrap(), 4800);
+            assert_eq!(player.read(&mut pcm).unwrap(), 0);
+        }
+        fs::remove_file(extra).unwrap();
+        archive::save(
+            &folder,
+            "long.dicktator",
+            Mode::Record,
+            HOUR + 100,
+            &tracks,
+            &[],
+            false,
+        )
+        .unwrap();
+        let project = Studio::open_project(&folder.join("long.dicktator")).unwrap();
+        assert!(AudioExport::default().run(&project, &folder, None).is_err());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn seek_mix_solo_and_rollover_preserve_their_channels() {
         let folder = create_folder(&std::env::temp_dir()).unwrap();
         let mut a = Wave::new(&folder, 0, 48000, 2).unwrap();
@@ -193,9 +284,10 @@ mod tests {
         {
             let mut player = Playback {
                 sources: vec![
-                    Source::recorded(&folder, 0, 500).unwrap(),
-                    Source::recorded(&folder, 1, 500).unwrap(),
+                    Some(Source::recorded(&folder, 0, 500, 1).unwrap()),
+                    Some(Source::recorded(&folder, 1, 500, 1).unwrap()),
                 ],
+                recovered_frames: None,
             };
             let mut data = [0.; 1920];
             assert_eq!(player.read(&mut data).unwrap(), 960);
@@ -206,7 +298,8 @@ mod tests {
         fs::copy(folder.join(wave_name(0, 1)), folder.join(wave_name(0, 2))).unwrap();
         for (seek, expected) in [(500, 72000), (HOUR + 500, 24000)] {
             let mut player = Playback {
-                sources: vec![Source::recorded(&folder, 0, seek).unwrap()],
+                sources: vec![Some(Source::recorded(&folder, 0, seek, 2).unwrap())],
+                recovered_frames: None,
             };
             let mut data = [0.; 2002];
             let mut count = player.read(&mut data).unwrap();

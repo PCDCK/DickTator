@@ -42,23 +42,14 @@ pub fn is_project(path: &Path) -> bool {
 
 pub(super) fn save(
     folder: &Path,
-    mode: Mode,
-    duration_ms: u64,
-    tracks: &[Track],
-    cues: &[Cue],
-) -> Result<()> {
-    save_as(folder, NAME, mode, duration_ms, tracks, cues)
-}
-
-pub(super) fn save_as(
-    folder: &Path,
     name: &str,
     mode: Mode,
     duration_ms: u64,
     tracks: &[Track],
     cues: &[Cue],
+    recovery: bool,
 ) -> Result<()> {
-    let json = encode(mode, duration_ms, tracks, cues, false)?;
+    let json = encode(mode, duration_ms, tracks, cues, recovery)?;
     export::write_file(folder, name, &json)
 }
 
@@ -137,20 +128,21 @@ impl Studio {
         let folder = path.parent().ok_or(INVALID)?;
         let doc = read(path)?;
         let tracks = doc.tracks;
-        let audio = doc.audio
+        let present = doc.audio
             && (0..tracks.len())
                 .all(|track| regular_file(&folder.join(export::wave_name(track, 1))));
-        let mode = if audio { Mode::Record } else { Mode::Live };
-        let duration_ms = if doc.recovery && audio {
+        let duration = if doc.recovery && present {
             super::recovery::duration(folder, tracks.len(), doc.duration_ms)
         } else {
-            doc.duration_ms
+            Some(doc.duration_ms)
         };
+        let audio = present && duration.is_some();
+        let mode = if audio { Mode::Record } else { Mode::Live };
         let mut view = Snapshot {
             done: true,
             count: doc.cues.len(),
             has_translation: doc.cues.iter().any(|c| !c.translated.is_empty()),
-            duration_ms,
+            duration_ms: duration.unwrap_or(doc.duration_ms),
             recent: doc.cues[doc.cues.len().saturating_sub(12)..].to_vec(),
             folder: Some(folder.to_path_buf()),
             restored: Some(Restored {
@@ -162,7 +154,7 @@ impl Studio {
         };
         if doc.audio && !audio {
             view.error =
-                "Открыт текст. Для прослушивания положи все дорожки WAV рядом с проектом.".into();
+                "Открыт текст. Проверь, что все дорожки WAV целы и лежат рядом с проектом.".into();
         }
         let control = Arc::new(Control {
             state: Mutex::new(State {
@@ -216,7 +208,7 @@ mod tests {
         wav.write(&[0.25; 4800]).unwrap();
         wav.finish().unwrap();
         let (tracks, cues) = example();
-        save(&dir, Mode::Record, 100, &tracks, &cues).unwrap();
+        save(&dir, NAME, Mode::Record, 100, &tracks, &cues, false).unwrap();
         let contents = fs::read_to_string(dir.join(NAME)).unwrap();
         assert!(!contents.contains(&*dir.to_string_lossy()));
         let moved = dir.join("Запись после переноса");
@@ -254,7 +246,7 @@ mod tests {
     fn exports_without_audio_and_invalid_projects() {
         let dir = create_folder(&std::env::temp_dir()).unwrap();
         let (tracks, cues) = example();
-        save(&dir, Mode::Live, 100, &tracks, &cues).unwrap();
+        save(&dir, NAME, Mode::Live, 100, &tracks, &cues, false).unwrap();
         let file = dir.join(NAME);
         let project = Studio::open_project(&file).unwrap();
         assert_eq!(project.cues(), cues);

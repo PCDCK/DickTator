@@ -361,6 +361,17 @@ pub fn save(
     cues: &[Cue],
     duration_ms: u64,
 ) -> Result<()> {
+    save_result(folder, mode, tracks, cues, duration_ms, false)
+}
+
+pub(super) fn save_result(
+    folder: &Path,
+    mode: Mode,
+    tracks: &[Track],
+    cues: &[Cue],
+    duration_ms: u64,
+    recovery: bool,
+) -> Result<()> {
     if mode == Mode::Record {
         let mut names = String::new();
         for (i, track) in tracks.iter().enumerate() {
@@ -410,7 +421,15 @@ pub fn save(
         }
     }
     if mode != Mode::Text {
-        super::archive::save(folder, mode, duration_ms, tracks, cues)?;
+        super::archive::save(
+            folder,
+            super::archive::NAME,
+            mode,
+            duration_ms,
+            tracks,
+            cues,
+            recovery,
+        )?;
     }
     Ok(())
 }

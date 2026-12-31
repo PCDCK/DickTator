@@ -436,11 +436,37 @@ impl Studio {
                     let cues = state.cues.clone();
                     let duration_ms = state.view.duration_ms;
                     drop(state);
-                    let result = export::save(&dir, mode, &config.tracks, &cues, duration_ms);
-                    if result.is_ok() {
+                    // A format change or a full disk can stop the writer before
+                    // its final padding pass. Reopen the actual WAV headers even
+                    // when this happened before the first checkpoint.
+                    let interrupted = outcome.is_err();
+                    let duration = if interrupted {
+                        let elapsed = worker.time().duration().as_millis() as u64;
+                        recovery::duration(&dir, config.tracks.len(), duration_ms.max(elapsed))
+                    } else {
+                        Some(duration_ms)
+                    };
+                    let duration_ms = duration.unwrap_or(duration_ms);
+                    let result = export::save_result(
+                        &dir,
+                        mode,
+                        &config.tracks,
+                        &cues,
+                        duration_ms,
+                        interrupted,
+                    );
+                    if result.is_ok() && duration.is_some() {
                         recovery.clear();
                     }
                     state = worker.lock();
+                    if interrupted {
+                        state.view.duration_ms = duration_ms;
+                        state.view.restored = Some(Restored {
+                            audio: duration.is_some(),
+                            recovery: true,
+                            tracks: config.tracks.clone(),
+                        });
+                    }
                     if let Err(error) = result {
                         state.view.error = error.into();
                     }
@@ -566,7 +592,7 @@ impl Studio {
         let mut view = self.control.lock().view.clone();
         let clock = self.control.time();
         view.finishing = self.stopping() && !view.done;
-        if self.mode.streams() {
+        if self.mode.streams() && view.restored.is_none() {
             view.duration_ms = view.duration_ms.max(clock.duration().as_millis() as u64);
             view.paused = clock.start.is_none() && !self.stopping();
         }
@@ -661,6 +687,52 @@ mod tests {
         assert_eq!(matching_indices(&repeats, "все"), [1, 2]);
         assert_eq!(matching_indices(&repeats, "THING"), [1, 2]);
         assert_eq!(matching_indices(&repeats, " "), [0, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let job = Studio::start(
+            Config {
+                mode: Mode::Record,
+                tracks: vec![Track {
+                    name: "Test".into(),
+                    language: "en".into(),
+                }],
+                translate: false,
+                text: String::new(),
+                input: None,
+                output: Some(dir.clone()),
+                audio_track: None,
+                initial_gain: vec![],
+            },
+            Assets {
+                speech: SpeechModel::Files("../.build/Models".into()),
+                translations: "unused".into(),
+            },
+        )
+        .unwrap();
+        assert!(job.feed(0, 16000, 1, &[0.2; 8000]));
+        assert!(job.feed(0, 44100, 1, &[0.2; 441]));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !job.snapshot().done {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let view = job.snapshot();
+        assert!(view.error.contains("Формат источника"));
+        let file = view.folder.unwrap().join(archive::NAME);
+        let restored = Studio::open_project(&file).unwrap();
+        assert_eq!(restored.snapshot().duration_ms, 500);
+        assert_eq!(view.duration_ms, 500);
+        for session in [&job, &restored] {
+            let mut playback = session.playback(250, None).unwrap();
+            let mut pcm = [0.; 1024];
+            assert_eq!(playback.read(&mut pcm).unwrap(), 512);
+            assert!((pcm[200] - 0.2).abs() < 0.001);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! A rolling, ready-to-open project for interrupted recordings. A dedicated
 //! writer is fed the common flushed WAV position, never audio or live drafts.
 //! A failed update leaves the last complete checkpoint in place.
-use super::{Control, Cue, Mode, Result, Track, archive, export};
+use super::{Control, Cue, Mode, Playback, Result, Track, archive, export};
 use std::{
     fs::{self, File},
     io::Read,
@@ -10,6 +10,8 @@ use std::{
 };
 
 const HOUR: u64 = 3_600_000;
+const RATE: u64 = Playback::RATE as u64;
+const PART: u64 = RATE * 3600;
 const FAILED: &str = "Не удалось сохранить промежуточный проект.";
 
 #[derive(Default)]
@@ -59,13 +61,17 @@ impl Recovery {
     }
 }
 
+// Number of stereo playback frames actually backed by this part, not just
+// by a time in the manifest. A write may have stopped between two tracks.
 fn flushed(path: &Path) -> Option<u64> {
     if !archive::regular_file(path) {
         return None;
     }
     // The app's PCM16 files have a short header. Never scan a whole user
     // supplied file to find a data chunk while opening a project.
-    let reader = hound::WavReader::new(File::open(path).ok()?.take(128)).ok()?;
+    let file = File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let reader = hound::WavReader::new(file.take(128)).ok()?;
     let spec = reader.spec();
     if !(8_000..=192_000).contains(&spec.sample_rate)
         || !(1..=2).contains(&spec.channels)
@@ -73,35 +79,129 @@ fn flushed(path: &Path) -> Option<u64> {
     {
         return None;
     }
-    let ms = 1_000 * u64::from(reader.duration()) / u64::from(spec.sample_rate);
-    (ms <= HOUR).then_some(ms)
+    let frames = u64::from(reader.duration());
+    let header = 128 - reader.into_inner().limit();
+    if header + frames * u64::from(spec.channels) * 2 > bytes {
+        return None;
+    }
+    let converted = (frames * RATE).div_ceil(u64::from(spec.sample_rate));
+    (converted <= PART).then_some(converted)
 }
 
-/// WAV headers update much more often than the transcript. Include the
-/// later audio, even if the last checkpoint was just before an hour boundary.
-pub(super) fn duration(dir: &Path, tracks: usize, saved: u64) -> u64 {
+/// End positions in playback frames. Inspect only the last checkpoint's
+/// part and its neighbours, including a split in the middle of a write.
+pub(super) fn ends(dir: &Path, tracks: usize, saved: u64) -> Option<Vec<u64>> {
     let first = saved.saturating_sub(1) / HOUR;
     (0..tracks)
         .map(|track| {
-            let mut end = saved;
-            for part in first..=first + 1 {
-                let path = dir.join(export::wave_name(track, part as usize + 1));
-                let Some(ms) = flushed(&path) else { break };
-                end = end.max(part * HOUR + ms);
-                if ms < HOUR {
-                    break;
+            let read = |part: u64| flushed(&dir.join(export::wave_name(track, part as usize + 1)));
+            let mut part = first;
+            let frames = match read(part) {
+                Some(n) => n,
+                None if part > 0 => {
+                    part -= 1;
+                    read(part)?
                 }
+                None => return None,
+            };
+            let mut end = part.checked_mul(PART)?.checked_add(frames)?;
+            if frames == PART
+                && let Some(next) = read(part + 1)
+            {
+                end = end.checked_add(next)?;
             }
-            end
+            Some(end)
         })
-        .min()
-        .unwrap_or(saved)
+        .collect()
+}
+
+pub(super) fn duration(dir: &Path, tracks: usize, saved: u64) -> Option<u64> {
+    ends(dir, tracks, saved)
+        .and_then(|v| v.into_iter().max())
+        .map(|n| n / (RATE / 1000))
+        .filter(|&ms| ms > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::{Studio, export::Wave};
+    use crate::studio::{AudioExport, Correction, Studio, export::Wave};
+
+    #[test]
+    fn unequal_flushed_tails_keep_the_longest_audio_and_pad_only_the_derived_output() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let mut recovery = Recovery::default();
+        let tracks = ["ru", "en"].map(|lang| Track {
+            name: lang.into(),
+            language: lang.into(),
+        });
+        let cues = [Cue {
+            track: 0,
+            start: 20,
+            end: 420,
+            original: "Привет".into(),
+            translated: "Hello".into(),
+        }];
+        let mut a = Wave::new(&dir, 0, 16000, 1).unwrap();
+        a.write(&vec![0.25; 32000]).unwrap();
+        a.finish().unwrap();
+        let mut b = Wave::new(&dir, 1, 48000, 2).unwrap();
+        b.write(&vec![0.5; 96000]).unwrap();
+        b.finish().unwrap();
+        let originals = [1, 2].map(|i| fs::read(dir.join(format!("track-{i:02}.wav"))).unwrap());
+        recovery.save(&dir, 1000, &tracks, &cues).unwrap();
+        let session = Studio::open_project(recovery.last.as_ref().unwrap()).unwrap();
+        assert_eq!(session.snapshot().duration_ms, 2000);
+        for (solo, peak) in [(None, 0.125), (Some(0), 0.25), (Some(1), 0.)] {
+            let mut player = session.playback(1500, solo).unwrap();
+            let mut buf = [0.; 1024];
+            assert_eq!(player.read(&mut buf).unwrap(), 512);
+            assert!((buf[400] - peak).abs() < 0.0001);
+            let mut n = 512;
+            loop {
+                let count = player.read(&mut buf).unwrap();
+                if count == 0 {
+                    break;
+                }
+                n += count;
+            }
+            assert_eq!(n, 24000);
+        }
+        let edit = Correction {
+            index: 0,
+            original: "Привет!".into(),
+            translated: "Hello!".into(),
+        };
+        session.revise(&[edit], None).unwrap();
+        let revised =
+            Studio::open_project(&dir.join(session.snapshot().revision.unwrap())).unwrap();
+        let copy = AudioExport::default().run(&revised, &dir, Some(1)).unwrap();
+        let mut reader = hound::WavReader::open(copy.join("track-02.wav")).unwrap();
+        assert_eq!(reader.duration(), 96000);
+        assert_eq!(reader.samples::<i16>().next().unwrap().unwrap(), 16384);
+        reader.seek(48000).unwrap();
+        assert!(reader.samples::<i16>().all(|v| v.unwrap() == 0));
+        drop(reader);
+        for (i, expected) in originals.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.join(export::wave_name(i, 1))).unwrap(),
+                *expected
+            );
+        }
+        // A truncated file cannot authorize padding from a manifest alone.
+        let path = dir.join(export::wave_name(1, 1));
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(44)
+            .unwrap();
+        let partial = Studio::open_project(recovery.last.as_ref().unwrap()).unwrap();
+        assert_eq!(partial.cues(), cues);
+        assert!(!partial.snapshot().restored.unwrap().audio);
+        assert!(partial.playback(0, None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn interrupted_recording_is_playable_and_failed_checkpoints_keep_the_previous_one() {
@@ -144,7 +244,16 @@ mod tests {
         assert!(!first.exists());
         let latest = recovery.last.clone().unwrap();
         assert!(latest.is_file());
-        archive::save(&dir, Mode::Record, 3000, &tracks, &cues).unwrap();
+        archive::save(
+            &dir,
+            archive::NAME,
+            Mode::Record,
+            3000,
+            &tracks,
+            &cues,
+            false,
+        )
+        .unwrap();
         recovery.clear();
         assert!(!latest.exists());
         assert!(foreign.exists());

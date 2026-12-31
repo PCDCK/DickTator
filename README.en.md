@@ -81,7 +81,7 @@ In Finder, open a project with DickTator. In Windows Explorer, choose **Open wit
 | `transcript.*`, `translation.*` | Plain text, SRT and WebVTT for recognized phrases and their translations |
 | `ru.*`, `en.*` | The entire conversation in one language when there are RU and EN tracks and all phrases have translations |
 
-After an interruption, look for `recovery-….dicktator` in the recording folder. Open the most recent complete copy under Files. Audio may extend beyond the last transcript entry. Some final seconds and unfinished phrases may be missing. Remaining WAV files can also be transcribed individually.
+After an interruption, look for `recovery-….dicktator` in the recording folder. Open the most recent complete copy under Files. Audio may extend beyond the last transcript entry. If a track ended early, playback and export pad it with silence to match the longest recovered track. The original WAVs stay unchanged. Some final seconds and unfinished phrases may be missing. Remaining WAV files can also be transcribed individually.
 
 ## Media, subtitles and text
 

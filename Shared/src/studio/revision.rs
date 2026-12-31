@@ -61,7 +61,7 @@ impl Studio {
             .revision_gate
             .try_lock()
             .map_err(|_| "Уже сохраняю правки.")?;
-        let (mut cues, duration, recording) = {
+        let (mut cues, duration, recording, recovery) = {
             let state = self.control.lock();
             if self.mode == Mode::Text || !state.view.done || state.cues.is_empty() {
                 return Err("Дождись готовой расшифровки.");
@@ -71,7 +71,13 @@ impl Studio {
             } else {
                 None
             };
-            (state.cues.clone(), state.view.duration_ms, recording)
+            let recovery = state.view.restored.as_ref().is_some_and(|r| r.recovery);
+            (
+                state.cues.clone(),
+                state.view.duration_ms,
+                recording,
+                recovery,
+            )
         };
         if !apply(&mut cues, edits)? {
             return Err("Нет изменений для сохранения.");
@@ -90,7 +96,15 @@ impl Studio {
                 .and_then(|s| s.to_str())
                 .ok_or(DESTINATION)?;
             let name = format!("{base}.dicktator");
-            archive::save_as(&dir, &name, Mode::Record, duration, &self.tracks, &cues)?;
+            archive::save(
+                &dir,
+                &name,
+                Mode::Record,
+                duration,
+                &self.tracks,
+                &cues,
+                recovery,
+            )?;
             (dir, name)
         } else {
             (folder, archive::NAME.into())
