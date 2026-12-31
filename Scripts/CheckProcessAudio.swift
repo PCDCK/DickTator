@@ -9,6 +9,27 @@ enum ProcessAudioCheck {
   private static let rate = 48_000
   private static let missing = StudioError("Не удалось проверить изоляцию звука двух процессов.")
 
+  private final class MeasuredTap: StudioInput {
+    let device: StudioInput
+    let number: Int
+    init(source: StudioSource, index: Int) throws {
+      number = index + 1
+      print("Track \(number) · creating app tap")
+      fflush(stdout)
+      device = try StudioCapture.device(source, index: index)
+    }
+    func prepare() throws {
+      print("Track \(number) · starting tap, waiting for system audio access")
+      fflush(stdout)
+      try device.prepare()
+      print("Track \(number) · tap started")
+      fflush(stdout)
+    }
+    func start(_ session: StudioSession) throws { try device.start(session) }
+    func check() throws { try device.check() }
+    func stop() { device.stop() }
+  }
+
   private static func samples(_ frequency: Int) -> [Float] {
     (0..<rate).map { Float(0.012 * sin(2 * .pi * Double(frequency * $0) / Double(rate))) }
   }
@@ -97,13 +118,21 @@ enum ProcessAudioCheck {
       }
       return selected.count == 2
     }
-    let capture = StudioCapture()
+    print("Selected two playing test processes")
+    let capture = StudioCapture(makeInput: MeasuredTap.init)
     let tracks = frequencies.map { StudioTrack(name: "\($0) Hz", language: "en") }
     let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: root.path)
     var started: Result<StudioSession, Error>?
     capture.start(config: config, sources: selected, resources: root) { started = $0 }
     defer { capture.stop() }
-    try wait(20) { started != nil }
+    do { try wait(20) { started != nil } }
+    catch {
+      guard capture.cancelPreparation() else { throw error }
+      let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
+      precondition(!files.contains { $0.hasPrefix("DickTator-") })
+      print("Tap preparation pending after 20 s · cancelled without creating a recording")
+      throw StudioError("Доступ к звуку не получен за 20 секунд. Проверь разрешение и повтори проверку.")
+    }
     let session = try started!.get()
     let end = Date().addingTimeInterval(2)
     try wait(3) { try session.snapshot().done || Date() >= end }

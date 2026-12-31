@@ -21,9 +21,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 52881934941 --repo PCDCK/DickTator --name DickTator-macos-arm64 --dir dist
+          gh run download 52886593438 --repo PCDCK/DickTator --name DickTator-macos-arm64 --dir dist
           cd dist
-          echo '4d89196bc247ff3e6a64c4d0197e7a30ef77dafd1c2b4b46e9f5e11ce5774af6  DickTator.dmg' | shasum -a 256 -c -
+          echo '8119507b7026c20427d6d8ff37c11d35dcd7ec7e0d1bcd9452e3d34ab6598adc  DickTator.dmg' | shasum -a 256 -c -
           shasum -a 256 -c DickTator.dmg.sha256
           hdiutil verify -quiet DickTator.dmg
       - name: Install, launch a new session, open a project in it and start from the project again
@@ -61,6 +61,10 @@ jobs:
               print(p.stdout)
               if p.returncode != 0:
                   print(p.stderr[:600])
+                  if 'tap started' in p.stdout and 'cancelled without creating a recording' not in p.stdout:
+                      raise SystemExit('Started process capture did not pass the signal check')
+                  if 'creating app tap' in p.stdout and not any(x in p.stdout+p.stderr for x in ['cancelled without creating a recording', 'Нет доступа к звуку', 'Источник звука изменился']):
+                      raise SystemExit('Unexpected capture error')
                   print('::warning::This hosted VM could not demonstrate process isolation. No access permissions changed.')
           except subprocess.TimeoutExpired:
               print('::warning::Hosted Mac capture timed out. No access permissions changed.')
@@ -78,10 +82,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 52881934998 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52886593413 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/DickTator-windows-x64.zip).Hash
-          if ($hash -ne '6987ff5ad213ead5d3fa595680e8c2324c6a2169f2fa9821995ce9cd277552c2') { throw 'ZIP hash differs from verified artifact' }
+          if ($hash -ne '979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f') { throw 'ZIP hash differs from verified artifact' }
           Write-Host "ZIP verified $hash"
       - name: Check file handling, offline models, clean exit and detection of missing language files
         shell: powershell

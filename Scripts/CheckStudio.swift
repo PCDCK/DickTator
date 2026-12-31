@@ -66,6 +66,13 @@ import Foundation
       }
       let ring = fifo_create(2)!
       defer { fifo_destroy(ring) }
+      fifo_enable(ring, false)
+      for _ in 0..<80 {
+        fifo_push_tap(ring, buffer.audioBufferList, 1)
+        fifo_push_at(ring, buffer.audioBufferList, 64, 2)
+      }
+      precondition(fifo_count(ring) == 0 && !fifo_failed(ring))
+      fifo_enable(ring, true)
       var samples = [Float](repeating: 0, count: 128)
       fifo_push_tap(ring, buffer.audioBufferList, 17_000_000_001)
       var time: UInt64 = 0
@@ -180,7 +187,42 @@ import Foundation
     print("Mixer OK · 50%, mute and 200%, second track unchanged")
   }
 
-  static func main() throws {
+  static func checkDeniedAudio(_ root: URL, _ tracks: [StudioTrack]) {
+    final class DeniedInput: StudioInput {
+      var stopped = false
+      func prepare() throws { throw StudioError("denied") }
+      func start(_ session: StudioSession) { fatalError("Started after denial") }
+      func check() {}
+      func stop() { stopped = true }
+    }
+    let device = DeniedInput()
+    let capture = StudioCapture { source, index in
+      precondition(source == .system && index == 1, "Microphone opened before consent")
+      return device
+    }
+    let output = root.appendingPathComponent("denied")
+    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: output.path)
+    var failed = false
+    capture.start(config: config, sources: [.microphone(""), .system], resources: root) { result in
+      guard case .failure(let error) = result else { fatalError("Recording after denial") }
+      precondition(error.localizedDescription == "denied")
+      failed = true
+    }
+    let until = Date().addingTimeInterval(5)
+    while !failed && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    precondition(failed && device.stopped && !FileManager.default.fileExists(atPath: output.path))
+    print("System audio denial · no microphone, buffered audio or files")
+  }
+
+  static func main() {
+    do { try run() }
+    catch {
+      FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+      exit(1)
+    }
+  }
+
+  static func run() throws {
     let command = CommandLine.arguments.dropFirst().first
     if command == "--play-test-tone" { return try ProcessAudioCheck.playTone() }
     ProcessAudioCheck.checkAnalysis()
@@ -197,6 +239,7 @@ import Foundation
     let assets = command.map { URL(fileURLWithPath: $0) } ?? temp
     let ru = StudioTrack(name: "Микрофон", language: "ru")
     let en = StudioTrack(name: "Player", language: "en")
+    checkDeniedAudio(temp, [ru, en])
     try checkMix(assets, temp, [ru, en])
     for (track, source, key) in [
       (ru, "Сегодня хорошая погода.", "weather"), (en, "The weather is nice today.", "погод")

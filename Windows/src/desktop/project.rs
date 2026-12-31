@@ -254,7 +254,7 @@ impl Project {
             Ok(streams) => {
                 self.media.tracks = streams;
                 if self.media.tracks.len() == 1 {
-                    self.media.selected = Some(0);
+                    self.choose_track(Some(0));
                 }
             }
             Err(error) => self.notice = error.into(),
@@ -305,7 +305,8 @@ impl Project {
             && self.state.duration_ms > 0
             && !self.subtitles()
             && self.state.restored.as_ref().is_none_or(|info| info.audio)
-            && (self.mode == Mode::File
+            && ((self.mode == Mode::File
+                && (self.state.restored.is_some() || self.state.progress == Some(100)))
                 || (self.mode == Mode::Record && self.state.folder.is_some()))
     }
     pub fn pause_playback(&mut self) {
@@ -931,6 +932,27 @@ mod tests {
         job.choose_source(0, Some(Source::Mic(String::new())));
         assert_eq!(job.initial_gain(), [100, 125]);
         assert!(Project::new(Mode::File).initial_gain().is_empty());
+    }
+    #[test]
+    fn single_stream_uses_its_language_and_only_complete_imports_offer_playback() {
+        let mut job = Project::new(Mode::File);
+        let (tx, rx) = mpsc::channel();
+        job.languages[0] = 0;
+        job.media.pending = Some(rx);
+        tx.send(Ok(vec![MediaTrack {
+            id: 9,
+            label: "Audio".into(),
+            language: Some("en"),
+        }]))
+        .unwrap();
+        assert!(job.poll_media());
+        assert_eq!(job.media.chosen().unwrap().id, 9);
+        assert_eq!(LANGUAGES[job.languages[0]], "en");
+        job.state.duration_ms = 100;
+        job.state.done = true;
+        assert!(!job.reviewable());
+        job.state.progress = Some(100);
+        assert!(job.reviewable());
     }
     #[test]
     fn media_selection_keeps_container_ids_and_clears_after_lock() {

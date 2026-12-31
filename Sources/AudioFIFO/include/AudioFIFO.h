@@ -7,6 +7,9 @@
 typedef struct AudioFIFO AudioFIFO;
 AudioFIFO *fifo_create(unsigned channels);
 void fifo_destroy(AudioFIFO *q);
+// Optional startup gate. Set before starting a producer. Disabled queues
+// discard whole packets without copying audio into the ring.
+void fifo_enable(AudioFIFO *q, bool enabled);
 void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames);
 void fifo_push_at(AudioFIFO *q, const AudioBufferList *source, unsigned frames, uint64_t host_time);
 // Derive the frame count from an aggregate device's actual float buffers.

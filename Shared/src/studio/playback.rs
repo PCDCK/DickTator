@@ -3,7 +3,7 @@
 //! Speech models and capture devices are never opened by the player.
 use super::{
     Mode, Result, Studio,
-    audio::{AudioFile, FORMAT, Resampler, sample},
+    audio::{AudioFile, FORMAT, Resampler, SeekIndex, sample},
     export::wave_name,
 };
 use std::{
@@ -26,18 +26,28 @@ struct Source {
     next: Option<NextPart>,
     filters: Vec<Resampler>,
     pending: VecDeque<f32>,
+    trim: usize,
     ended: bool,
 }
 
 impl Source {
-    fn single(path: &Path, start: u64, selected: Option<u32>) -> Result<Self> {
+    fn at(start: u64, open: impl FnOnce(u64) -> Result<AudioFile>) -> Result<Self> {
+        // Rebuild the sinc filter's history from an integral second where
+        // the source and output clocks line up, even for 44.1 kHz material.
+        // Trim *output* frames to retain the same phase as continuous play.
+        let base = start.saturating_sub(5) / 1000 * 1000;
         Ok(Self {
-            file: AudioFile::open(path, start, selected)?,
+            file: open(base)?,
             next: None,
             filters: Vec::new(),
             pending: VecDeque::new(),
+            trim: (start - base) as usize * (Playback::RATE as usize / 1000),
             ended: false,
         })
+    }
+
+    fn imported(path: &Path, start: u64, index: &SeekIndex) -> Result<Self> {
+        Self::at(start, |base| index.open(path, base))
     }
 
     fn recorded(folder: &Path, track: usize, start: u64, last: usize) -> Result<Self> {
@@ -46,7 +56,7 @@ impl Source {
         if part > last || !super::archive::regular_file(&path) {
             return Err(ERROR);
         }
-        let mut source = Self::single(&path, start % HOUR, None)?;
+        let mut source = Self::at(start % HOUR, |base| AudioFile::open(&path, base, None))?;
         source.next = Some(NextPart {
             folder: folder.into(),
             track,
@@ -84,10 +94,13 @@ impl Source {
                 .filters
                 .get_mut(1)
                 .map(|f| f.convert(&self.file.raw, end));
-            self.pending.reserve(left.len() * 2);
+            let trim = self.trim.min(left.len());
+            self.trim -= trim;
+            self.pending.reserve((left.len() - trim) * 2);
             self.pending.extend(
                 left.iter()
                     .zip(right.as_ref().unwrap_or(&left))
+                    .skip(trim)
                     .flat_map(|(&a, &b)| [a, b]),
             );
         }
@@ -169,11 +182,11 @@ impl Studio {
                     })
                     .collect::<Result<Vec<_>>>()?
             }
-            Mode::File => vec![Some(Source::single(
-                self.input.as_deref().ok_or(ERROR)?,
-                start_ms,
-                self.audio_track,
-            )?)],
+            Mode::File => {
+                let path = self.input.as_deref().ok_or(ERROR)?;
+                let index = self.control.media.get().ok_or(ERROR)?;
+                vec![Some(Source::imported(path, start_ms, index)?)]
+            }
             Mode::Live | Mode::Text => return Err(ERROR),
         };
         Ok(Playback {
@@ -222,6 +235,43 @@ mod tests {
     use super::*;
     use crate::studio::export::{Wave, create_folder};
     use std::fs;
+
+    #[test]
+    fn seeking_a_44100_hz_import_and_a_recording_preserves_the_exact_output_phase() {
+        fn render(mut source: Source) -> Vec<f32> {
+            let mut data = [0.; 2048];
+            let mut output = Vec::new();
+            loop {
+                let n = source.mix(&mut data).unwrap();
+                if n == 0 {
+                    return output;
+                }
+                output.extend_from_slice(&data[..n]);
+                data.fill(0.);
+            }
+        }
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let path = folder.join(wave_name(0, 1));
+        let mut wav = Wave::new(&folder, 0, 44100, 1).unwrap();
+        let audio: Vec<_> = (0..44100 * 5)
+            .map(|i| ((i * 37) % 997) as f32 / 500. - 1.)
+            .collect();
+        wav.write(&audio).unwrap();
+        wav.finish().unwrap();
+        let index = crate::studio::audio::decode_file(&path, None, |_, _, _| Ok(())).unwrap();
+        let reference = render(Source::recorded(&folder, 0, 0, 1).unwrap());
+        assert_eq!(reference.len(), 48000 * 5 * 2);
+        for ms in [1, 747, 1000, 3277, 4998] {
+            let expected = &reference[ms as usize * 96..];
+            let saved = render(Source::recorded(&folder, 0, ms, 1).unwrap());
+            let imported = render(Source::imported(&path, ms, &index).unwrap());
+            assert!(saved == expected, "recording at {ms} ms");
+            assert!(imported == expected, "import at {ms} ms");
+        }
+        fs::write(&path, b"replacement file").unwrap();
+        assert!(Source::imported(&path, 2000, &index).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn only_declared_parts_play_and_missing_required_parts_fail_export() {

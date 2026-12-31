@@ -1,4 +1,9 @@
 //! Normalize speech to 16 kHz without resampling the user's recording.
+mod mp4;
+mod seek;
+mod webm;
+pub(super) use seek::SeekIndex;
+
 use super::Result;
 use crate::SAMPLE_RATE;
 use std::f64::consts::PI;
@@ -130,6 +135,7 @@ pub(super) struct AudioFile {
     total: Option<u64>,
     frames: u64,
     skip: Option<f64>,
+    live_container: Option<std::path::PathBuf>,
 }
 
 /// Stable container ID, independent of the position in the picker. Only
@@ -166,6 +172,11 @@ fn probe(path: &Path) -> Result<Box<dyn FormatReader>> {
 
 pub fn audio_tracks(path: &Path) -> Result<Vec<MediaTrack>> {
     let media = probe(path)?;
+    let tags = if media.format_info().short_name == "isomp4" {
+        mp4::languages(path).unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let codecs = registry();
     let mut available = vec![];
     let mut number = 0;
@@ -184,6 +195,7 @@ pub fn audio_tracks(path: &Path) -> Result<Vec<MediaTrack>> {
         {
             Some(s) if s.eq_ignore_ascii_case("ru") || s.eq_ignore_ascii_case("rus") => Some("ru"),
             Some(s) if s.eq_ignore_ascii_case("en") || s.eq_ignore_ascii_case("eng") => Some("en"),
+            None => tags.get(&track.id).copied(),
             _ => None,
         };
         let mut parts = vec![format!("Дорожка {number}")];
@@ -257,8 +269,12 @@ impl AudioFile {
             }
             Some(delta)
         };
+        let live_container = (media.format_info().short_name == "matroska"
+            && media.media_info().duration.is_none())
+        .then(|| path.to_owned());
         Ok(Self {
             media,
+            live_container,
             decoder,
             id,
             total,
@@ -269,8 +285,24 @@ impl AudioFile {
     }
 
     pub fn read(&mut self) -> Result<Option<(u32, usize)>> {
+        self.read_indexed(None)
+    }
+
+    fn read_indexed(&mut self, mut index: Option<&mut SeekIndex>) -> Result<Option<(u32, usize)>> {
         let bad = "Не удалось прочитать всю аудиодорожку";
-        while let Some(packet) = self.media.next_packet().map_err(|_| bad)? {
+        loop {
+            let packet = match self.media.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(symphonia::core::errors::Error::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        && self.frames > 0
+                        && self.live_container.as_deref().is_some_and(webm::complete) =>
+                {
+                    break;
+                }
+                Err(_) => return Err(bad),
+            };
             if packet.track_id != self.id {
                 continue;
             }
@@ -286,6 +318,9 @@ impl AudioFile {
                 return Err(FORMAT);
             }
             let frames = size / channels;
+            if let Some(index) = index.as_mut() {
+                index.note(&packet, self.frames + frames as u64, rate);
+            }
             if frames == 0 {
                 continue;
             }
@@ -311,14 +346,15 @@ impl AudioFile {
 }
 
 /// Stream packets instead of decoding an entire media file into RAM.
-pub fn decode_file(
+pub(super) fn decode_file(
     path: &Path,
     selected: Option<u32>,
     mut emit: impl FnMut(&[f32], u64, Option<u64>) -> Result<()>,
-) -> Result<()> {
+) -> Result<SeekIndex> {
     let mut file = AudioFile::open(path, 0, selected)?;
+    let mut index = SeekIndex::new(path, file.id)?;
     let mut converter: Option<Resampler> = None;
-    while let Some((rate, channels)) = file.read()? {
+    while let Some((rate, channels)) = file.read_indexed(Some(&mut index))? {
         let filter = match &mut converter {
             Some(c) if c.rate != rate || c.channels != channels => return Err(FORMAT),
             Some(c) => c,
@@ -328,7 +364,8 @@ pub fn decode_file(
         emit(&samples, file.frames, file.total)?;
     }
     let mut converter = converter.ok_or("Аудиодорожка пуста")?;
-    emit(&converter.convert(&[], true), file.frames, file.total)
+    emit(&converter.convert(&[], true), file.frames, file.total)?;
+    Ok(index)
 }
 
 #[cfg(test)]

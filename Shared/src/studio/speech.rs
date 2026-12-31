@@ -232,6 +232,9 @@ fn infer(
                 .map(|n| (frames.saturating_mul(100) / n).min(99) as u8);
             Ok(())
         })
+        .map(|index| {
+            let _ = control.media.set(index);
+        })
     } else {
         for block in speech {
             lanes[block.track].push(control, &block.pcm, true);
