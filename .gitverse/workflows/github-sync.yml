@@ -1,6 +1,8 @@
 name: Sync DickTator from GitHub
 
 on:
+  push:
+    branches: [sync/gitverse-releases]
   schedule:
     - cron: '38 * * * *'
   workflow_dispatch:
@@ -43,3 +45,21 @@ jobs:
             cat "$report/missing"
             exit 1
           fi
+
+      - name: Check release API access
+        env:
+          GITVERSE_TOKEN: ${{ gitverse.token }}
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import os
+
+          for path in ("", "/releases"):
+              client = http.client.HTTPSConnection("api.gitverse.ru", timeout=20)
+              client.request("GET", "/repos/elay/DickTator" + path, headers={
+                  "Authorization": "Bearer " + os.environ["GITVERSE_TOKEN"],
+                  "Accept": "application/vnd.gitverse.object+json;version=1",
+              })
+              print("GitVerse HTTP", path or "/repo", client.getresponse().status)
+              client.close()
+          PY
