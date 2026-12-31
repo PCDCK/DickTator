@@ -1,0 +1,2645 @@
+diff --git a/Shared/src/language.rs b/Shared/src/language.rs
+--- a/Shared/src/language.rs
++++ b/Shared/src/language.rs
+@@ -49,6 +49,15 @@
+ pub(crate) fn phrase_language<'a>(
+     pieces: impl IntoIterator<Item = &'a str>,
+ ) -> Option<crate::studio::SpokenLanguage> {
++    phrase_with_context(pieces, None)
++}
++
++/// TinyASR can commit the last word separately. A short continuation in
++/// the same script may keep an existing correction. It cannot start one.
++pub(crate) fn phrase_with_context<'a>(
++    pieces: impl IntoIterator<Item = &'a str>,
++    continuing: Option<crate::studio::SpokenLanguage>,
++) -> Option<crate::studio::SpokenLanguage> {
+     use crate::studio::SpokenLanguage::{English, Russian};
+     let mut language = None;
+     let (mut words, mut letters, mut prose) = (0, 0, false);
+@@ -76,7 +85,7 @@
+             words += usize::from(count > 0);
+         }
+     }
+-    language.filter(|_| words >= 3 && letters >= 12 && prose)
++    language.filter(|&lang| prose && ((words >= 3 && letters >= 12) || continuing == Some(lang)))
+ }
+ 
+ #[cfg(test)]
+diff --git a/Shared/src/studio/archive.rs b/Shared/src/studio/archive.rs
+--- a/Shared/src/studio/archive.rs
++++ b/Shared/src/studio/archive.rs
+@@ -176,6 +176,7 @@
+             stop: AtomicBool::new(true),
+             clock: Mutex::new(Clock {
+                 start: None,
++                end: None,
+                 before: Duration::ZERO,
+                 gains: vec![],
+             }),
+diff --git a/Shared/src/studio/mod.rs b/Shared/src/studio/mod.rs
+--- a/Shared/src/studio/mod.rs
++++ b/Shared/src/studio/mod.rs
+@@ -309,6 +309,7 @@
+ 
+ struct Clock {
+     start: Option<Instant>,
++    end: Option<Arc<OnceLock<Instant>>>,
+     before: Duration,
+     gains: Vec<Gain>,
+ }
+@@ -343,8 +344,16 @@
+ }
+ 
+ impl Clock {
++    fn cutoff(&self) -> Option<Instant> {
++        self.end.as_ref()?.get().copied()
++    }
+     fn duration(&self) -> Duration {
+-        self.before + self.start.map_or(Duration::ZERO, |t| t.elapsed())
++        self.before
++            + self.start.map_or(Duration::ZERO, |start| {
++                self.cutoff()
++                    .unwrap_or_else(Instant::now)
++                    .saturating_duration_since(start)
++            })
+     }
+     fn set_paused(&mut self, paused: bool) {
+         self.before = self.duration();
+@@ -436,6 +445,18 @@
+     /// before the first device started. This preserves the first frames while
+     /// allowing all devices to start before any recording files are created.
+     pub fn start_with_origin(config: Config, assets: Assets, origin: Instant) -> Result<Self> {
++        Self::start_with_input_clock(config, assets, origin, None)
++    }
++
++    /// Freeze the recording timeline at the user's stop request, independently
++    /// of device shutdown. The driver limits each packet to frames before
++    /// this same instant, drains those frames, then calls stop() as usual.
++    pub fn start_with_input_clock(
++        config: Config,
++        assets: Assets,
++        origin: Instant,
++        end: Option<Arc<OnceLock<Instant>>>,
++    ) -> Result<Self> {
+         config.validate()?;
+         if config.mode == Mode::File
+             && let Some(file) = config.input.as_deref().filter(|p| is_project(p))
+@@ -458,6 +479,7 @@
+             stop: AtomicBool::new(false),
+             clock: Mutex::new(Clock {
+                 start: Some(origin),
++                end,
+                 before: Duration::ZERO,
+                 gains: (0..config.tracks.len())
+                     .map(|i| Gain {
+@@ -554,7 +576,7 @@
+     /// never change the microphone, speaker or other application's volume.
+     pub fn set_gain(&self, track: usize, percent: u16) -> bool {
+         let mut clock = self.control.time();
+-        if !self.mode.streams() || self.stopping() || percent > 200 {
++        if !self.mode.streams() || self.stopping() || clock.cutoff().is_some() || percent > 200 {
+             return false;
+         }
+         let now = clock.duration();
+@@ -600,6 +622,12 @@
+         let frames = samples.len() / channels;
+         let elapsed = start.elapsed();
+         let (skip, end, timed) = clock.placement(elapsed, age, rate, frames);
++        // When the last packet arrives late, the driver's clock can be a
++        // few frames ahead of ours. Do not extend the file to callback time.
++        let end = match clock.cutoff() {
++            Some(limit) => end.min(clock.before + limit.saturating_duration_since(start)),
++            None => end,
++        };
+         if frames > 0 && skip == frames {
+             return !self.stopping();
+         }
+@@ -629,7 +657,7 @@
+             return;
+         }
+         let mut clock = self.control.time();
+-        if !self.stopping() {
++        if !self.stopping() && clock.cutoff().is_none() {
+             clock.set_paused(paused);
+         }
+     }
+@@ -823,11 +851,8 @@
+         assert_eq!(matching_indices(&repeats, " "), [0, 1, 2]);
+     }
+ 
+-    #[test]
+-    #[ignore = "requires the pinned speech models"]
+-    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
+-        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+-        let job = Studio::start(
++    fn recording(dir: &Path) -> (Config, Assets) {
++        (
+             Config {
+                 mode: Mode::Record,
+                 tracks: vec![Track {
+@@ -837,7 +862,7 @@
+                 translate: false,
+                 text: String::new(),
+                 input: None,
+-                output: Some(dir.clone()),
++                output: Some(dir.to_owned()),
+                 audio_track: None,
+                 fallback_language: None,
+                 initial_gain: vec![],
+@@ -847,7 +872,46 @@
+                 translations: "unused".into(),
+             },
+         )
+-        .unwrap();
++    }
++
++    #[test]
++    #[ignore = "requires the pinned speech models"]
++    fn a_late_driver_drains_the_last_packet_without_extending_the_saved_wave() {
++        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
++        let (config, assets) = recording(&dir);
++        let stop = Arc::new(OnceLock::new());
++        let at = Instant::now() - Duration::from_secs(1);
++        let origin = at - Duration::from_millis(100);
++        let job =
++            Studio::start_with_input_clock(config, assets, origin, Some(stop.clone())).unwrap();
++        stop.set(at).unwrap();
++        // The already-captured packet returns after Stop. Neither late controls
++        // nor device teardown may shift its time or extend the WAV with silence.
++        job.pause(true);
++        assert!(!job.set_gain(0, 0));
++        assert!(job.feed_timed(0, 48_000, 1, &[0.5; 4800], Some(origin.elapsed())));
++        job.stop();
++        let deadline = Instant::now() + Duration::from_secs(30);
++        while !job.snapshot().done {
++            assert!(Instant::now() < deadline);
++            thread::sleep(Duration::from_millis(20));
++        }
++        let view = job.snapshot();
++        assert_eq!(view.error, "");
++        assert_eq!(view.duration_ms, 100);
++        let path = view.folder.unwrap().join(export::wave_name(0, 1));
++        let wav = hound::WavReader::open(path).unwrap();
++        assert_eq!(wav.duration(), 4800);
++        assert!(wav.into_samples::<i16>().all(|s| s.unwrap() == 16_384));
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    #[ignore = "requires the pinned speech models"]
++    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
++        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
++        let (config, assets) = recording(&dir);
++        let job = Studio::start(config, assets).unwrap();
+         assert!(job.feed(0, 16000, 1, &[0.2; 8000]));
+         assert!(job.feed(0, 44100, 1, &[0.2; 441]));
+         let deadline = Instant::now() + Duration::from_secs(30);
+@@ -975,9 +1039,28 @@
+     }
+ 
+     #[test]
++    fn stopping_a_buffered_device_freezes_the_clock_before_it_returns() {
++        let stop = Arc::new(OnceLock::new());
++        let at = Instant::now() - Duration::from_secs(3);
++        let mut clock = Clock {
++            start: Some(at - Duration::from_millis(650)),
++            before: Duration::from_secs(2),
++            end: Some(stop.clone()),
++            gains: vec![],
++        };
++        assert!(clock.duration() >= Duration::from_millis(5650));
++        assert!(stop.set(at).is_ok());
++        assert_eq!(clock.duration(), Duration::from_millis(2650));
++        assert!(stop.set(Instant::now()).is_err());
++        clock.set_paused(true);
++        assert_eq!(clock.duration(), Duration::from_millis(2650));
++    }
++
++    #[test]
+     fn resume_cuts_pre_boundary_samples_out_of_a_delayed_device_buffer() {
+         let paused = Clock {
+             start: None,
++            end: None,
+             before: Duration::from_secs(8),
+             gains: vec![],
+         };
+diff --git a/Shared/src/studio/speech.rs b/Shared/src/studio/speech.rs
+--- a/Shared/src/studio/speech.rs
++++ b/Shared/src/studio/speech.rs
+@@ -16,7 +16,7 @@
+     samples: u64,
+     cues: Phrases<'a>,
+     last_draft: Option<Instant>,
+-    needs_preview: bool,
++    preview: Option<&'a Direction<'a>>,
+ }
+ 
+ /// File and live decoders publish the same timed, searchable phrases.
+@@ -28,6 +28,7 @@
+     offset_ms: u64,
+     language: Option<super::SpokenLanguage>,
+     last_word: Option<Word>,
++    correction: Option<(super::SpokenLanguage, u64)>,
+     last_end: u64,
+ }
+ 
+@@ -41,18 +42,26 @@
+             offset_ms: 0,
+             language: None,
+             last_word: None,
++            correction: None,
+             last_end: 0,
+         }
+     }
+ 
+     // An explicit selection bypasses script inference entirely. Only the
+     // language assigned to this phrase and its translation can change.
+-    fn source<'b>(
++    fn evidence<'b>(
+         &self,
++        start: f32,
+         parts: impl IntoIterator<Item = &'b str>,
+     ) -> Option<super::SpokenLanguage> {
+-        self.language
+-            .map(|selected| crate::language::phrase_language(parts).unwrap_or(selected))
++        self.language?;
++        // TinyASR aligns neighbouring words on a 40 ms grid. Carry the
++        // correction across a split commit only within that word gap.
++        let begin_ms = ((start * 1000.).round() as u64).saturating_sub(self.lead_ms);
++        let previous = self
++            .correction
++            .and_then(|(lang, end)| (begin_ms <= end.saturating_add(120)).then_some(lang));
++        crate::language::phrase_with_context(parts, previous)
+     }
+ 
+     fn direction(&self, source: Option<super::SpokenLanguage>) -> Option<&'a Direction<'a>> {
+@@ -84,7 +93,12 @@
+             if cues.is_empty() {
+                 continue;
+             }
+-            let source = self.source(cues.iter().map(|c| c.original.as_str()));
++            let source = self
++                .evidence(sentence[0].start, cues.iter().map(|c| c.original.as_str()))
++                .or(self.language);
++            self.correction = source
++                .filter(|_| source != self.language)
++                .map(|lang| (lang, self.last_end));
+             if let Some(direction) = self.direction(source) {
+                 let engine = direction.model()?;
+                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
+@@ -192,7 +206,7 @@
+ impl Lane<'_> {
+     fn reset_draft(&mut self, control: &Control) {
+         self.last_draft = None;
+-        self.needs_preview = false;
++        self.preview = None;
+         let mut state = control.lock();
+         let meter = &mut state.view.meters[self.cues.index];
+         meter.draft.clear();
+@@ -226,6 +240,7 @@
+                     }
+                     self.cues.last_end = 0;
+                     self.cues.last_word = None;
++                    self.cues.correction = None;
+                     self.cues.commit(control, &words, limit)?;
+                     self.reset_draft(control);
+                 }
+@@ -234,17 +249,18 @@
+                     append(&mut draft, &open);
+                     append(&mut draft, &tail);
+                     let next = suffix(&draft, 300).to_owned();
+-                    let evidence = self
+-                        .cues
+-                        .language
+-                        .and_then(|_| crate::language::phrase_language([next.as_str()]));
++                    let evidence = open
++                        .first()
++                        .or(tail.first())
++                        .and_then(|first| self.cues.evidence(first.start, [next.as_str()]));
++                    let direction = self.cues.direction(evidence.or(self.cues.language));
+                     let mut state = control.lock();
+                     let meter = &mut state.view.meters[self.cues.index];
+                     if meter.draft != next {
+                         // A correction can even flip a negation. Never show the
+                         // previous translation underneath the new draft.
+                         meter.translated.clear();
+-                        self.needs_preview = !next.is_empty() && self.cues.translator.is_some();
++                        self.preview = direction.filter(|_| !next.is_empty());
+                         if evidence.is_some() {
+                             meter.language = evidence;
+                         }
+@@ -264,7 +280,7 @@
+             samples: 0,
+             cues,
+             last_draft: None,
+-            needs_preview: false,
++            preview: None,
+         })
+     }
+ 
+@@ -275,18 +291,14 @@
+             self.update(control, events)?;
+         }
+         // Retry a deferred draft even when the next block is silence.
+-        if self.needs_preview
++        if let Some(engine) = self.preview
+             && self
+                 .last_draft
+                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+         {
+-            self.needs_preview = false;
++            self.preview = None;
+             self.last_draft = Some(Instant::now());
+             let draft = control.lock().view.meters[self.cues.index].draft.clone();
+-            let source = self.cues.source([draft.as_str()]);
+-            let Some(engine) = self.cues.direction(source) else {
+-                return Ok(());
+-            };
+             let preview = engine.model()?.translate(&draft);
+             control.lock().view.meters[self.cues.index].translated = preview;
+         }
+@@ -549,31 +561,121 @@
+         let en = Direction::new(path, "en");
+         let mut cues = Phrases::new(0, Some(&ru));
+         let speech = ["Hello, how are you?"];
+-        assert_eq!(cues.source(speech), None);
++        assert_eq!(cues.evidence(0., speech), None);
+         assert!(std::ptr::eq(cues.direction(None).unwrap(), &ru));
+ 
+         cues.language = Some(Russian);
+         cues.alternate = Some(&en);
+-        let source = cues.source(speech);
++        let source = cues.evidence(0., speech).or(cues.language);
+         assert_eq!(source, Some(English));
+         assert!(std::ptr::eq(cues.direction(source).unwrap(), &en));
+         assert_eq!(cues.language, Some(Russian));
+-        assert_eq!(cues.source(["London"]), Some(Russian));
+-        assert_eq!(
+-            cues.source(["Проверим связь", "hello world"]),
+-            Some(Russian)
+-        );
++        assert_eq!(cues.evidence(0., ["London"]), None);
++        assert_eq!(cues.evidence(0., ["Проверим связь", "hello world"]), None);
+         assert!(std::ptr::eq(
+-            cues.direction(cues.source(["Всё в порядке."])).unwrap(),
++            cues.direction(cues.evidence(0., ["Всё в порядке."]).or(cues.language))
++                .unwrap(),
+             &ru
+         ));
+ 
+         // An auto project still records the corrected language with translation off.
+         let mut no_translation = Phrases::new(0, None);
+         no_translation.language = Some(English);
+-        let source = no_translation.source(["Сегодня", "отличная погода."]);
++        let source = no_translation.evidence(0., ["Сегодня", "отличная погода."]);
+         assert_eq!(source, Some(Russian));
+         assert!(no_translation.direction(source).is_none());
++    }
++
++    #[test]
++    fn a_short_tail_keeps_the_language_only_at_a_matching_word_boundary() {
++        use super::super::SpokenLanguage::{English, Russian};
++        for (chosen, actual, tail, different) in [
++            (Russian, English, "today.", "Нет."),
++            (English, Russian, "сегодня.", "No."),
++        ] {
++            let mut cues = Phrases::new(0, None);
++            cues.language = Some(chosen);
++            cues.last_end = 9800;
++            cues.offset_ms = 40000;
++            assert_eq!(cues.evidence(10., [tail]), None);
++            cues.correction = Some((actual, cues.last_end));
++            assert_eq!(cues.evidence(10., [tail]), Some(actual));
++            assert_eq!(cues.evidence(10.12, [tail]), Some(actual));
++            for word in [
++                different,
++                "42",
++                "https://example.org",
++                "Windows",
++                "API",
++                "test или нет",
++            ] {
++                assert_eq!(cues.evidence(10., [word]), None);
++            }
++            assert_eq!(cues.evidence(10.16, [tail]), None);
++            cues.language = None;
++            assert_eq!(cues.evidence(10., [tail]), None);
++        }
++    }
++
++    #[test]
++    fn a_split_commit_updates_only_its_own_track_and_keeps_real_replies() {
++        use super::super::{
++            Clock, Meter,
++            SpokenLanguage::{English, Russian},
++        };
++        let control = Control {
++            restore_waveform: std::sync::Once::new(),
++            state: Default::default(),
++            waveform: Default::default(),
++            media: Default::default(),
++            stop: Default::default(),
++            clock: std::sync::Mutex::new(Clock {
++                start: None,
++                end: None,
++                before: Duration::ZERO,
++                gains: Vec::new(),
++            }),
++        };
++        control.lock().view.meters = vec![Meter::default(); 2];
++        let mut a = Phrases::new(0, None);
++        let mut b = Phrases::new(1, None);
++        a.language = Some(Russian);
++        b.language = Some(Russian);
++        a.offset_ms = 5000;
++        let word = |text: &str, start: f32, end: f32| Word {
++            text: text.to_owned(),
++            start,
++            end,
++            join: false,
++        };
++        a.commit(
++            &control,
++            &[
++                word("The", 0.2, 0.4),
++                word("weather", 0.4, 0.9),
++                word("is", 0.9, 1.),
++                word("nice", 1., 1.2),
++            ],
++            2000,
++        )
++        .unwrap();
++        let tail = word("today.", 1.2, 1.6);
++        a.commit(&control, std::slice::from_ref(&tail), 2000)
++            .unwrap();
++        b.commit(&control, &[tail], 2000).unwrap();
++        {
++            let state = control.lock();
++            assert_eq!(state.cues[1].language, Some(English));
++            assert_eq!((state.cues[1].start, state.cues[1].end), (6000, 6400));
++            assert_eq!(state.cues[2].language, Some(Russian));
++            assert_eq!(state.view.meters[0].language, Some(English));
++            assert_eq!(state.view.meters[1].language, Some(Russian));
++        }
++        a.commit(&control, &[word("Да.", 1.6, 1.92)], 2000).unwrap();
++        let state = control.lock();
++        assert_eq!(state.cues[3].language, Some(Russian));
++        assert_eq!(state.cues[3].original, "Да.");
++        assert_eq!(state.view.meters[0].language, Some(Russian));
+     }
+ 
+     #[test]
+diff --git a/Windows/src/desktop/audio.rs b/Windows/src/desktop/audio.rs
+--- a/Windows/src/desktop/audio.rs
++++ b/Windows/src/desktop/audio.rs
+@@ -1,14 +1,14 @@
+ //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
+-use super::Com;
++use super::{Com, driver::Access};
+ use std::{
+     ptr, slice,
+     sync::{OnceLock, mpsc},
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ use windows::{
+     Win32::{
+         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+-        Foundation::{E_CHANGED_STATE, E_FAIL},
++        Foundation::{E_ABORT, E_CHANGED_STATE, E_FAIL},
+         Media::{Audio::*, Multimedia::WAVE_FORMAT_IEEE_FLOAT},
+         System::Com::{
+             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
+@@ -42,7 +42,32 @@
+     }
+     let now = u128::from(u64::try_from(now).ok()?) * 10_000_000 / u128::from(hz);
+     let delay = u64::try_from(now).ok()?.checked_sub(first)?;
+-    Some(Duration::from_nanos(delay.checked_mul(100)?))
++    // Match the Studio clock's upper bound on a trustworthy timestamp.
++    let age = Duration::from_nanos(delay.checked_mul(100)?);
++    (age <= Duration::from_secs(30)).then_some(age)
++}
++
++// Frame counts are per channel. Keep complete frames before the stop,
++// independently for every GetBuffer, even across loopback discontinuities.
++fn retained_frames(
++    frames: u32,
++    rate: u32,
++    age: Option<Duration>,
++    delay: Duration,
++    stopped_after: Option<Duration>,
++) -> usize {
++    let scale = |time: Duration| time.as_nanos() * u128::from(rate);
++    let frames = u128::from(frames);
++    match age {
++        Some(age) => (scale(age.saturating_sub(delay)) / 1_000_000_000).min(frames) as usize,
++        // Without QPC the packet must end before GetBuffer returned, or
++        // before Stop returned if this stream already stopped successfully.
++        // A different client's Stop may have held up our final drain.
++        None => {
++            let late = stopped_after.unwrap_or(delay);
++            frames.saturating_sub(scale(late).div_ceil(1_000_000_000)) as usize
++        }
++    }
+ }
+ 
+ pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
+@@ -96,6 +121,14 @@
+ }
+ 
+ impl DictationMic {
++    pub fn reserve(&self) -> std::result::Result<std::sync::Arc<Access>, &'static str> {
++        let id = match self {
++            Self::Selected(id) => id.as_str(),
++            Self::PendingDefault(_) => "",
++        };
++        Access::microphone(id).reserve()
++    }
++
+     pub fn deferred(id: &str) -> Self {
+         if !id.is_empty() {
+             return Self::Selected(id.to_owned());
+@@ -103,6 +136,10 @@
+         // This runs only for a pending press in a verified editor. No
+         // persistent watcher, device activation or COM call on the UI thread.
+         let (send, snapshot) = mpsc::channel();
++        let Ok(lease) = Access::DefaultProbe.reserve() else {
++            // Never reuse a snapshot from an earlier press.
++            return Self::PendingDefault(snapshot);
++        };
+         let _ = std::thread::Builder::new()
+             .name("check-input".into())
+             .spawn(move || {
+@@ -113,7 +150,9 @@
+                         Ok(take_string(device.GetId()?))
+                     }
+                 };
+-                if let Ok(id) = read()
++                let result = read();
++                drop(lease);
++                if let Ok(id) = result
+                     && !id.is_empty()
+                 {
+                     let _ = send.send(id);
+@@ -160,6 +199,7 @@
+     received: bool,
+     loopback: bool,
+     started: bool,
++    stopped_at: Option<Instant>,
+     _com: Com,
+ }
+ 
+@@ -188,7 +228,12 @@
+     pub fn open(mic: &DictationMic, requested: impl Fn() -> bool) -> Result<Option<Self>> {
+         let Some(mut input) = while_requested(&requested, || {
+             let (id, expected) = mic.request()?;
+-            Self::prepare_checked(&Source::Mic(id.into()), true, expected.as_deref())
++            Self::prepare_checked(
++                &Source::Mic(id.into()),
++                true,
++                expected.as_deref(),
++                &requested,
++            )
+         })?
+         else {
+             return Ok(None);
+@@ -197,39 +242,60 @@
+         Ok(while_requested(&requested, || input.start())?.map(|()| input))
+     }
+ 
+-    pub fn prepare(source: &Source, dictation: bool) -> Result<Self> {
+-        Self::prepare_checked(source, dictation, None)
+-    }
+-
+-    fn prepare_checked(source: &Source, dictation: bool, expected: Option<&str>) -> Result<Self> {
++    pub fn prepare(source: &Source, requested: &impl Fn() -> bool) -> Result<Self> {
++        Self::prepare_checked(source, false, None, requested)
++    }
++
++    fn prepare_checked(
++        source: &Source,
++        dictation: bool,
++        expected: Option<&str>,
++        requested: &impl Fn() -> bool,
++    ) -> Result<Self> {
++        let check = || -> Result<()> {
++            if requested() {
++                Ok(())
++            } else {
++                Err(E_ABORT.into())
++            }
++        };
+         let com = Com::worker()?;
++        check()?;
+         let loopback = !matches!(source, Source::Mic(_));
+         let mut process = None;
+         unsafe {
+             let client: IAudioClient = match source {
+                 Source::Mic(id) => {
+                     let devices = enumerator()?;
++                    check()?;
+                     let device = if id.is_empty() {
+                         devices.GetDefaultAudioEndpoint(eCapture, eConsole)?
+                     } else {
+                         devices.GetDevice(&HSTRING::from(id))?
+                     };
+-                    if let Some(expected) = expected
+-                        && take_string(device.GetId()?) != expected
+-                    {
+-                        return Err(E_CHANGED_STATE.into());
++                    if let Some(expected) = expected {
++                        check()?;
++                        if take_string(device.GetId()?) != expected {
++                            return Err(E_CHANGED_STATE.into());
++                        }
+                     }
++                    check()?;
+                     device.Activate(CLSCTX_ALL, None)?
+                 }
+-                Source::Speakers => enumerator()?
+-                    .GetDefaultAudioEndpoint(eRender, eConsole)?
+-                    .Activate(CLSCTX_ALL, None)?,
++                Source::Speakers => {
++                    let devices = enumerator()?;
++                    check()?;
++                    let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
++                    check()?;
++                    device.Activate(CLSCTX_ALL, None)?
++                }
+                 Source::Application(app) => {
+-                    let (client, owner) = app.open()?;
++                    let (client, owner) = app.open(requested)?;
+                     process = Some(owner);
+                     client
+                 }
+             };
++            check()?;
+             let channels = if loopback {
+                 2
+             } else {
+@@ -261,6 +327,7 @@
+             if loopback {
+                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+             }
++            check()?;
+             client.Initialize(
+                 AUDCLNT_SHAREMODE_SHARED,
+                 flags,
+@@ -269,6 +336,7 @@
+                 &format,
+                 None,
+             )?;
++            check()?;
+             let reader = client.GetService()?;
+             Ok(Self {
+                 reader,
+@@ -279,6 +347,7 @@
+                 received: false,
+                 loopback,
+                 started: false,
++                stopped_at: None,
+                 _com: com,
+             })
+         }
+@@ -286,6 +355,7 @@
+ 
+     pub fn start(&mut self) -> Result<()> {
+         unsafe { self.client.Start()? }
++        self.stopped_at = None;
+         self.started = true;
+         Ok(())
+     }
+@@ -293,17 +363,33 @@
+     pub fn stop(&mut self) -> Result<()> {
+         if self.started {
+             unsafe { self.client.Stop()? }
++            self.stopped_at = Some(Instant::now());
+             self.started = false;
+         }
+         Ok(())
+     }
+ 
++    #[cfg(test)]
+     pub fn read(&mut self, buffer: &mut Vec<f32>) -> Result<()> {
+-        self.read_timed(buffer).map(|_| ())
+-    }
+-
+-    pub fn read_timed(&mut self, buffer: &mut Vec<f32>) -> Result<Option<Duration>> {
++        self.read_until(buffer, &OnceLock::new()).map(|_| ())
++    }
++
++    pub fn read_until(
++        &mut self,
++        buffer: &mut Vec<f32>,
++        stop: &OnceLock<Instant>,
++    ) -> Result<Option<Duration>> {
++        self.read_with_cutoff(buffer, &|| stop.get().copied())
++    }
++
++    pub fn read_with_cutoff(
++        &mut self,
++        buffer: &mut Vec<f32>,
++        cutoff: &impl Fn() -> Option<Instant>,
++    ) -> Result<Option<Duration>> {
++        let offset = buffer.len();
+         let mut first = None;
++        let mut untimed_end = None;
+         if self.process.as_ref().is_some_and(|p| !p.alive()) {
+             return Err(E_FAIL.into());
+         }
+@@ -321,9 +407,32 @@
+                 if frames == 0 {
+                     break;
+                 }
+-                let samples = frames as usize * self.channels;
+-                if buffer.is_empty() && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 {
+-                    first = Some(timestamp);
++                // Stop or key-up can occur *inside* any of these WASAPI calls.
++                let stamp = (timestamp != 0
++                    && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
++                    .then_some(timestamp);
++                let stop = cutoff();
++                let kept = match stop {
++                    None => frames as usize,
++                    Some(end) => retained_frames(
++                        frames,
++                        self.rate,
++                        stamp.and_then(packet_age),
++                        end.elapsed(),
++                        self.stopped_at
++                            .map(|stopped| stopped.saturating_duration_since(end)),
++                    ),
++                };
++                if kept == 0 {
++                    self.reader.ReleaseBuffer(frames)?;
++                    break;
++                }
++                let samples = kept * self.channels;
++                if buffer.len() == offset {
++                    first = stamp;
++                }
++                if first.is_none() {
++                    untimed_end = Some(stop.unwrap_or_else(Instant::now));
+                 }
+                 // Loopback may have no packets while the selected app is
+                 // silent. The writer aligns these intervals to the same clock.
+@@ -359,9 +468,18 @@
+                 }
+                 self.reader.ReleaseBuffer(frames)?;
+                 self.received = true;
+-                if buffer.len() >= 32_768 {
++                if kept < frames as usize || buffer.len() >= 32_768 {
+                     break;
+                 }
++            }
++            // A late ReleaseBuffer or GetNextPacketSize must not slide
++            // previously read, untimestamped audio forward to the stop.
++            if let Some(end) = untimed_end
++                && let Some(stop) = cutoff()
++            {
++                let frames = (buffer.len() - offset) / self.channels;
++                let span = Duration::from_secs_f64(frames as f64 / f64::from(self.rate));
++                return Ok(Some(end.min(stop).elapsed() + span));
+             }
+             Ok(first.and_then(packet_age))
+         }
+@@ -378,6 +496,42 @@
+ mod tests {
+     use super::*;
+     use std::{thread::sleep, time::Duration};
++
++    #[test]
++    fn delayed_wasapi_reads_preserve_only_frames_before_key_up_or_stop() {
++        let delay = Duration::from_secs(3);
++        let frames =
++            |age| retained_frames(160, 16_000, Some(Duration::from_millis(age)), delay, None);
++        // Several queued packets, then a discontinuity and a late packet.
++        assert_eq!(
++            [frames(3020), frames(3010), frames(3005), frames(2900)],
++            [160, 160, 80, 0]
++        );
++        let stereo = retained_frames(480, 48_000, Some(Duration::from_millis(3005)), delay, None);
++        assert_eq!(stereo * 2, 480);
++        assert_eq!(frames(3000), 0);
++    }
++
++    #[test]
++    fn a_missing_packet_timestamp_cannot_admit_a_late_sample() {
++        let frames = |delay| retained_frames(160, 16_000, None, delay, None);
++        assert_eq!(frames(Duration::ZERO), 160);
++        assert_eq!(frames(Duration::from_millis(5)), 80);
++        assert_eq!(frames(Duration::from_nanos(5_000_001)), 79);
++        assert_eq!(frames(Duration::from_secs(1)), 0);
++        // An untimestamped microphone stopped 1 ms after the request.
++        // A 4 s stall on a second endpoint cannot cost another 9 ms.
++        assert_eq!(
++            retained_frames(
++                160,
++                16_000,
++                None,
++                Duration::from_secs(4),
++                Some(Duration::from_millis(1))
++            ),
++            144
++        );
++    }
+ 
+     #[test]
+     fn key_up_during_a_device_call_discards_a_late_success_or_error() {
+diff --git a/Windows/src/desktop/dictation.rs b/Windows/src/desktop/dictation.rs
+--- a/Windows/src/desktop/dictation.rs
++++ b/Windows/src/desktop/dictation.rs
+@@ -4,7 +4,7 @@
+     App, CANCEL, DICTATION_STOP, INTERRUPTED, Phase,
+     audio::DictationMic,
+     concealed, down,
+-    engine::{Event, Recording},
++    engine::{Event, MIN_HOLD, Recording, StartError},
+     paint,
+     settings::{KEYS, Settings},
+     target::{Outcome, Target},
+@@ -13,17 +13,12 @@
+     interface::tr,
+     recognition::{SPEECH_LANGUAGES, speech_index},
+ };
+-use std::{
+-    sync::mpsc::TryRecvError,
+-    time::{Duration, Instant},
+-};
++use std::time::{Duration, Instant};
+ use windows_sys::Win32::{
+     Foundation::HWND,
+     System::SystemInformation::GetTickCount64,
+     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow},
+ };
+-
+-const MIN_HOLD: Duration = Duration::from_millis(180);
+ 
+ // WM_HOTKEY records a wrapping millisecond count when posted. Include
+ // queueing in the deadline. A press that sat in the queue during a
+@@ -267,14 +262,26 @@
+         };
+         let key = KEYS[self.prefs.key].1;
+         let language = self.prefs.language;
+-        let Some(recording) = self
++        let recording = match self
+             .engine
+             .start(SPEECH_LANGUAGES[language], mic, move || down(key))
+-        else {
+-            self.phase = Phase::Failed;
+-            self.reset();
+-            self.ui.show();
+-            return;
++        {
++            Ok(recording) => recording,
++            Err(StartError::Model) => {
++                self.phase = Phase::Failed;
++                self.reset();
++                self.ui.show();
++                return;
++            }
++            Err(StartError::Audio(error)) => {
++                self.notice(
++                    tr("Не удалось начать запись", "Could not start recording"),
++                    error,
++                    None,
++                    None,
++                );
++                return;
++            }
+         };
+         INTERRUPTED.set(false);
+         DICTATION_STOP.replace(Some(recording.cancelled.clone()));
+@@ -342,17 +349,13 @@
+             self.reset();
+             return;
+         }
++        if !gesture.released {
++            gesture.recording.observe_key(down(KEYS[self.prefs.key].1));
++        }
+         if gesture.target.as_ref().is_some_and(|t| !t.current()) {
+             gesture.target = None;
+         }
+-        loop {
+-            let event = match gesture.recording.events.try_recv() {
+-                Ok(event) => event,
+-                Err(TryRecvError::Empty) => return,
+-                Err(TryRecvError::Disconnected) => {
+-                    Event::Error(tr("Распознавание прервано", "Transcription interrupted"))
+-                }
+-            };
++        while let Some(event) = gesture.recording.poll() {
+             match event {
+                 Event::Listening if !gesture.released => self
+                     .ui
+diff --git a/Windows/src/desktop/discovery.rs b/Windows/src/desktop/discovery.rs
+--- a/Windows/src/desktop/discovery.rs
++++ b/Windows/src/desktop/discovery.rs
+@@ -1,6 +1,6 @@
+ //! WASAPI device and session enumeration can wait on drivers. Deliver a plain
+ //! data snapshot to the owning STA. Never move COM objects across apartments.
+-use super::{Com, audio, loopback};
++use super::{Com, audio, driver::Access, loopback};
+ use std::{
+     sync::mpsc::{self, Receiver, TryRecvError},
+     thread,
+@@ -38,6 +38,10 @@
+         if !refresh && time.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+             return;
+         }
++        // A lock/suspend discards the receiver, not a blocked driver call.
++        let Ok(lease) = Access::Discovery.reserve() else {
++            return;
++        };
+         let (tx, rx) = mpsc::sync_channel(1);
+         let destination = window as usize;
+         let task = thread::Builder::new()
+@@ -55,6 +59,7 @@
+                 } else {
+                     Devices::default()
+                 };
++                drop(lease);
+                 if tx.send(snapshot).is_ok() {
+                     // Wakeup only. No pointer, device name or process data in the message.
+                     unsafe {
+diff --git a/Windows/src/desktop/driver.rs b/Windows/src/desktop/driver.rs
+new file mode 100644
+--- /dev/null
++++ b/Windows/src/desktop/driver.rs
+@@ -0,0 +1,236 @@
++//! A synchronous COM call may outlive the user's request. The MTA worker
++//! keeps its reservation until every client has actually been dropped.
++//! UI cancellation revokes permission to start, never the reservation.
++use super::audio::Source;
++use crate::interface::tr;
++use std::{
++    sync::{Arc, Mutex, Weak},
++    time::{Duration, Instant},
++};
++
++pub(super) enum Access {
++    DefaultProbe,
++    Discovery,
++    Automation,
++    Capture { mic: Option<String>, output: bool },
++}
++
++impl Access {
++    pub fn microphone(id: &str) -> Self {
++        Self::Capture {
++            mic: Some(id.into()),
++            output: false,
++        }
++    }
++
++    pub fn group(sources: &[Source]) -> Self {
++        let mut mic = None;
++        let mut output = false;
++        for source in sources {
++            match source {
++                Source::Mic(id) if mic.is_none() => mic = Some(id.clone()),
++                Source::Mic(_) => mic = Some(String::new()),
++                _ => output = true,
++            }
++        }
++        Self::Capture { mic, output }
++    }
++
++    pub fn reserve(self) -> Result<Arc<Self>, &'static str> {
++        static ACTIVE: Mutex<Vec<Weak<Access>>> = Mutex::new(Vec::new());
++        // Never wait for a worker on the UI thread. No lock is held during
++        // COM calls, capture, or shutdown. Dropping a lease needs no lock.
++        ACTIVE
++            .try_lock()
++            .ok()
++            .and_then(|mut active| self.claim(&mut active))
++            .ok_or_else(|| {
++                tr(
++                    "Источник ещё занят. Подожди или выбери другой.",
++                    "Source still busy. Wait or select another input.",
++                )
++            })
++    }
++
++    fn claim(self, active: &mut Vec<Weak<Self>>) -> Option<Arc<Self>> {
++        active.retain(|entry| entry.strong_count() != 0);
++        let mut other_mics = 0;
++        for other in active.iter().filter_map(Weak::upgrade) {
++            match (&self, other.as_ref()) {
++                (Self::DefaultProbe, Self::DefaultProbe)
++                | (Self::Discovery, Self::Discovery)
++                | (Self::Automation, Self::Automation) => return None,
++                (
++                    Self::Capture { mic, output },
++                    Self::Capture {
++                        mic: old,
++                        output: old_output,
++                    },
++                ) => {
++                    // System loopback includes every application. An unresolved
++                    // default endpoint can alias any selected microphone.
++                    if *output && *old_output {
++                        return None;
++                    }
++                    if let (Some(a), Some(b)) = (mic, old) {
++                        other_mics += 1;
++                        // Allow a different named device, but repeated hotplug
++                        // with new identifiers must not create unbounded workers.
++                        if a.is_empty()
++                            || b.is_empty()
++                            || a.eq_ignore_ascii_case(b)
++                            || other_mics >= 2
++                        {
++                            return None;
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        let lease = Arc::new(self);
++        active.push(Arc::downgrade(&lease));
++        Some(lease)
++    }
++}
++
++pub(super) fn cancelled_error() -> &'static str {
++    tr("Запись отменена", "Recording cancelled")
++}
++
++const OPEN: Duration = Duration::from_secs(8);
++const STALL: Duration = Duration::from_secs(5);
++
++enum State {
++    Connecting(Instant),
++    Active(Instant),
++    Failed(&'static str),
++    Closed,
++}
++
++impl State {
++    fn check(&mut self, now: Instant, cancel_opening: bool) -> Result<(), &'static str> {
++        let reason = match *self {
++            Self::Connecting(_) if cancel_opening => cancelled_error(),
++            Self::Connecting(deadline) if now >= deadline => tr(
++                "Источник не подключился вовремя. Проверь устройство.",
++                "Audio connection timed out. Check the device.",
++            ),
++            Self::Active(deadline) if now >= deadline => tr(
++                "Источник звука перестал отвечать. Запись прервана.",
++                "Audio source stopped responding. Recording interrupted.",
++            ),
++            Self::Failed(error) => return Err(error),
++            _ => return Ok(()),
++        };
++        *self = Self::Failed(reason);
++        Err(reason)
++    }
++}
++
++// Existing UI ticks and the owner's normal reads are the only observers.
++// Deadlines apply to the driver, never to inference, file writes or edits.
++pub(super) struct Watch(Mutex<State>);
++
++impl Watch {
++    pub fn new() -> Self {
++        Self(Mutex::new(State::Connecting(Instant::now() + OPEN)))
++    }
++
++    pub fn poll(&self, cancel_opening: bool) -> Option<&'static str> {
++        self.0
++            .try_lock()
++            .ok()?
++            .check(Instant::now(), cancel_opening)
++            .err()
++    }
++
++    pub fn opening(&self) -> bool {
++        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        state.check(Instant::now(), false).is_ok() && matches!(*state, State::Connecting(_))
++    }
++
++    // Claim the transition to active after all Start calls. If the UI
++    // already abandoned setup, a late callback cannot publish a session.
++    pub fn progress(&self) -> Result<(), &'static str> {
++        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let now = Instant::now();
++        state.check(now, false)?;
++        if matches!(*state, State::Closed) {
++            return Err(cancelled_error());
++        }
++        *state = State::Active(now + STALL);
++        Ok(())
++    }
++
++    pub fn finish(&self) -> Result<(), &'static str> {
++        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        state.check(Instant::now(), false)?;
++        *state = State::Closed;
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn retries_cannot_multiply_drivers_or_reuse_a_pending_default() {
++        let mut active = Vec::new();
++        let first = Access::microphone("usb").claim(&mut active).unwrap();
++        let probe = Access::DefaultProbe.claim(&mut active).unwrap();
++        let scan = Access::Discovery.claim(&mut active).unwrap();
++        let check = Access::Automation.claim(&mut active).unwrap();
++        for _ in 0..100 {
++            assert!(Access::microphone("").claim(&mut active).is_none());
++            assert!(Access::microphone("USB").claim(&mut active).is_none());
++            assert!(Access::DefaultProbe.claim(&mut active).is_none());
++            assert!(Access::Discovery.claim(&mut active).is_none());
++            assert!(Access::Automation.claim(&mut active).is_none());
++        }
++        assert_eq!(active.len(), 4);
++        drop(check);
++        assert!(Access::Automation.claim(&mut active).is_some());
++        let other = Access::microphone("headset").claim(&mut active).unwrap();
++        assert!(Access::microphone("third").claim(&mut active).is_none());
++        let output = Access::group(&[Source::Speakers])
++            .claim(&mut active)
++            .unwrap();
++        drop((first, other, probe, scan));
++        let mixed = [Source::Mic("usb".into()), Source::Speakers];
++        assert!(Access::group(&mixed).claim(&mut active).is_none());
++        let default = Access::microphone("").claim(&mut active).unwrap();
++        assert!(Access::microphone("usb").claim(&mut active).is_none());
++        drop((output, default));
++        assert!(Access::group(&mixed).claim(&mut active).is_some());
++    }
++
++    #[test]
++    fn a_late_open_or_read_cannot_revive_a_timeout() {
++        for state in [
++            State::Connecting(Instant::now()),
++            State::Active(Instant::now()),
++        ] {
++            let watch = Watch(Mutex::new(state));
++            let reason = watch.poll(false).unwrap();
++            assert!(!watch.opening());
++            assert_eq!(watch.progress(), Err(reason));
++            assert_eq!(watch.finish(), Err(reason));
++        }
++    }
++
++    #[test]
++    fn ui_poll_never_waits_and_stop_allows_an_active_stream_to_drain() {
++        let watch = Watch::new();
++        let lock = watch.0.lock().unwrap();
++        assert_eq!(watch.poll(true), None);
++        drop(lock);
++        assert!(watch.opening());
++        watch.progress().unwrap();
++        assert_eq!(watch.poll(true), None);
++        watch.finish().unwrap();
++        assert!(!watch.opening());
++        assert_eq!(watch.poll(false), None);
++    }
++}
+diff --git a/Windows/src/desktop/engine.rs b/Windows/src/desktop/engine.rs
+--- a/Windows/src/desktop/engine.rs
++++ b/Windows/src/desktop/engine.rs
+@@ -1,17 +1,22 @@
+ //! The model lives on one worker. Every gesture has its own audio and result
+ //! channels, so cancelling drops even a late result without reusing it.
+-use super::audio::{Capture, DictationMic};
++use super::{
++    audio::{Capture, DictationMic},
++    driver::Watch,
++};
+ use crate::interface::tr;
+ use crate::recognition;
+ use std::{
+     sync::{
+-        Arc, OnceLock,
+-        atomic::{AtomicBool, Ordering},
++        Arc, OnceLock, Weak,
++        atomic::{AtomicBool, AtomicU64, Ordering},
+         mpsc::{self, Receiver, Sender, SyncSender},
+     },
+     thread,
+     time::{Duration, Instant},
+ };
++
++pub(super) const MIN_HOLD: Duration = Duration::from_millis(180);
+ 
+ pub enum Event {
+     Listening,
+@@ -23,23 +28,114 @@
+     Error(&'static str),
+ }
+ 
++#[derive(Debug)]
++pub(super) enum StartError {
++    Model,
++    Audio(&'static str),
++}
++
++// Cancellation must wake a decoder blocked on recv() even when the
++// capture thread is stuck inside a driver. A strong sender on the UI
++// would prevent the normal end-of-audio disconnect.
++pub(super) struct Cancel {
++    requested: AtomicBool,
++    wake: Weak<SyncSender<Vec<f32>>>,
++}
++
++impl Cancel {
++    fn new(tx: &Arc<SyncSender<Vec<f32>>>) -> Self {
++        Self {
++            requested: AtomicBool::new(false),
++            wake: Arc::downgrade(tx),
++        }
++    }
++
++    pub fn cancel(&self) {
++        if !self.requested.swap(true, Ordering::AcqRel)
++            && let Some(tx) = self.wake.upgrade()
++        {
++            // A full queue already wakes its reader.
++            let _ = tx.try_send(Vec::new());
++        }
++    }
++}
++
++// RegisterHotKey does not deliver a key-up. Both existing observers (the
++// capture worker and the active HUD tick) can see it, even if one stalls.
++// Latch the first release so another press can never reopen this gesture.
++struct Hold {
++    started: Instant,
++    last_down_ns: AtomicU64,
++    released: OnceLock<Instant>,
++}
++
++impl Hold {
++    fn new() -> Self {
++        Self {
++            started: Instant::now(),
++            last_down_ns: AtomicU64::new(0),
++            released: OnceLock::new(),
++        }
++    }
++
++    fn observe(&self, down: bool, now: Instant) -> Option<Instant> {
++        if let Some(&end) = self.released.get() {
++            return Some(end);
++        }
++        if down {
++            let ns = now.saturating_duration_since(self.started).as_nanos() as u64;
++            self.last_down_ns.fetch_max(ns, Ordering::Relaxed);
++            return self.released.get().copied();
++        }
++        // If neither observer ran for several polls, the return time of
++        // a blocked driver isn't evidence that the key was still held.
++        let last = self.started + Duration::from_nanos(self.last_down_ns.load(Ordering::Relaxed));
++        let end = if now.saturating_duration_since(last) > Duration::from_millis(50) {
++            last
++        } else {
++            now
++        };
++        Some(*self.released.get_or_init(|| end))
++    }
++}
++
+ pub struct Recording {
+-    pub events: Receiver<Event>,
+-    pub(super) cancelled: Arc<AtomicBool>,
+-    released: Arc<AtomicBool>,
++    events: Receiver<Event>,
++    pub(super) cancelled: Arc<Cancel>,
++    hold: Arc<Hold>,
++    watch: Arc<Watch>,
+ }
+ 
+ impl Recording {
+     // Another non-repeating hotkey is also proof of key-up, even if the
+     // capture thread was inside a slow device call when the key went up.
+     pub fn release(&self) {
+-        self.released.store(true, Ordering::Release);
++        self.observe_key(false);
++    }
++
++    pub fn observe_key(&self, down: bool) {
++        self.hold.observe(down, Instant::now());
++    }
++
++    pub fn poll(&self) -> Option<Event> {
++        if let Some(error) = self.watch.poll(false) {
++            self.cancelled.cancel();
++            return Some(Event::Error(error));
++        }
++        match self.events.try_recv() {
++            Ok(event) => Some(event),
++            Err(mpsc::TryRecvError::Empty) => None,
++            Err(mpsc::TryRecvError::Disconnected) => Some(Event::Error(tr(
++                "Распознавание прервано",
++                "Transcription interrupted",
++            ))),
++        }
+     }
+ }
+ 
+ impl Drop for Recording {
+     fn drop(&mut self) {
+-        self.cancelled.store(true, Ordering::Release);
++        self.cancelled.cancel();
+     }
+ }
+ 
+@@ -47,7 +143,7 @@
+     language: &'static str,
+     samples: Receiver<Vec<f32>>,
+     events: Sender<Event>,
+-    cancelled: Arc<AtomicBool>,
++    cancelled: Arc<Cancel>,
+ }
+ 
+ pub const LOADED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 10;
+@@ -55,12 +151,13 @@
+ pub struct Engine {
+     pub ready: Receiver<bool>,
+     notify: Arc<OnceLock<usize>>,
+-    jobs: Sender<Job>,
++    jobs: SyncSender<Job>,
+ }
+ 
+ impl Engine {
+     pub fn load() -> Self {
+-        let (jobs, queue) = mpsc::channel::<Job>();
++        // One handoff while the worker finishes the preceding gesture.
++        let (jobs, queue) = mpsc::sync_channel::<Job>(1);
+         let (report, ready) = mpsc::channel();
+         let notify = Arc::new(OnceLock::<usize>::new());
+         let target = Arc::clone(&notify);
+@@ -80,7 +177,7 @@
+                 return;
+             };
+             'jobs: for job in queue {
+-                if job.cancelled.load(Ordering::Acquire) {
++                if job.cancelled.requested.load(Ordering::Acquire) {
+                     continue;
+                 }
+                 let mut decoder = match recognition::dictation(&models, job.language) {
+@@ -94,7 +191,7 @@
+                 };
+                 let mut active = None;
+                 while let Ok(pcm) = job.samples.recv() {
+-                    if job.cancelled.load(Ordering::Acquire) {
++                    if job.cancelled.requested.load(Ordering::Acquire) {
+                         break;
+                     }
+                     let draft = match decoder.try_push(&pcm) {
+@@ -116,7 +213,7 @@
+                         let _ = job.events.send(Event::Draft(text));
+                     }
+                 }
+-                if !job.cancelled.load(Ordering::Acquire) {
++                if !job.cancelled.requested.load(Ordering::Acquire) {
+                     let result = match decoder.try_finish() {
+                         // A short utterance may only settle on RU or EN at key-up.
+                         Ok((text, language)) => Event::Finished(text, language),
+@@ -142,47 +239,83 @@
+         language: &'static str,
+         device: DictationMic,
+         held: impl Fn() -> bool + Send + 'static,
+-    ) -> Option<Recording> {
+-        let started = Instant::now();
++    ) -> Result<Recording, StartError> {
++        let lease = device.reserve().map_err(StartError::Audio)?;
++        let hold = Arc::new(Hold::new());
+         let (reports, events) = mpsc::channel();
+         // At most 80 batches of ~50 ms. Abort instead of dropping words on overload.
+         let (tx, samples) = mpsc::sync_channel(80);
+-        let cancelled = Arc::new(AtomicBool::new(false));
++        let tx = Arc::new(tx);
++        let cancelled = Arc::new(Cancel::new(&tx));
+         self.jobs
+-            .send(Job {
++            .try_send(Job {
+                 language,
+                 samples,
+                 events: reports.clone(),
+                 cancelled: cancelled.clone(),
+             })
+-            .ok()?;
+-        let released = Arc::new(AtomicBool::new(false));
++            .map_err(|error| match error {
++                mpsc::TrySendError::Disconnected(_) => StartError::Model,
++                mpsc::TrySendError::Full(_) => StartError::Audio(tr(
++                    "Дождись окончания распознавания и нажми ещё раз.",
++                    "Wait for transcription to finish and press again.",
++                )),
++            })?;
++        let watch = Arc::new(Watch::new());
+         let recording = Recording {
+             events,
+-            released: released.clone(),
++            hold: hold.clone(),
+             cancelled: cancelled.clone(),
++            watch: watch.clone(),
+         };
+-        thread::spawn(move || {
+-            let held = || !released.load(Ordering::Acquire) && held();
+-            if let Err(reason) = record(&device, started, held, &cancelled, &tx, &reports) {
+-                cancelled.store(true, Ordering::Release);
+-                let _ = reports.send(Event::Error(reason));
+-            }
+-            // Only drop the producer after publishing failure/cancellation.
+-            drop(tx);
+-        });
+-        Some(recording)
++        thread::Builder::new()
++            .name("dictation-capture".into())
++            .spawn(move || {
++                let result = record(
++                    &device,
++                    &hold,
++                    held,
++                    &cancelled.requested,
++                    &tx,
++                    &reports,
++                    &watch,
++                );
++                // A short tap can immediately arm a pending key. Publish it only
++                // once Stop, all COM drops and the reservation release are done.
++                drop(lease);
++                match watch.finish().and(result) {
++                    Ok(elapsed) if elapsed < MIN_HOLD => {
++                        cancelled.cancel();
++                        let _ = reports.send(Event::Released(elapsed));
++                    }
++                    Err(reason) => {
++                        cancelled.cancel();
++                        let _ = reports.send(Event::Error(reason));
++                    }
++                    Ok(_) => {}
++                }
++                // Only drop the producer after publishing failure/cancellation.
++                drop(tx);
++            })
++            .map_err(|_| {
++                StartError::Audio(tr(
++                    "Не удалось включить микрофон. Повтори попытку.",
++                    "Could not start the microphone. Try again.",
++                ))
++            })?;
++        Ok(recording)
+     }
+ }
+ 
+ fn record(
+     device: &DictationMic,
+-    started: Instant,
++    hold: &Hold,
+     held: impl Fn() -> bool,
+     cancelled: &AtomicBool,
+     samples: &SyncSender<Vec<f32>>,
+     ui: &Sender<Event>,
+-) -> Result<(), &'static str> {
++    watch: &Watch,
++) -> Result<Duration, &'static str> {
+     fn device_error() -> &'static str {
+         tr(
+             "Проверь микрофон и разрешения в Windows",
+@@ -195,6 +328,14 @@
+             "Audio could not be processed in time",
+         )
+     }
++    let key_down = held;
++    let cutoff = || {
++        hold.released
++            .get()
++            .copied()
++            .or_else(|| hold.observe(key_down(), Instant::now()))
++    };
++    let held = || cutoff().is_none() && watch.opening();
+     let Some(mut capture) = Capture::open(device, || !cancelled.load(Ordering::Acquire) && held())
+         .map_err(|error| {
+             if error.code() == windows::Win32::Foundation::E_CHANGED_STATE {
+@@ -207,9 +348,9 @@
+             }
+         })?
+     else {
+-        let _ = ui.send(Event::Released(Duration::ZERO));
+-        return Ok(());
++        return Ok(Duration::ZERO);
+     };
++    watch.progress()?;
+     let _ = ui.send(Event::Listening);
+     let mut last = Instant::now();
+     let mut pcm = Vec::with_capacity(960);
+@@ -220,23 +361,34 @@
+         )
+     });
+     loop {
+-        // A native move/resize loop or a slow accessibility provider must
+-        // never keep the mic open after key-up. No UI timer is needed here.
++        // Stop independently of the HUD, e.g. during native move/resize.
+         if cancelled.load(Ordering::Acquire) {
+-            return Ok(());
+-        }
+-        let finish = !held();
+-        if finish {
+-            let _ = ui.send(Event::Released(started.elapsed()));
++            return Ok(Duration::ZERO);
++        }
++        let released = cutoff().map(|end| end.saturating_duration_since(hold.started));
++        let finish = released.is_some();
++        if let Some(elapsed) = released {
++            if elapsed >= MIN_HOLD {
++                let _ = ui.send(Event::Released(elapsed));
++            }
+             capture.stop().map_err(|_| device_error())?;
++            if cancelled.load(Ordering::Acquire) {
++                return Ok(Duration::ZERO);
++            }
++            watch.progress()?;
+         }
+         if let Some((mixer, input)) = &mut stereo {
+             input.clear();
+-            capture.read(input).map_err(|_| device_error())?;
++            capture
++                .read_with_cutoff(input, &cutoff)
++                .map_err(|_| device_error())?;
+             mixer.push(input, finish, &mut pcm);
+         } else {
+-            capture.read(&mut pcm).map_err(|_| device_error())?;
+-        }
++            capture
++                .read_with_cutoff(&mut pcm, &cutoff)
++                .map_err(|_| device_error())?;
++        }
++        watch.progress()?;
+         if pcm.len() >= 800 || (finish && !pcm.is_empty()) {
+             let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len() as f32).sqrt();
+             let _ = ui.send(Event::Level((rms.sqrt() * 180.0).min(100.0) as u8));
+@@ -245,11 +397,20 @@
+                 .map_err(|_| busy_error())?;
+             last = Instant::now();
+         }
++        if let Some(elapsed) = released {
++            return Ok(elapsed);
++        }
++        if hold.released.get().is_some() {
++            // A release inside GetBuffer still needs Stop + stereo flush.
++            continue;
++        }
+         if last.elapsed() > Duration::from_secs(2) {
++            // A stalled GetNextPacketSize can return zero, bypassing
++            // the packet callback. Flush a released phrase in that case.
++            if cutoff().is_some() {
++                continue;
++            }
+             return Err(device_error());
+-        }
+-        if finish {
+-            return Ok(());
+         }
+         thread::sleep(Duration::from_millis(10));
+     }
+@@ -258,43 +419,133 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn key_up_during_a_driver_stall_is_latched_across_a_fresh_press() {
++        let hold = Hold::new();
++        let last = hold.started + Duration::from_secs(1);
++        let release = last + Duration::from_millis(20);
++        assert_eq!(hold.observe(true, last), None);
++        assert_eq!(hold.observe(false, release), Some(release));
++        assert_eq!(
++            hold.observe(true, last + Duration::from_secs(3)),
++            Some(release)
++        );
++        assert_eq!(
++            hold.observe(false, last + Duration::from_secs(4)),
++            Some(release)
++        );
++    }
++
++    #[test]
++    fn if_both_key_observers_stall_use_the_last_confirmed_hold() {
++        let hold = Hold::new();
++        let last = hold.started + Duration::from_secs(2);
++        assert_eq!(hold.observe(true, last), None);
++        assert_eq!(hold.observe(true, last - Duration::from_millis(10)), None);
++        assert_eq!(
++            hold.observe(false, last + Duration::from_secs(1)),
++            Some(last)
++        );
++    }
+ 
+     #[test]
+     fn key_up_before_capture_does_not_open_the_device() {
+         let (tx, _rx) = mpsc::sync_channel(1);
+         let (reports, events) = mpsc::channel();
+         let cancelled = AtomicBool::new(false);
+-        record(
++        let elapsed = record(
+             &DictationMic::Selected("nonexistent".into()),
+-            Instant::now(),
++            &Hold::new(),
+             || false,
+             &cancelled,
+             &tx,
+             &reports,
++            &Watch::new(),
+         )
+         .unwrap();
++        assert_eq!(elapsed, Duration::ZERO);
++        assert!(events.try_recv().is_err());
++    }
++
++    #[test]
++    fn a_short_release_allows_an_immediate_repeat_without_reusing_its_events() {
++        // No model or device. A closed gate simulates key-up before COM.
++        let (jobs, queue) = mpsc::sync_channel(1);
++        let engine = Engine {
++            ready: mpsc::channel().1,
++            notify: Arc::default(),
++            jobs,
++        };
++        let mic = || DictationMic::Selected("test-only".into());
++        let timeout = Duration::from_secs(3);
++        let old = engine.start("ru", mic(), || false).unwrap();
++        let first = queue.recv_timeout(timeout).unwrap();
+         assert!(matches!(
+-            events.recv().unwrap(),
+-            Event::Released(Duration::ZERO)
++            old.events.recv_timeout(timeout),
++            Ok(Event::Released(Duration::ZERO))
+         ));
++        assert!(first.cancelled.requested.load(Ordering::Acquire));
++
++        let (resume, wait) = mpsc::channel();
++        let new = engine
++            .start("en", mic(), move || {
++                let _ = wait.recv_timeout(timeout);
++                false
++            })
++            .unwrap();
++        let second = queue.recv_timeout(timeout).unwrap();
++        drop(old);
++        assert!(first.events.send(Event::Released(Duration::ZERO)).is_err());
++        assert!(!second.cancelled.requested.load(Ordering::Acquire));
++        second.events.send(Event::Draft("new".into())).unwrap();
++        assert!(matches!(new.poll(), Some(Event::Draft(text)) if text == "new"));
++        resume.send(()).unwrap();
++        assert!(matches!(
++            new.events.recv_timeout(timeout),
++            Ok(Event::Released(Duration::ZERO))
++        ));
++    }
++
++    #[test]
++    fn a_cancel_token_cannot_hold_a_finished_input_open_or_block_on_full_audio() {
++        let (tx, rx) = mpsc::sync_channel(1);
++        let tx = Arc::new(tx);
++        let cancel = Cancel::new(&tx);
++        tx.try_send(vec![0.5]).unwrap();
++        cancel.cancel();
++        assert!(cancel.requested.load(Ordering::Acquire));
++        assert_eq!(rx.try_recv().unwrap(), vec![0.5]);
++        cancel.cancel();
++        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
++        drop(tx);
++        assert!(matches!(
++            rx.try_recv(),
++            Err(mpsc::TryRecvError::Disconnected)
++        ));
+     }
+ 
+     #[test]
+     fn dropping_a_recording_cancels_only_its_session() {
+-        let cancelled = Arc::new(AtomicBool::new(false));
++        let (samples, rx) = mpsc::sync_channel(1);
++        let samples = Arc::new(samples);
++        let cancelled = Arc::new(Cancel::new(&samples));
+         let (old_tx, events) = mpsc::channel();
+-        let released = Arc::new(AtomicBool::new(false));
++        let hold = Arc::new(Hold::new());
+         let old = Recording {
+             events,
+             cancelled: cancelled.clone(),
+-            released: released.clone(),
++            hold: hold.clone(),
++            watch: Arc::new(Watch::new()),
+         };
+         old.release();
+-        assert!(released.load(Ordering::Acquire));
+-        assert!(!cancelled.load(Ordering::Acquire));
++        assert!(hold.released.get().is_some());
++        assert!(!cancelled.requested.load(Ordering::Acquire));
+         let (_new_tx, other) = mpsc::channel::<Event>();
+         drop(old);
+-        assert!(cancelled.load(Ordering::Acquire));
++        assert!(cancelled.requested.load(Ordering::Acquire));
++        assert!(rx.try_recv().unwrap().is_empty());
++        assert_eq!(Arc::strong_count(&samples), 1);
+         assert!(
+             old_tx
+                 .send(Event::Finished("late".into(), Some("en")))
+diff --git a/Windows/src/desktop/loopback.rs b/Windows/src/desktop/loopback.rs
+--- a/Windows/src/desktop/loopback.rs
++++ b/Windows/src/desktop/loopback.rs
+@@ -59,12 +59,12 @@
+         })
+     }
+ 
+-    pub fn open(&self) -> Result<(IAudioClient, Process)> {
++    pub fn open(&self, requested: &impl Fn() -> bool) -> Result<(IAudioClient, Process)> {
+         let process = Process::open(self.pid).ok_or(E_FAIL)?;
+         if process.creation_time() != Some(self.created) || !process.alive() {
+             return Err(E_FAIL.into());
+         }
+-        let client = activate(self.pid)?;
++        let client = activate(self.pid, requested)?;
+         if !process.alive() {
+             return Err(E_FAIL.into());
+         }
+@@ -320,8 +320,8 @@
+     })
+ }
+ 
+-fn activate(pid: u32) -> Result<IAudioClient> {
+-    if pid == 0 || !supported() {
++fn activate(pid: u32, requested: &impl Fn() -> bool) -> Result<IAudioClient> {
++    if pid == 0 || !supported() || !requested() {
+         return Err(E_FAIL.into());
+     }
+     let variant = activation_blob(pid)?;
+@@ -337,6 +337,9 @@
+         pending
+             .recv_timeout(Duration::from_secs(8))
+             .map_err(|_| E_FAIL)?;
++        if !requested() {
++            return Err(E_FAIL.into());
++        }
+         let mut status = E_FAIL;
+         let mut object = None;
+         operation.GetActivateResult(&mut status, &mut object)?;
+@@ -440,7 +443,7 @@
+             options.ProcessLoopbackMode,
+             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+         );
+-        assert!(activate(0).is_err());
++        assert!(activate(0, &|| true).is_err());
+         assert!(Process::open(0).is_none());
+         assert!(Process::open(std::process::id()).is_none());
+     }
+@@ -452,7 +455,7 @@
+             created: 0,
+             name: "No longer running".into(),
+         };
+-        assert!(app.open().is_err());
++        assert!(app.open(&|| true).is_err());
+     }
+ 
+     #[test]
+diff --git a/Windows/src/desktop/loopback/check.rs b/Windows/src/desktop/loopback/check.rs
+--- a/Windows/src/desktop/loopback/check.rs
++++ b/Windows/src/desktop/loopback/check.rs
+@@ -156,7 +156,7 @@
+     super::check_sources(&targets.clone().map(Source::Application))
+         .expect("Windows reported overlapping sibling players");
+     let mut sources = targets.map(|app| {
+-        Capture::prepare(&Source::Application(app), false)
++        Capture::prepare(&Source::Application(app), &|| true)
+             .expect("IAudioClient process loopback activation or initialization failed")
+     });
+     let mut buffers = [Vec::new(), Vec::new()];
+diff --git a/Windows/src/desktop/mod.rs b/Windows/src/desktop/mod.rs
+--- a/Windows/src/desktop/mod.rs
++++ b/Windows/src/desktop/mod.rs
+@@ -3,6 +3,7 @@
+ mod audio;
+ mod dictation;
+ mod discovery;
++mod driver;
+ mod editor;
+ mod engine;
+ mod files;
+@@ -44,8 +45,8 @@
+     static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
+     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
+     static HOLDS: Cell<u8> = const { Cell::new(0) };
+-    static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+-    static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
++    static DICTATION_STOP: RefCell<Option<Arc<engine::Cancel>>> = const { RefCell::new(None) };
++    static CAPTURE_STOP: RefCell<Option<Arc<std::sync::OnceLock<Instant>>>> = const { RefCell::new(None) };
+     static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+ }
+ 
+@@ -53,7 +54,7 @@
+     INTERRUPTED.set(true);
+     DICTATION_STOP.with_borrow(|flag| {
+         if let Some(stop) = flag {
+-            stop.store(true, Ordering::Release);
++            stop.cancel();
+         }
+     });
+ }
+@@ -80,7 +81,7 @@
+     });
+     CAPTURE_STOP.with_borrow(|flag| {
+         if let Some(stop) = flag {
+-            stop.store(true, Ordering::Release);
++            stop.get_or_init(Instant::now);
+         }
+     });
+ }
+diff --git a/Windows/src/desktop/playback.rs b/Windows/src/desktop/playback.rs
+--- a/Windows/src/desktop/playback.rs
++++ b/Windows/src/desktop/playback.rs
+@@ -1,11 +1,12 @@
+ //! Local playback through the shared-mode render endpoint. Only the worker
+ //! owns COM objects. A new seek drops the previous job before taking output.
+-use super::{Com, audio::enumerator};
++use super::{Com, audio::enumerator, driver::Watch};
+ use crate::interface::tr;
+ use dicktator_core::studio::{Playback, Studio};
+ use std::{
++    cell::RefCell,
+     sync::{
+-        Arc, Mutex,
++        Arc, Mutex, Weak,
+         atomic::{AtomicBool, AtomicU64, Ordering},
+         mpsc,
+     },
+@@ -23,39 +24,90 @@
+ }
+ static SPEAKERS: Mutex<()> = Mutex::new(());
+ 
++// A blocked render endpoint must not accumulate waiting threads or seeks.
++// Keep only the last replacement. The worker retires as soon as it's empty.
++#[derive(Default)]
++struct Pending {
++    closed: bool,
++    next: Option<Box<dyn FnOnce() + Send>>,
++}
++
++fn schedule(play: impl FnOnce() + Send + 'static) -> Result<()> {
++    thread_local! {
++        static WORKER: RefCell<Weak<Mutex<Pending>>> = const { RefCell::new(Weak::new()) };
++    }
++    WORKER.with_borrow_mut(|worker| {
++        // The lock is held only between renders. If caught in that handoff,
++        // start a new worker. The previous request has already been cancelled.
++        if let Some(queue) = worker.upgrade()
++            && let Ok(mut pending) = queue.try_lock()
++            && !pending.closed
++        {
++            pending.next = Some(Box::new(play));
++            return Ok(());
++        }
++        let queue = Arc::new(Mutex::new(Pending::default()));
++        *worker = Arc::downgrade(&queue);
++        thread::Builder::new()
++            .name("studio-play".into())
++            .spawn(move || {
++                play();
++                loop {
++                    let mut pending = queue.lock().unwrap_or_else(|e| e.into_inner());
++                    let Some(next) = pending.next.take() else {
++                        pending.closed = true;
++                        break;
++                    };
++                    drop(pending);
++                    next();
++                }
++            })
++            .map(|_| ())
++            .map_err(|_| output_error())
++    })
++}
++
+ pub struct Player {
+     pub stop: Arc<AtomicBool>,
+     position: Arc<AtomicU64>,
+     done: mpsc::Receiver<Result<()>>,
++    driver: Arc<Watch>,
+ }
+ 
+ impl Player {
+-    pub fn start(studio: Arc<Studio>, offset: u64, track: Option<usize>) -> Result<Self> {
++    pub fn start(studio: &Arc<Studio>, offset: u64, track: Option<usize>) -> Result<Self> {
+         let (tx, done) = mpsc::channel();
+         let position = Arc::new(AtomicU64::new(offset));
+         let progress = position.clone();
+         let stop = Arc::new(AtomicBool::new(false));
+         let flag = stop.clone();
+-        thread::Builder::new()
+-            .name("studio-play".into())
+-            .spawn(move || {
+-                if flag.load(Ordering::Acquire) {
+-                    return;
+-                }
+-                let result = studio.playback(offset, track).and_then(|source| {
+-                    let _guard = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner());
+-                    if flag.load(Ordering::Acquire) {
+-                        return Ok(());
+-                    }
+-                    render(source, offset, &progress, &flag)
+-                });
+-                let _ = tx.send(result);
+-            })
+-            .map_err(|_| output_error())?;
++        let driver = Arc::new(Watch::new());
++        let watch = driver.clone();
++        // A seek queued behind a stuck endpoint must not retain a closed project.
++        let studio = Arc::downgrade(studio);
++        schedule(move || {
++            if flag.load(Ordering::Acquire) || !watch.opening() {
++                return;
++            }
++            let Some(studio) = studio.upgrade() else {
++                return;
++            };
++            let source = studio.playback(offset, track);
++            drop(studio);
++            let result = source.and_then(|source| {
++                let _guard = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner());
++                if flag.load(Ordering::Acquire) || !watch.opening() {
++                    return Ok(());
++                }
++                render(source, offset, &progress, &flag, &watch)
++            });
++            let _ = tx.send(watch.finish().map_err(|_| output_error()).and(result));
++        })?;
+         Ok(Self {
+             stop,
+             position,
+             done,
++            driver,
+         })
+     }
+ 
+@@ -66,7 +118,7 @@
+     pub fn finished(&self) -> Option<Result<()>> {
+         match self.done.try_recv() {
+             Ok(value) => Some(value),
+-            Err(mpsc::TryRecvError::Empty) => None,
++            Err(mpsc::TryRecvError::Empty) => self.driver.poll(false).map(|_| Err(output_error())),
+             Err(mpsc::TryRecvError::Disconnected) => Some(Err(output_error())),
+         }
+     }
+@@ -83,6 +135,7 @@
+     offset: u64,
+     progress: &AtomicU64,
+     stop: &AtomicBool,
++    watch: &Watch,
+ ) -> Result<()> {
+     let _com = Com::worker().map_err(|_| output_error())?;
+     // The shared engine converts to the endpoint's native format. No
+@@ -125,6 +178,10 @@
+         let mut previous = 0;
+         while !stop.load(Ordering::Acquire) {
+             let buffered = client.GetCurrentPadding().map_err(|_| output_error())?;
++            watch.progress().map_err(|_| output_error())?;
++            if stop.load(Ordering::Acquire) {
++                break;
++            }
+             let played = frames.saturating_sub(u64::from(buffered));
+             if played != previous {
+                 progress.store(
+@@ -153,15 +210,26 @@
+                     .GetBuffer(n as u32)
+                     .map_err(|_| output_error())?
+                     .cast::<i16>();
++                if stop.load(Ordering::Acquire) || watch.progress().is_err() {
++                    sink.ReleaseBuffer(n as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
++                        .map_err(|_| output_error())?;
++                    break;
++                }
+                 for (i, value) in audio[..n * Playback::CHANNELS].iter().enumerate() {
+                     raw.add(i).write_unaligned((value * 32768.).round() as i16);
+                 }
+                 sink.ReleaseBuffer(n as u32, 0)
+                     .map_err(|_| output_error())?;
+                 if frames == 0 {
++                    if stop.load(Ordering::Acquire) || watch.progress().is_err() {
++                        break;
++                    }
+                     client.Start().map_err(|_| output_error())?;
+                 }
+                 frames += n as u64;
++            }
++            if stop.load(Ordering::Acquire) {
++                break;
+             }
+             thread::sleep(Duration::from_millis(8));
+         }
+@@ -171,3 +239,30 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn a_blocked_output_retains_only_the_latest_seek() {
++    let (resume, wait) = mpsc::channel();
++    let (report, played) = mpsc::channel();
++    let first = report.clone();
++    schedule(move || {
++        first.send((thread::current().id(), 0)).unwrap();
++        let _ = wait.recv();
++    })
++    .unwrap();
++    let (worker, _) = played.recv_timeout(Duration::from_secs(3)).unwrap();
++    for offset in 1..=100 {
++        let report = report.clone();
++        schedule(move || report.send((thread::current().id(), offset)).unwrap()).unwrap();
++    }
++    drop(report);
++    resume.send(()).unwrap();
++    assert_eq!(
++        played.recv_timeout(Duration::from_secs(3)),
++        Ok((worker, 100))
++    );
++    assert_eq!(
++        played.recv_timeout(Duration::from_secs(3)),
++        Err(mpsc::RecvTimeoutError::Disconnected)
++    );
++}
+diff --git a/Windows/src/desktop/project.rs b/Windows/src/desktop/project.rs
+--- a/Windows/src/desktop/project.rs
++++ b/Windows/src/desktop/project.rs
+@@ -421,7 +421,7 @@
+         if !play {
+             return;
+         }
+-        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) else {
++        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
+             return;
+         };
+         if self.position == self.state.duration_ms {
+@@ -826,7 +826,9 @@
+             && let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
+         {
+             studio.pause(!self.state.paused);
+-            self.state = studio.snapshot();
++            // A draft, translation or final cue may have arrived since the
++            // last timer tick. Compare against the previous snapshot first.
++            self.tick();
+         }
+     }
+     pub fn stop(&mut self) {
+@@ -1277,6 +1279,46 @@
+         assert_eq!(job.import_language(), AUTO_INDEX);
+     }
+     #[test]
++    fn pausing_applies_a_pending_draft_change_and_clears_levels_immediately() {
++        // Drive the real pause path without opening a device or writing audio.
++        let mut job = Project::new(Mode::Live);
++        job.tracks.push(Track {
++            name: "Input".into(),
++            language: "ru".into(),
++        });
++        let config = Config {
++            mode: job.mode,
++            tracks: job.tracks.clone(),
++            translate: false,
++            input: None,
++            audio_track: None,
++            fallback_language: None,
++            initial_gain: vec![],
++            output: None,
++            text: String::new(),
++        };
++        let studio = Studio::start(config, crate::recognition::assets().unwrap()).unwrap();
++        let (session, ready) = Session::pending();
++        assert!(ready.send(Ok(Arc::new(studio))).is_ok());
++        job.session = Some(session);
++        job.running = true;
++        job.tick();
++
++        // The UI still has a draft that the core has already withdrawn.
++        job.state.meters[0].draft = "old".into();
++        job.state.meters[0].translated = "старый".into();
++        job.result = Transcript::from_cues(job.mode, &job.tracks, &[], &job.state.meters);
++        job.signal.levels[0] = 70;
++        assert!(!job.result.plain.is_empty());
++        job.pause();
++        assert!(job.state.paused && job.signal.paused);
++        assert_eq!(job.signal.levels, [0; 3]);
++        assert!(job.result.plain.is_empty());
++        job.pause();
++        assert!(!job.state.paused && !job.signal.paused);
++    }
++
++    #[test]
+     fn detected_languages_follow_enabled_lanes_only() {
+         let mut job = Project::new(Mode::Live);
+         job.source = [None, Some(Source::Speakers), None];
+diff --git a/Windows/src/desktop/session.rs b/Windows/src/desktop/session.rs
+--- a/Windows/src/desktop/session.rs
++++ b/Windows/src/desktop/session.rs
+@@ -1,7 +1,10 @@
+ //! Non-blocking frontend for a Rust studio session. A single MTA worker owns
+ //! the complete set of WASAPI clients. Every selected source is prepared
+ //! before opening the first one. All devices are dropped on any failure.
+-use super::audio::{Capture, Source, while_requested};
++use super::{
++    audio::{Capture, Source, while_requested},
++    driver::{Access, Watch, cancelled_error},
++};
+ use crate::interface::tr;
+ use crate::recognition;
+ use dicktator_core::{
+@@ -10,8 +13,7 @@
+ };
+ use std::{
+     sync::{
+-        Arc,
+-        atomic::{AtomicBool, Ordering},
++        Arc, OnceLock,
+         mpsc::{self, Receiver, TryRecvError},
+     },
+     thread,
+@@ -22,15 +24,13 @@
+ 
+ pub struct Session {
+     opening: Option<Receiver<Start>>,
++    driver: Option<Arc<Watch>>,
+     pub studio: Option<Arc<Studio>>,
+-    pub stop: Arc<AtomicBool>,
++    pub stop: Arc<OnceLock<Instant>>,
+ }
+ 
+ fn failed_error() -> &'static str {
+     tr("Не удалось начать обработку", "Unable to start processing")
+-}
+-fn cancelled_error() -> &'static str {
+-    tr("Запись отменена", "Recording cancelled")
+ }
+ fn lost_error() -> &'static str {
+     tr(
+@@ -45,8 +45,9 @@
+         (
+             Self {
+                 opening: Some(waiting),
++                driver: None,
+                 studio: None,
+-                stop: Arc::new(AtomicBool::new(false)),
++                stop: Arc::new(OnceLock::new()),
+             },
+             ready,
+         )
+@@ -54,20 +55,26 @@
+ 
+     pub fn open(config: Config, sources: Vec<Source>) -> Result<Self, &'static str> {
+         validate(&config, &sources)?;
+-        let (session, ready) = Self::pending();
++        let (mut session, ready) = Self::pending();
++        let lease = (!sources.is_empty())
++            .then(|| Access::group(&sources).reserve())
++            .transpose()?;
++        let watch = Arc::new(Watch::new());
++        session.driver = lease.as_ref().map(|_| watch.clone());
+         let quit = session.stop.clone();
+         thread::Builder::new()
+             .name("studio-capture".into())
+             .spawn(move || {
+                 let setup = || {
+-                    let requested = || !quit.load(Ordering::Acquire);
+-                    let assets = while_requested(&requested, recognition::assets)?
++                    let wanted = || quit.get().is_none();
++                    let assets = while_requested(&wanted, recognition::assets)?
+                         .ok_or_else(cancelled_error)?;
+                     if sources.is_empty() {
+                         // Imports and saved projects use the regular path.
+                         // Opening a project doesn't require speech models.
+                         return Ok((Arc::new(Studio::start(config, assets)?), Vec::new()));
+                     }
++                    let requested = || wanted() && watch.opening();
+                     // Resolve process overlap before opening even the mic.
+                     // A stop during enumeration wins over a late conflict.
+                     while_requested(&requested, || super::loopback::check_sources(&sources))?
+@@ -81,10 +88,11 @@
+                         while_requested(&requested, || DetectorModel::Embedded(lid).load())?
+                             .ok_or_else(cancelled_error)?;
+                     }
+-                    let mut captures = Vec::new();
+-                    for source in &sources {
+-                        let input = while_requested(&requested, || Capture::prepare(source, false))
+-                            .map_err(|_| match source {
++                    let (origin, captures) = start_inputs(
++                        &sources,
++                        &requested,
++                        |source| {
++                            Capture::prepare(source, &requested).map_err(|_| match source {
+                                 Source::Mic(_) => tr(
+                                     "Проверь микрофон и доступ к нему в Windows.",
+                                     "Check your microphone and permissions in Windows.",
+@@ -97,40 +105,38 @@
+                                     "Приложение недоступно. Включи звук и обнови список.",
+                                     "App unavailable. Play sound and refresh the list.",
+                                 ),
+-                            })?
+-                            .ok_or_else(cancelled_error)?;
+-                        captures.push(input);
+-                    }
+-                    // Preserve the first device timestamp without creating a
+-                    // project if any later device fails or Stop wins the race.
+-                    let origin = Instant::now();
+-                    let captures = start_inputs(captures, &quit, |client| {
+-                        client.start().map_err(|_| lost_error())
+-                    })?;
+-                    if !requested() {
++                            })
++                        },
++                        |client| client.start().map_err(|_| lost_error()),
++                    )?;
++                    // Claim the active state before creating any files. A Stop
++                    // before this point cancels opening. A later one must drain
++                    // and publish the project even if the UI hasn't polled yet.
++                    watch.progress()?;
++                    if !wanted() {
+                         return Err(cancelled_error());
+                     }
+-                    let studio = Arc::new(Studio::start_with_origin(config, assets, origin)?);
++                    let studio =
++                        Studio::start_with_input_clock(config, assets, origin, Some(quit.clone()))?;
+                     for (i, client) in captures.iter().enumerate() {
+                         if !studio.feed(i, client.rate, client.channels, &[]) {
+-                            return Err(failed_error());
++                            // A worker can already have failed (e.g. full disk).
++                            // Deliver its error and recovery path to the UI.
++                            break;
+                         }
+                     }
+-                    if !requested() {
+-                        return Err(cancelled_error());
+-                    }
+-                    Ok((studio, captures))
++                    Ok((Arc::new(studio), captures))
+                 };
+                 match setup() {
+                     Ok((studio, mut captures)) => {
+                         if ready.send(Ok(studio.clone())).is_err() {
+                             studio.stop();
+-                            return;
+                         }
+-                        if !captures.is_empty() && !studio.stopping() {
+-                            let result = record(&studio, &mut captures, &quit);
++                        if !captures.is_empty() {
++                            let result = record(&studio, &mut captures, &quit, &watch);
+                             drop(captures);
+-                            if let Err(message) = result {
++                            drop(lease);
++                            if let Err(message) = watch.finish().and(result) {
+                                 studio.fail(message);
+                             } else {
+                                 studio.stop();
+@@ -138,6 +144,12 @@
+                         }
+                     }
+                     Err(error) => {
++                        let error = if lease.is_some() {
++                            watch.finish().err().unwrap_or(error)
++                        } else {
++                            error
++                        };
++                        drop(lease);
+                         let _ = ready.send(Err(error));
+                     }
+                 }
+@@ -147,20 +159,35 @@
+     }
+ 
+     pub fn poll(&mut self) -> Result<Option<&Studio>, &'static str> {
++        let failure = self
++            .driver
++            .as_ref()
++            .and_then(|watch| watch.poll(self.stop.get().is_some()));
++        if failure.is_some() {
++            self.stop.get_or_init(Instant::now);
++        }
+         if let Some(rx) = &self.opening {
+             let result = match rx.try_recv() {
+                 Ok(result) => result,
+-                Err(TryRecvError::Empty) => return Ok(None),
+-                Err(TryRecvError::Disconnected) => Err(failed_error()),
++                Err(TryRecvError::Empty) if failure.is_none() => return Ok(None),
++                Err(_) => Err(failure.unwrap_or_else(failed_error)),
+             };
+             self.opening = None;
+             self.studio = Some(result?);
+         }
++        // A started recording can already have files. Let the normal core
++        // flush and recovery path finish even if a driver never returns.
++        if let (Some(error), Some(studio)) = (failure, &self.studio) {
++            if !studio.stopping() {
++                studio.fail(error);
++            }
++            self.driver = None;
++        }
+         Ok(self.studio.as_deref())
+     }
+ 
+     pub fn stop(&self, streams: bool) {
+-        self.stop.store(true, Ordering::Release);
++        self.stop.get_or_init(Instant::now);
+         if !streams && let Some(studio) = &self.studio {
+             studio.stop();
+         }
+@@ -206,36 +233,60 @@
+ // Own the whole group until success. On failure or stop, Drop closes every
+ // already-started client before the UI can retry using the same device.
+ fn start_inputs<T>(
+-    mut clients: Vec<T>,
+-    stop: &AtomicBool,
++    sources: &[Source],
++    requested: &impl Fn() -> bool,
++    mut prepare: impl FnMut(&Source) -> Result<T, &'static str>,
+     mut start: impl FnMut(&mut T) -> Result<(), &'static str>,
+-) -> Result<Vec<T>, &'static str> {
+-    for client in &mut clients {
+-        while_requested(&|| !stop.load(Ordering::Acquire), || start(client))?
+-            .ok_or_else(cancelled_error)?;
+-    }
+-    Ok(clients)
+-}
+-
+-fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result<(), &'static str> {
++) -> Result<(Instant, Vec<T>), &'static str> {
++    // A blocked loopback must never hold a live microphone. Reorder
++    // driver calls only, keeping the original mixer and WAV indices.
++    let mut order: Vec<_> = (0..sources.len()).collect();
++    order.sort_by_key(|&i| matches!(sources[i], Source::Mic(_)));
++    let mut prepared: Vec<_> = sources.iter().map(|_| None).collect();
++    for &i in &order {
++        let input = while_requested(requested, || prepare(&sources[i]))?;
++        prepared[i] = Some(input.ok_or_else(cancelled_error)?);
++    }
++    let mut clients: Vec<_> = prepared.into_iter().flatten().collect();
++    // Include packets queued while later clients are starting.
++    let origin = Instant::now();
++    for i in order {
++        while_requested(requested, || start(&mut clients[i]))?.ok_or_else(cancelled_error)?;
++    }
++    Ok((origin, clients))
++}
++
++fn record(
++    studio: &Studio,
++    clients: &mut [Capture],
++    stop: &OnceLock<Instant>,
++    watch: &Watch,
++) -> Result<(), &'static str> {
+     let mut last = vec![Instant::now(); clients.len()];
+     let mut pcm = Vec::with_capacity(2048);
+     while !studio.stopping() {
+-        let finish = stop.load(Ordering::Acquire);
++        let finish = stop.get().is_some();
+         if finish {
+             for capture in clients.iter_mut() {
+                 capture.stop().map_err(|_| lost_error())?;
++                watch.progress()?;
+             }
+         }
+         for (i, client) in clients.iter_mut().enumerate() {
+             pcm.clear();
+-            let age = client.read_timed(&mut pcm).map_err(|_| lost_error())?;
++            let age = client
++                .read_until(&mut pcm, stop)
++                .map_err(|_| lost_error())?;
++            watch.progress()?;
+             if !pcm.is_empty() {
+                 last[i] = Instant::now();
+                 if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
+                     return Ok(());
+                 }
+-            } else if client.is_microphone() && last[i].elapsed() > Duration::from_secs(3) {
++            } else if stop.get().is_none()
++                && client.is_microphone()
++                && last[i].elapsed() > Duration::from_secs(3)
++            {
+                 return Err(tr(
+                     "Нет данных от микрофона. Проверь доступ в настройках Windows.",
+                     "No microphone input. Check permissions in Windows Settings.",
+@@ -254,24 +305,84 @@
+ mod tests {
+     use super::*;
+     use dicktator_core::studio::{Mode, Track};
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    #[test]
++    fn cancelling_connect_does_not_wait_for_or_rearm_a_late_driver() {
++        let (mut session, ready) = Session::pending();
++        let watch = Arc::new(Watch::new());
++        session.driver = Some(watch.clone());
++        assert!(matches!(session.poll(), Ok(None)));
++        session.stop(true);
++        let first = session.stop.get().copied().unwrap();
++        session.stop(true);
++        assert_eq!(session.stop.get(), Some(&first));
++        assert!(matches!(session.poll(), Err(error) if error == cancelled_error()));
++        assert!(!watch.opening());
++        assert_eq!(watch.progress(), Err(cancelled_error()));
++        assert!(ready.send(Err("late driver")).is_err());
++    }
++
++    #[test]
++    fn stop_after_client_start_keeps_the_project_receiver_until_delivery() {
++        let (mut session, ready) = Session::pending();
++        let watch = Arc::new(Watch::new());
++        session.driver = Some(watch.clone());
++        watch.progress().unwrap();
++        session.stop(true);
++        assert!(matches!(session.poll(), Ok(None)));
++        assert!(ready.send(Err("project result")).is_ok());
++        assert!(matches!(session.poll(), Err("project result")));
++    }
++
++    #[test]
++    fn loopback_starts_before_mic_without_shifting_tracks_or_the_first_timestamp() {
++        let sources = [Source::Mic("usb".into()), Source::Speakers];
++        let mut prepared = Vec::new();
++        let mut started = Vec::new();
++        let (origin, tracks) = start_inputs(
++            &sources,
++            &|| true,
++            |source| {
++                prepared.push(source.clone());
++                Ok(source.clone())
++            },
++            |client| {
++                started.push((client.clone(), Instant::now()));
++                Ok(())
++            },
++        )
++        .unwrap();
++        assert_eq!(prepared, [sources[1].clone(), sources[0].clone()]);
++        assert_eq!(started[0].0, Source::Speakers);
++        assert_eq!(started[1].0, sources[0]);
++        assert!(origin <= started[0].1);
++        assert_eq!(tracks, sources);
++    }
+ 
+     #[test]
+     fn failed_or_cancelled_start_drops_every_input_before_retry() {
+         use std::rc::Rc;
+ 
++        let sources = [Source::Mic("usb".into()), Source::Speakers];
+         for cancel in [false, true] {
+             let stop = AtomicBool::new(false);
+             let opened = Rc::new(());
+             let mut attempts = 0;
+-            let result = start_inputs(vec![None; 3], &stop, |slot| {
+-                attempts += 1;
+-                if attempts == 2 {
+-                    stop.store(cancel, Ordering::Release);
+-                    return Err(lost_error());
+-                }
+-                *slot = Some(opened.clone());
+-                Ok(())
+-            });
++            let result = start_inputs(
++                &sources,
++                &|| !stop.load(Ordering::Acquire),
++                |_| Ok(None),
++                |slot| {
++                    attempts += 1;
++                    if attempts == 2 {
++                        stop.store(cancel, Ordering::Release);
++                        return Err(lost_error());
++                    }
++                    *slot = Some(opened.clone());
++                    Ok(())
++                },
++            );
+             assert_eq!(attempts, 2);
+             assert_eq!(Rc::strong_count(&opened), 1);
+             assert_eq!(
+@@ -285,15 +396,25 @@
+         }
+         let stop = AtomicBool::new(true);
+         assert_eq!(
+-            start_inputs(vec![()], &stop, |_| panic!("input started after stop")),
++            start_inputs(
++                &sources,
++                &|| !stop.load(Ordering::Acquire),
++                |_| Ok(()),
++                |_| panic!("input started after stop")
++            ),
+             Err(cancelled_error())
+         );
+         stop.store(false, Ordering::Release);
+         assert_eq!(
+-            start_inputs(vec![()], &stop, |_| {
+-                stop.store(true, Ordering::Release);
+-                Ok(())
+-            }),
++            start_inputs(
++                &sources,
++                &|| !stop.load(Ordering::Acquire),
++                |_| Ok(()),
++                |_| {
++                    stop.store(true, Ordering::Release);
++                    Ok(())
++                }
++            ),
+             Err(cancelled_error())
+         );
+     }
+diff --git a/Windows/src/desktop/target.rs b/Windows/src/desktop/target.rs
+--- a/Windows/src/desktop/target.rs
++++ b/Windows/src/desktop/target.rs
+@@ -1,6 +1,6 @@
+ //! Capture metadata only. Automatic insertion never uses the clipboard and
+ //! consumes the target, including on timeout or a partial write.
+-use super::{Com, wide};
++use super::{Com, driver::Access, wide};
+ use std::{ptr, sync::mpsc, thread, time::Duration};
+ use windows::Win32::{
+     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+@@ -107,13 +107,21 @@
+ }
+ 
+ impl Check {
+-    fn start() -> Self {
++    fn start() -> Option<Self> {
++        // A previous provider can still be blocked after its target was
++        // dropped. Dictation stays available with an explicit manual copy.
++        let lease = Access::Automation.reserve().ok()?;
+         let (request, wait) = mpsc::sync_channel(0);
+         let (reply, result) = mpsc::channel();
+-        thread::spawn(move || {
+-            let _ = reply.send(verify_automation(wait).unwrap_or(false));
+-        });
+-        Self { request, result }
++        thread::Builder::new()
++            .name("check-target".into())
++            .spawn(move || {
++                let approved = verify_automation(wait).unwrap_or(false);
++                drop(lease);
++                let _ = reply.send(approved);
++            })
++            .ok()?;
++        Some(Self { request, result })
+     }
+ 
+     fn approved(self) -> bool {
+@@ -200,7 +208,7 @@
+                 Editor::Native(Selection::native(focus.field)?)
+             }
+             "" => return None,
+-            _ if allow_automation => Editor::Automation(Check::start()),
++            _ if allow_automation => Editor::Automation(Check::start()?),
+             _ => return None,
+         };
+         Some(Self {
+diff --git a/Windows/src/desktop/workspace.rs b/Windows/src/desktop/workspace.rs
+--- a/Windows/src/desktop/workspace.rs
++++ b/Windows/src/desktop/workspace.rs
+@@ -1420,7 +1420,6 @@
+     #[test]
+     fn escape_while_connecting_cancels_only_the_visible_stream() {
+         use crate::desktop::session::Session;
+-        use std::sync::atomic::Ordering;
+ 
+         let ui = Ui::create().unwrap();
+         let mut studio = Workspace::new(&ui);
+@@ -1432,14 +1431,14 @@
+         studio.jobs[i].running = true;
+         studio.jobs[i].session = Some(session);
+         assert!(!studio.cancel_connecting(&ui));
+-        assert!(!stop.load(Ordering::Acquire));
++        assert!(stop.get().is_none());
+         studio.compact = false;
+         studio.page = LIVE;
+         studio.render(&ui, true);
+         assert_eq!(studio.status(), Some(tr("Подключаю…", "Connecting…")));
+         assert_eq!(ui.read(EMPTY), tr("Подключаю…", "Connecting…"));
+         assert!(studio.cancel_connecting(&ui));
+-        assert!(stop.load(Ordering::Acquire));
++        assert!(stop.get().is_some());
+         assert_eq!(studio.status(), Some(tr("Завершаю…", "Finishing…")));
+         assert_eq!(ui.read(EMPTY), tr("Завершаю…", "Finishing…"));
+         assert!(!studio.cancel_connecting(&ui));
+@@ -1522,7 +1521,6 @@
+     #[test]
+     fn text_translation_during_dictation_never_retargets_or_opens_a_capture() {
+         use crate::desktop::{CAPTURE_STOP, session::Session};
+-        use std::sync::atomic::Ordering;
+ 
+         let ui = Ui::create().unwrap();
+         let mut studio = Workspace::new(&ui);
+@@ -1550,7 +1548,7 @@
+         studio.jobs[i].running = true;
+         studio.jobs[i].session = Some(session);
+         studio.action(&ui, PROCESS, BN_CLICKED, true);
+-        assert!(stop.load(Ordering::Acquire));
++        assert!(stop.get().is_some());
+         assert!(!studio.streaming());
+         assert!(CAPTURE_STOP.with_borrow(Option::is_none));
+         assert_eq!(unsafe { GetFocus() }, focus);

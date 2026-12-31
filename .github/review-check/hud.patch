@@ -1,0 +1,398 @@
+diff --git a/Windows/src/desktop/dictation.rs b/Windows/src/desktop/dictation.rs
+--- a/Windows/src/desktop/dictation.rs
++++ b/Windows/src/desktop/dictation.rs
+@@ -335,10 +335,13 @@
+         }
+     }
+ 
+-    pub(super) fn recording_events(&mut self) {
++    pub(super) fn recording_events(&mut self, ticket: Option<usize>) {
+         let Phase::Active(gesture) = &mut self.phase else {
+             return;
+         };
++        if !gesture.recording.drain(ticket) {
++            return;
++        }
+         if INTERRUPTED.get()
+             || down(VK_ESCAPE)
+             || down(VK_MENU)
+@@ -361,8 +364,14 @@
+                     .ui
+                     .heading(tr("Слушаю", "Listening"), paint::Indicator::Listening),
+                 Event::Level(level) if !gesture.released => self.ui.level(level),
+-                Event::Language(code) => self.ui.speech_badge(code),
+-                Event::Draft(text) if !text.is_empty() => self.ui.draft(&text),
++                Event::Preview(language, text) => {
++                    if let Some(code) = language {
++                        self.ui.speech_badge(code);
++                    }
++                    if let Some(text) = text {
++                        self.ui.draft(&text);
++                    }
++                }
+                 Event::Error(error) => {
+                     self.notice(
+                         tr("Не удалось записать речь", "Unable to record speech"),
+diff --git a/Windows/src/desktop/engine.rs b/Windows/src/desktop/engine.rs
+--- a/Windows/src/desktop/engine.rs
++++ b/Windows/src/desktop/engine.rs
+@@ -9,7 +9,7 @@
+ use std::{
+     sync::{
+         Arc, OnceLock, Weak,
+-        atomic::{AtomicBool, AtomicU64, Ordering},
++        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+         mpsc::{self, Receiver, Sender, SyncSender},
+     },
+     thread,
+@@ -21,11 +21,32 @@
+ pub enum Event {
+     Listening,
+     Level(u8),
+-    Draft(String),
+-    Language(&'static str),
++    Preview(Option<&'static str>, Option<String>),
+     Released(Duration),
+     Finished(String, Option<&'static str>),
+     Error(&'static str),
++}
++
++// A detector may settle on a language before its first words, or update
++// both in one push. Never perturb the decoder's input or final text.
++#[derive(Default)]
++struct Preview {
++    language: Option<&'static str>,
++    text: String,
++}
++
++impl Preview {
++    fn update(&mut self, language: Option<&'static str>, text: Option<String>) -> Option<Event> {
++        let language = language.filter(|&code| Some(code) != self.language);
++        let text = text.filter(|text| !text.is_empty() && text != &self.text);
++        if let Some(code) = language {
++            self.language = Some(code);
++        }
++        if let Some(text) = &text {
++            self.text.clone_from(text);
++        }
++        (language.is_some() || text.is_some()).then_some(Event::Preview(language, text))
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -67,15 +88,36 @@
+     started: Instant,
+     last_down_ns: AtomicU64,
+     released: OnceLock<Instant>,
++    ticket: usize,
++    pending: AtomicBool,
+ }
+ 
+ impl Hold {
+     fn new() -> Self {
++        static NEXT: AtomicUsize = AtomicUsize::new(1);
+         Self {
+             started: Instant::now(),
+             last_down_ns: AtomicU64::new(0),
+             released: OnceLock::new(),
+-        }
++            ticket: NEXT.fetch_add(1, Ordering::Relaxed),
++            pending: AtomicBool::new(false),
++        }
++    }
++
++    // There is at most one outstanding wake for a burst of content.
++    // A failed post leaves the next event and the existing timer eligible.
++    fn notify(&self, post: impl FnOnce(usize) -> bool) {
++        if !self.pending.swap(true, Ordering::AcqRel) && !post(self.ticket) {
++            self.pending.store(false, Ordering::Release);
++        }
++    }
++
++    fn drain(&self, ticket: Option<usize>) -> bool {
++        if ticket.is_some_and(|id| id != self.ticket) {
++            return false;
++        }
++        // Clear before reading the channel, so a racing send can wake us.
++        self.pending.swap(false, Ordering::AcqRel) || ticket.is_none()
+     }
+ 
+     fn observe(&self, down: bool, now: Instant) -> Option<Instant> {
+@@ -107,6 +149,10 @@
+ }
+ 
+ impl Recording {
++    pub fn drain(&self, ticket: Option<usize>) -> bool {
++        self.hold.drain(ticket)
++    }
++
+     // Another non-repeating hotkey is also proof of key-up, even if the
+     // capture thread was inside a slow device call when the key went up.
+     pub fn release(&self) {
+@@ -139,14 +185,42 @@
+     }
+ }
+ 
++#[derive(Clone)]
++struct Reports {
++    tx: Sender<Event>,
++    window: Option<usize>,
++    hold: Arc<Hold>,
++}
++
++impl Reports {
++    fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
++        // Levels can wait for the existing key/focus check. The message
++        // carries no pointers, audio or text, only the gesture's ticket.
++        let wake = !matches!(event, Event::Level(_));
++        self.tx.send(event)?;
++        if wake && let Some(window) = self.window {
++            self.hold.notify(|ticket| unsafe {
++                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
++                    window as _,
++                    HUD,
++                    ticket,
++                    0,
++                ) != 0
++            });
++        }
++        Ok(())
++    }
++}
++
+ struct Job {
+     language: &'static str,
+     samples: Receiver<Vec<f32>>,
+-    events: Sender<Event>,
++    events: Reports,
+     cancelled: Arc<Cancel>,
+ }
+ 
+ pub const LOADED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 10;
++pub const HUD: u32 = LOADED + 1;
+ 
+ pub struct Engine {
+     pub ready: Receiver<bool>,
+@@ -189,7 +263,12 @@
+                         continue;
+                     }
+                 };
+-                let mut active = None;
++                let mut preview = Preview {
++                    language: dicktator_core::LANGUAGES
++                        .contains(&job.language)
++                        .then_some(job.language),
++                    ..Preview::default()
++                };
+                 while let Ok(pcm) = job.samples.recv() {
+                     if job.cancelled.requested.load(Ordering::Acquire) {
+                         break;
+@@ -203,14 +282,8 @@
+                             continue 'jobs;
+                         }
+                     };
+-                    if let Some(language) = decoder.active_language()
+-                        && active != Some(language)
+-                    {
+-                        active = Some(language);
+-                        let _ = job.events.send(Event::Language(language));
+-                    }
+-                    if let Some(text) = draft {
+-                        let _ = job.events.send(Event::Draft(text));
++                    if let Some(event) = preview.update(decoder.active_language(), draft) {
++                        let _ = job.events.send(event);
+                     }
+                 }
+                 if !job.cancelled.requested.load(Ordering::Acquire) {
+@@ -242,7 +315,12 @@
+     ) -> Result<Recording, StartError> {
+         let lease = device.reserve().map_err(StartError::Audio)?;
+         let hold = Arc::new(Hold::new());
+-        let (reports, events) = mpsc::channel();
++        let (tx, events) = mpsc::channel();
++        let reports = Reports {
++            tx,
++            window: self.notify.get().copied(),
++            hold: hold.clone(),
++        };
+         // At most 80 batches of ~50 ms. Abort instead of dropping words on overload.
+         let (tx, samples) = mpsc::sync_channel(80);
+         let tx = Arc::new(tx);
+@@ -313,7 +391,7 @@
+     held: impl Fn() -> bool,
+     cancelled: &AtomicBool,
+     samples: &SyncSender<Vec<f32>>,
+-    ui: &Sender<Event>,
++    ui: &Reports,
+     watch: &Watch,
+ ) -> Result<Duration, &'static str> {
+     fn device_error() -> &'static str {
+@@ -421,6 +499,45 @@
+     use super::*;
+ 
+     #[test]
++    fn an_update_preserves_independent_and_simultaneous_language_and_draft_changes() {
++        let mut preview = Preview::default();
++        assert!(preview.update(None, Some(String::new())).is_none());
++        assert!(matches!(
++            preview.update(Some("ru"), None),
++            Some(Event::Preview(Some("ru"), None))
++        ));
++        assert!(matches!(
++            preview.update(Some("en"), Some("yes".into())),
++            Some(Event::Preview(Some("en"), Some(text))) if text == "yes"
++        ));
++        assert!(preview.update(Some("en"), Some("yes".into())).is_none());
++        assert!(matches!(
++            preview.update(None, Some("yes!".into())),
++            Some(Event::Preview(None, Some(text))) if text == "yes!"
++        ));
++        assert!(matches!(
++            preview.update(Some("ru"), Some("yes!".into())),
++            Some(Event::Preview(Some("ru"), None))
++        ));
++    }
++
++    #[test]
++    fn a_wake_is_coalesced_and_cannot_drain_the_next_gesture() {
++        let old = Hold::new();
++        let new = Hold::new();
++        new.notify(|_| false);
++        new.notify(|ticket| ticket == new.ticket);
++        new.notify(|_| panic!("posted twice for the same burst"));
++        assert!(!new.drain(Some(old.ticket)));
++        assert!(new.drain(Some(new.ticket)));
++        assert!(!new.drain(Some(new.ticket)));
++        new.notify(|_| true);
++        assert!(new.drain(None));
++        assert!(!new.drain(Some(new.ticket)));
++        assert!(new.drain(None));
++    }
++
++    #[test]
+     fn key_up_during_a_driver_stall_is_latched_across_a_fresh_press() {
+         let hold = Hold::new();
+         let last = hold.started + Duration::from_secs(1);
+@@ -452,11 +569,16 @@
+     #[test]
+     fn key_up_before_capture_does_not_open_the_device() {
+         let (tx, _rx) = mpsc::sync_channel(1);
+-        let (reports, events) = mpsc::channel();
++        let (notify, events) = mpsc::channel();
++        let reports = Reports {
++            tx: notify,
++            window: None,
++            hold: Arc::new(Hold::new()),
++        };
+         let cancelled = AtomicBool::new(false);
+         let elapsed = record(
+             &DictationMic::Selected("nonexistent".into()),
+-            &Hold::new(),
++            &reports.hold,
+             || false,
+             &cancelled,
+             &tx,
+@@ -498,8 +620,11 @@
+         drop(old);
+         assert!(first.events.send(Event::Released(Duration::ZERO)).is_err());
+         assert!(!second.cancelled.requested.load(Ordering::Acquire));
+-        second.events.send(Event::Draft("new".into())).unwrap();
+-        assert!(matches!(new.poll(), Some(Event::Draft(text)) if text == "new"));
++        second
++            .events
++            .send(Event::Preview(None, Some("new".into())))
++            .unwrap();
++        assert!(matches!(new.poll(), Some(Event::Preview(None, Some(text))) if text == "new"));
+         resume.send(()).unwrap();
+         assert!(matches!(
+             new.events.recv_timeout(timeout),
+@@ -579,8 +704,10 @@
+         loop {
+             match rec.events.recv_timeout(Duration::from_secs(4)).unwrap() {
+                 Event::Error(e) => panic!("{e}"),
+-                Event::Draft(text) => draft |= !text.is_empty(),
+-                Event::Language(code) => assert_eq!(code, lang),
++                Event::Preview(code, text) => {
++                    draft |= text.is_some_and(|s| !s.is_empty());
++                    assert!(code.is_none_or(|code| code == lang));
++                }
+                 Event::Level(level) => signal |= level > 0,
+                 Event::Released(_) => released = true,
+                 Event::Finished(text, language) => {
+diff --git a/Windows/src/desktop/mod.rs b/Windows/src/desktop/mod.rs
+--- a/Windows/src/desktop/mod.rs
++++ b/Windows/src/desktop/mod.rs
+@@ -369,6 +369,7 @@
+ 
+     fn tick(&mut self) {
+         self.expire_pending_press();
++        self.recording_events(None);
+         if self.studio.timer_needed() {
+             let status = self.studio.status();
+             self.studio.tick(&self.ui);
+@@ -402,7 +403,6 @@
+                     self.timer(0);
+                 }
+             }
+-            Phase::Active(_) => self.recording_events(),
+             _ => {}
+         }
+     }
+@@ -680,6 +680,7 @@
+             }
+             discovery::READY => self.studio.devices_ready(&mut self.ui, &self.prefs.device),
+             engine::LOADED => self.poll_engine(),
++            engine::HUD if msg.hwnd == self.ui.main => self.recording_events(Some(msg.wParam)),
+             RESET => {}
+             WM_DROPFILES | activation::OPEN_FILE => {
+                 let file = if msg.message == WM_DROPFILES {
+diff --git a/Windows/src/desktop/paint/panel.rs b/Windows/src/desktop/paint/panel.rs
+--- a/Windows/src/desktop/paint/panel.rs
++++ b/Windows/src/desktop/paint/panel.rs
+@@ -171,7 +171,10 @@
+             place(panel, CAP_STOP, 16, 86, 32, 32, true);
+             place(panel, CAP_CLOSE, points - 44, 12, 31, 31, true);
+         } else {
+-            place(panel, 201, 16, 13, 36, 24, true);
++            // In a copy result, reuse the redundant clipboard icon's slot
++            // for RU/EN. Leave the title and both actions their full width.
++            let result_badge = secondary && GetWindowTextLengthW(GetDlgItem(panel, 203)) > 0;
++            place(panel, 201, 16, 13, 36, 24, !result_badge);
+             place(
+                 panel,
+                 202,
+@@ -181,7 +184,11 @@
+                 28,
+                 true,
+             );
+-            place(panel, 203, points - 62, 10, 48, 29, !secondary);
++            if result_badge {
++                place(panel, 203, 14, 10, 40, 29, true);
++            } else {
++                place(panel, 203, points - 62, 10, 48, 29, !secondary);
++            }
+             let body = h * 96 / layout::get().dpi.max(1) - 53;
+             place(panel, 204, 18, 44, points - 36, body, true);
+             place(panel, 205, points - 162, 10, 110, 30, secondary);
+diff --git a/Windows/src/desktop/ui.rs b/Windows/src/desktop/ui.rs
+--- a/Windows/src/desktop/ui.rs
++++ b/Windows/src/desktop/ui.rs
+@@ -1102,7 +1102,17 @@
+         self.heading(title, indicator);
+         label(self.overlay, 204, suffix(detail, 225));
+         paint::panel::reset();
+-        label(self.overlay, 203, speech_label(lang));
++        // A short auto utterance may only reveal RU/EN on the final pass.
++        // No guessed language for a result without a confident label.
++        label(
++            self.overlay,
++            203,
++            if copy && lang == AUTO_INDEX {
++                ""
++            } else {
++                speech_label(lang)
++            },
++        );
+         paint::panel::show(self.overlay, false, copy);
+     }
+ 
