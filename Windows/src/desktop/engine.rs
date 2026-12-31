@@ -61,7 +61,7 @@ impl Cancel {
 }
 
 pub struct Recording {
-    pub events: Receiver<Event>,
+    events: Receiver<Event>,
     pub(super) cancelled: Arc<Cancel>,
     released: Arc<AtomicBool>,
     watch: Arc<Watch>,
@@ -74,8 +74,19 @@ impl Recording {
         self.released.store(true, Ordering::Release);
     }
 
-    pub fn driver_error(&self) -> Option<&'static str> {
-        self.watch.poll(false)
+    pub fn poll(&self) -> Option<Event> {
+        if let Some(error) = self.watch.poll(false) {
+            self.cancelled.cancel();
+            return Some(Event::Error(error));
+        }
+        match self.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Event::Error(tr(
+                "Распознавание прервано",
+                "Transcription interrupted",
+            ))),
+        }
     }
 }
 
@@ -203,8 +214,8 @@ impl Engine {
             .map_err(|error| match error {
                 mpsc::TrySendError::Disconnected(_) => StartError::Model,
                 mpsc::TrySendError::Full(_) => StartError::Audio(tr(
-                    "Распознавание ещё занято. Нажми ещё раз.",
-                    "Recognition is still busy. Press again.",
+                    "Дождись окончания распознавания и нажми ещё раз.",
+                    "Wait for transcription to finish and press again.",
                 )),
             })?;
         let released = Arc::new(AtomicBool::new(false));
@@ -363,6 +374,45 @@ mod tests {
         .unwrap();
         assert_eq!(elapsed, Duration::ZERO);
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_short_release_allows_an_immediate_repeat_without_reusing_its_events() {
+        // No model or device. A closed gate simulates key-up before COM.
+        let (jobs, queue) = mpsc::sync_channel(1);
+        let engine = Engine {
+            ready: mpsc::channel().1,
+            notify: Arc::default(),
+            jobs,
+        };
+        let mic = || DictationMic::Selected("test-only".into());
+        let timeout = Duration::from_secs(3);
+        let old = engine.start("ru", mic(), || false).unwrap();
+        let first = queue.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            old.events.recv_timeout(timeout),
+            Ok(Event::Released(Duration::ZERO))
+        ));
+        assert!(first.cancelled.requested.load(Ordering::Acquire));
+
+        let (resume, wait) = mpsc::channel();
+        let new = engine
+            .start("en", mic(), move || {
+                let _ = wait.recv_timeout(timeout);
+                false
+            })
+            .unwrap();
+        let second = queue.recv_timeout(timeout).unwrap();
+        drop(old);
+        assert!(first.events.send(Event::Released(Duration::ZERO)).is_err());
+        assert!(!second.cancelled.requested.load(Ordering::Acquire));
+        second.events.send(Event::Draft("new".into())).unwrap();
+        assert!(matches!(new.poll(), Some(Event::Draft(text)) if text == "new"));
+        resume.send(()).unwrap();
+        assert!(matches!(
+            new.events.recv_timeout(timeout),
+            Ok(Event::Released(Duration::ZERO))
+        ));
     }
 
     #[test]

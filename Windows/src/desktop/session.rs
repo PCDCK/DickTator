@@ -57,15 +57,11 @@ impl Session {
     pub fn open(config: Config, sources: Vec<Source>) -> Result<Self, &'static str> {
         validate(&config, &sources)?;
         let (mut session, ready) = Self::pending();
-        let lease = if sources.is_empty() {
-            None
-        } else {
-            Some(Access::group(&sources).reserve()?)
-        };
+        let lease = (!sources.is_empty())
+            .then(|| Access::group(&sources).reserve())
+            .transpose()?;
         let watch = Arc::new(Watch::new());
-        if lease.is_some() {
-            session.driver = Some(watch.clone());
-        }
+        session.driver = lease.as_ref().map(|_| watch.clone());
         let quit = session.stop.clone();
         thread::Builder::new()
             .name("studio-capture".into())
@@ -93,47 +89,43 @@ impl Session {
                         while_requested(&requested, || DetectorModel::Embedded(lid).load())?
                             .ok_or_else(cancelled_error)?;
                     }
-                    let mut captures = Vec::new();
-                    for source in &sources {
-                        let input =
-                            while_requested(&requested, || Capture::prepare(source, &requested))
-                                .map_err(|_| match source {
-                                    Source::Mic(_) => tr(
-                                        "Проверь микрофон и доступ к нему в Windows.",
-                                        "Check your microphone and permissions in Windows.",
-                                    ),
-                                    Source::Speakers => tr(
-                                        "Не удалось открыть системное устройство вывода.",
-                                        "Unable to open the system output device.",
-                                    ),
-                                    Source::Application(_) => tr(
-                                        "Приложение недоступно. Включи звук и обнови список.",
-                                        "App unavailable. Play sound and refresh the list.",
-                                    ),
-                                })?
-                                .ok_or_else(cancelled_error)?;
-                        captures.push(input);
-                    }
-                    // Preserve the first device timestamp without creating a
-                    // project if any later device fails or Stop wins the race.
-                    let origin = Instant::now();
-                    let captures = start_inputs(captures, &requested, |client| {
-                        client.start().map_err(|_| lost_error())
-                    })?;
-                    watch.progress()?;
-                    if !wanted() {
-                        return Err(cancelled_error());
-                    }
-                    let studio = Arc::new(Studio::start_with_origin(config, assets, origin)?);
+                    let (origin, captures) = start_inputs(
+                        &sources,
+                        &requested,
+                        |source| {
+                            Capture::prepare(source, &requested).map_err(|_| match source {
+                                Source::Mic(_) => tr(
+                                    "Проверь микрофон и доступ к нему в Windows.",
+                                    "Check your microphone and permissions in Windows.",
+                                ),
+                                Source::Speakers => tr(
+                                    "Не удалось открыть системное устройство вывода.",
+                                    "Unable to open the system output device.",
+                                ),
+                                Source::Application(_) => tr(
+                                    "Приложение недоступно. Включи звук и обнови список.",
+                                    "App unavailable. Play sound and refresh the list.",
+                                ),
+                            })
+                        },
+                        |client| client.start().map_err(|_| lost_error()),
+                    )?;
+                    // After the last Start no driver call may intervene between
+                    // the final permission check and creating the project.
+                    let studio = while_requested(&requested, || {
+                        Studio::start_with_origin(config, assets, origin)
+                    })?
+                    .ok_or_else(cancelled_error)?;
                     for (i, client) in captures.iter().enumerate() {
                         if !studio.feed(i, client.rate, client.channels, &[]) {
                             return Err(failed_error());
                         }
                     }
+                    watch.progress()?;
                     if !wanted() {
                         return Err(cancelled_error());
                     }
-                    Ok((studio, captures))
+                    Ok((Arc::new(studio), captures))
                 };
                 match setup() {
                     Ok((studio, mut captures)) => {
@@ -141,11 +133,7 @@ impl Session {
                             studio.stop();
                         }
                         if !captures.is_empty() {
-                            let result = if studio.stopping() {
-                                Ok(())
-                            } else {
-                                record(&studio, &mut captures, &quit, &watch)
-                            };
+                            let result = record(&studio, &mut captures, &quit, &watch);
                             drop(captures);
                             drop(lease);
                             if let Err(message) = watch.finish().and(result) {
@@ -181,11 +169,8 @@ impl Session {
         if let Some(rx) = &self.opening {
             let result = match rx.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => match failure {
-                    Some(reason) => Err(reason),
-                    None => return Ok(None),
-                },
-                Err(TryRecvError::Disconnected) => Err(failed_error()),
+                Err(TryRecvError::Empty) if failure.is_none() => return Ok(None),
+                Err(_) => Err(failure.unwrap_or_else(failed_error)),
             };
             self.opening = None;
             self.studio = Some(result?);
@@ -248,14 +233,27 @@ fn validate(config: &Config, sources: &[Source]) -> Result<(), &'static str> {
 // Own the whole group until success. On failure or stop, Drop closes every
 // already-started client before the UI can retry using the same device.
 fn start_inputs<T>(
-    mut clients: Vec<T>,
+    sources: &[Source],
     requested: &impl Fn() -> bool,
+    mut prepare: impl FnMut(&Source) -> Result<T, &'static str>,
     mut start: impl FnMut(&mut T) -> Result<(), &'static str>,
-) -> Result<Vec<T>, &'static str> {
-    for client in &mut clients {
-        while_requested(requested, || start(client))?.ok_or_else(cancelled_error)?;
+) -> Result<(Instant, Vec<T>), &'static str> {
+    // A blocked loopback must never hold a live microphone. Reorder
+    // driver calls only, keeping the original mixer and WAV indices.
+    let mut order: Vec<_> = (0..sources.len()).collect();
+    order.sort_by_key(|&i| matches!(sources[i], Source::Mic(_)));
+    let mut prepared: Vec<_> = sources.iter().map(|_| None).collect();
+    for &i in &order {
+        let input = while_requested(requested, || prepare(&sources[i]))?;
+        prepared[i] = Some(input.ok_or_else(cancelled_error)?);
     }
-    Ok(clients)
+    let mut clients: Vec<_> = prepared.into_iter().flatten().collect();
+    // Include packets queued while later clients are starting.
+    let origin = Instant::now();
+    for i in order {
+        while_requested(requested, || start(&mut clients[i]))?.ok_or_else(cancelled_error)?;
+    }
+    Ok((origin, clients))
 }
 
 fn record(
@@ -316,22 +314,53 @@ mod tests {
     }
 
     #[test]
+    fn loopback_starts_before_mic_without_shifting_tracks_or_the_first_timestamp() {
+        let sources = [Source::Mic("usb".into()), Source::Speakers];
+        let mut prepared = Vec::new();
+        let mut started = Vec::new();
+        let (origin, tracks) = start_inputs(
+            &sources,
+            &|| true,
+            |source| {
+                prepared.push(source.clone());
+                Ok(source.clone())
+            },
+            |client| {
+                started.push((client.clone(), Instant::now()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared, [sources[1].clone(), sources[0].clone()]);
+        assert_eq!(started[0].0, Source::Speakers);
+        assert_eq!(started[1].0, sources[0]);
+        assert!(origin <= started[0].1);
+        assert_eq!(tracks, sources);
+    }
+
+    #[test]
     fn failed_or_cancelled_start_drops_every_input_before_retry() {
         use std::rc::Rc;
 
+        let sources = [Source::Mic("usb".into()), Source::Speakers];
         for cancel in [false, true] {
             let stop = AtomicBool::new(false);
             let opened = Rc::new(());
             let mut attempts = 0;
-            let result = start_inputs(vec![None; 3], &|| !stop.load(Ordering::Acquire), |slot| {
-                attempts += 1;
-                if attempts == 2 {
-                    stop.store(cancel, Ordering::Release);
-                    return Err(lost_error());
-                }
-                *slot = Some(opened.clone());
-                Ok(())
-            });
+            let result = start_inputs(
+                &sources,
+                &|| !stop.load(Ordering::Acquire),
+                |_| Ok(None),
+                |slot| {
+                    attempts += 1;
+                    if attempts == 2 {
+                        stop.store(cancel, Ordering::Release);
+                        return Err(lost_error());
+                    }
+                    *slot = Some(opened.clone());
+                    Ok(())
+                },
+            );
             assert_eq!(attempts, 2);
             assert_eq!(Rc::strong_count(&opened), 1);
             assert_eq!(
@@ -345,17 +374,25 @@ mod tests {
         }
         let stop = AtomicBool::new(true);
         assert_eq!(
-            start_inputs(vec![()], &|| !stop.load(Ordering::Acquire), |_| panic!(
-                "input started after stop"
-            )),
+            start_inputs(
+                &sources,
+                &|| !stop.load(Ordering::Acquire),
+                |_| Ok(()),
+                |_| panic!("input started after stop")
+            ),
             Err(cancelled_error())
         );
         stop.store(false, Ordering::Release);
         assert_eq!(
-            start_inputs(vec![()], &|| !stop.load(Ordering::Acquire), |_| {
-                stop.store(true, Ordering::Release);
-                Ok(())
-            }),
+            start_inputs(
+                &sources,
+                &|| !stop.load(Ordering::Acquire),
+                |_| Ok(()),
+                |_| {
+                    stop.store(true, Ordering::Release);
+                    Ok(())
+                }
+            ),
             Err(cancelled_error())
         );
     }

@@ -307,6 +307,9 @@ final class StudioLifecycleTests: XCTestCase {
     devices.releaseLast(for: second)
     XCTAssertThrowsError(try devices.check([app(2, 22)]))
     XCTAssertNoThrow(try devices.check([app(3, 33)]))
+    devices.releaseLast(for: second)
+    devices.releaseLast(for: third)
+    XCTAssertNoThrow(try devices.check([app(2, 22), .microphone("")]))
   }
 
   func testHiddenConnectionTimesOutAndRemainsReservedUntilDriverCloses() throws {

@@ -244,14 +244,22 @@ import Foundation
       var prepared = false
       var stopped = false
       init(_ index: Int) throws {
-        pipe = try StudioPipe(index: index, rate: 48_000, channels: 1)
+        let channels: AVAudioChannelCount = index == 0 ? 1 : 2
+        pipe = try StudioPipe(index: index, rate: 48_000, channels: channels)
         buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000,
-                                                          channels: 1)!, frameCapacity: 480)!
+                                                          channels: channels)!, frameCapacity: 480)!
         buffer.frameLength = 480
       }
       func packet(_ marker: Float) {
-        buffer.floatChannelData![0].update(repeating: marker, count: 480)
-        pipe.push(buffer.audioBufferList, frames: 480)
+        let samples = buffer.floatChannelData!
+        samples[0].update(repeating: marker, count: 480)
+        if buffer.format.channelCount == 1 {
+          pipe.push(buffer.audioBufferList, frames: 480)
+        } else {
+          // A distinct right channel exposes swaps, duplication and downmixing.
+          for i in 0..<480 { samples[1][i] = i < 240 ? -marker : marker / 2 }
+          pipe.pushTap(buffer.audioBufferList)
+        }
       }
       func prepare() {
         prepared = true
@@ -301,15 +309,25 @@ import Foundation
       capture.stop()
       let state = try wait(session)
       let project = URL(fileURLWithPath: state.folder!)
-      for name in ["track-01.wav", "track-02.wav"] {
+      for (name, channels) in [("track-01.wav", 1), ("track-02.wav", 2)] {
         let wave = try AVAudioFile(forReading: project.appendingPathComponent(name))
+        precondition(Int(wave.processingFormat.channelCount) == channels)
         let buffer = AVAudioPCMBuffer(pcmFormat: wave.processingFormat, frameCapacity: UInt32(wave.length))!
         try wave.read(into: buffer)
-        let pcm = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
-        precondition(pcm.filter { $0 != 0 } == [Float](repeating: 0.25, count: 480))
+        withExtendedLifetime(buffer) {
+          let left = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+          precondition(left.filter { $0 != 0 } == [Float](repeating: 0.25, count: 480))
+          if channels == 2 {
+            let right = UnsafeBufferPointer(start: buffer.floatChannelData![1], count: left.count)
+            precondition(zip(left, right).allSatisfy { ($0.0 == 0) == ($0.1 == 0) })
+            let expected = [Float](repeating: -0.25, count: 240) + [Float](repeating: 0.125, count: 240)
+            precondition(right.filter { $0 != 0 } == expected)
+          }
+        }
       }
     }
     print("Capture setup · no early samples, no files on cancellation or failure, first packets intact")
+    print("Capture channels · mono preserved, distinct left and right markers aligned in stereo WAV")
 
     // A tap constructor is stuck before prepare(). Its canceled group must
     // not reserve the unopened microphone or interrupt a new capture on it.

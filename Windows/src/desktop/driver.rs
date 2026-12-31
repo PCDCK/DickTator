@@ -11,6 +11,7 @@ use std::{
 pub(super) enum Access {
     DefaultProbe,
     Discovery,
+    Automation,
     Capture { mic: Option<String>, output: bool },
 }
 
@@ -56,9 +57,9 @@ impl Access {
         let mut other_mics = 0;
         for other in active.iter().filter_map(Weak::upgrade) {
             match (&self, other.as_ref()) {
-                (Self::DefaultProbe, Self::DefaultProbe) | (Self::Discovery, Self::Discovery) => {
-                    return None;
-                }
+                (Self::DefaultProbe, Self::DefaultProbe)
+                | (Self::Discovery, Self::Discovery)
+                | (Self::Automation, Self::Automation) => return None,
                 (
                     Self::Capture { mic, output },
                     Self::Capture {
@@ -180,13 +181,17 @@ mod tests {
         let first = Access::microphone("usb").claim(&mut active).unwrap();
         let probe = Access::DefaultProbe.claim(&mut active).unwrap();
         let scan = Access::Discovery.claim(&mut active).unwrap();
+        let check = Access::Automation.claim(&mut active).unwrap();
         for _ in 0..100 {
             assert!(Access::microphone("").claim(&mut active).is_none());
             assert!(Access::microphone("USB").claim(&mut active).is_none());
             assert!(Access::DefaultProbe.claim(&mut active).is_none());
             assert!(Access::Discovery.claim(&mut active).is_none());
+            assert!(Access::Automation.claim(&mut active).is_none());
         }
-        assert_eq!(active.len(), 3);
+        assert_eq!(active.len(), 4);
+        drop(check);
+        assert!(Access::Automation.claim(&mut active).is_some());
         let other = Access::microphone("headset").claim(&mut active).unwrap();
         assert!(Access::microphone("third").claim(&mut active).is_none());
         let output = Access::group(&[Source::Speakers])

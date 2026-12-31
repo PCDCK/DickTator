@@ -247,11 +247,11 @@ impl Capture {
                     } else {
                         devices.GetDevice(&HSTRING::from(id))?
                     };
-                    check()?;
-                    if let Some(expected) = expected
-                        && take_string(device.GetId()?) != expected
-                    {
-                        return Err(E_CHANGED_STATE.into());
+                    if let Some(expected) = expected {
+                        check()?;
+                        if take_string(device.GetId()?) != expected {
+                            return Err(E_CHANGED_STATE.into());
+                        }
                     }
                     check()?;
                     device.Activate(CLSCTX_ALL, None)?

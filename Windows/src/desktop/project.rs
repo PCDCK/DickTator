@@ -421,7 +421,7 @@ impl Project {
         if !play {
             return;
         }
-        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) else {
+        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
             return;
         };
         if self.position == self.state.duration_ms {

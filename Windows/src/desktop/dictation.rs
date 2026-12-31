@@ -13,10 +13,7 @@ use crate::{
     interface::tr,
     recognition::{SPEECH_LANGUAGES, speech_index},
 };
-use std::{
-    sync::mpsc::TryRecvError,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::HWND,
     System::SystemInformation::GetTickCount64,
@@ -352,27 +349,10 @@ impl App {
             self.reset();
             return;
         }
-        if let Some(error) = gesture.recording.driver_error() {
-            gesture.recording.cancelled.cancel();
-            self.notice(
-                tr("Не удалось записать речь", "Unable to record speech"),
-                error,
-                None,
-                None,
-            );
-            return;
-        }
         if gesture.target.as_ref().is_some_and(|t| !t.current()) {
             gesture.target = None;
         }
-        loop {
-            let event = match gesture.recording.events.try_recv() {
-                Ok(event) => event,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    Event::Error(tr("Распознавание прервано", "Transcription interrupted"))
-                }
-            };
+        while let Some(event) = gesture.recording.poll() {
             match event {
                 Event::Listening if !gesture.released => self
                     .ui
