@@ -1,0 +1,45 @@
+name: Measure isolated Windows audio on a virtual output
+on:
+  push:
+    branches: ['qa/studio-audio-preview.1']
+    paths: ['.github/workflows/measure-output.yml', '.github/output-check/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  render:
+    if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify source and the exact portable executable from the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh run download 52886593413 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $zip = 'dist/DickTator-windows-x64.zip'
+          if ((Get-FileHash $zip).Hash -ne '979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f') { throw 'Archive hash failed' }
+          Expand-Archive $zip -DestinationPath dist/preview
+      - name: Create one Microsoft-signed virtual output on this ephemeral host
+        shell: pwsh
+        run: ./.github/output-check/VirtualOutput.ps1
+      - name: Measure two independent players using the native process capture code
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install Rust' }
+          ./Windows/Build.ps1 -PrepareOnly
+          Push-Location Windows
+          try {
+            cargo test --target x86_64-pc-windows-msvc --release --locked -- --ignored --exact desktop::loopback::check::process_capture --nocapture | Tee-Object -FilePath signal.log
+            if ($LASTEXITCODE -ne 0 -or !(Select-String -Path signal.log -SimpleMatch 'Isolated two playing process trees')) {
+              throw 'Both active processes have to pass signal validation'
+            }
+          } finally { Pop-Location }
