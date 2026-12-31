@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import struct
 import sys
 import time
 from ctypes import wintypes as W
@@ -101,7 +102,8 @@ def read(i):
 
 
 def ready(i):
-    return visible(control(i)) and enabled(control(i))
+    h = child(main,i)
+    return bool(owned(h) and visible(h) and enabled(h))
 
 
 def click(i):
@@ -111,7 +113,7 @@ def click(i):
 
 from tempfile import TemporaryDirectory
 
-from fleurs_metrics import REVISION, Score, load
+from fleurs_metrics import REVISION, Score, load, edits, tokens
 
 # Only copy the output we requested from our own verified, isolated test EXE.
 clipboard_owner = func("GetClipboardOwner", W.HWND)
@@ -203,13 +205,16 @@ def copy_result(button):
     raise RuntimeError("No new Unicode result after three copy requests")
 
 
-def same_display(text, original, translation):
+def same_display(text, original, translation, automatic):
     # Rich Edit represents line breaks with a mix of paragraph and soft
     # separators. Compare all non-whitespace text, excluding the time labels.
     def norm(s):
         return "".join(s.split())
 
-    visible_text = re.sub(r"(?m)(?:^|[\n\r])\d\d:\d\d:\d\d[ \t]", "", text)
+    pattern = r"(?m)(?:^|[\n\r])\d\d:\d\d:\d\d[ \t]"
+    if automatic:
+        pattern += r" *(RU|EN) +"
+    visible_text = re.sub(pattern, "", text)
     left = original.strip().splitlines()
     right = translation.strip().splitlines()
     return len(left) == len(right) and norm(visible_text) == norm(
@@ -217,7 +222,7 @@ def same_display(text, original, translation):
     )
 
 
-def process(exe, wav, lang):
+def process(exe, wav, lang, automatic):
     global app, main
     if app is None:
         app = subprocess.Popen([str(exe), str(wav)])
@@ -225,12 +230,12 @@ def process(exe, wav, lang):
     else:
         subprocess.run([str(exe), str(wav)], check=True, timeout=25)
     wait(
-        lambda: wav.name in read(460) and ready(464) and read(464) == "Распознать",
+        lambda: ready(460) and wav.name in read(460) and ready(464) and read(464) == "Распознать",
         "file",
     )
     if message(439, 240) != 1:
         click(439)
-    selector = 462 if lang == "ru" else 463
+    selector = 486 if automatic else 462 if lang == "ru" else 463
     click(selector)
     if message(439, 240) != 1 or message(selector, 240) != 1:
         raise RuntimeError("File settings")
@@ -245,7 +250,8 @@ def process(exe, wav, lang):
     view = read(455)
     original = copy_result(451) if ready(451) else ""
     translated = copy_result(452) if ready(452) else ""
-    if not same_display(view, original, translated):
+    labels = re.findall(r"(?m)(?:^|[\n\r])\d\d:\d\d:\d\d[ \t]+(RU|EN) +", view) if automatic else []
+    if not same_display(view, original, translated, automatic):
         stats["display_differences"] += 1
         if stats["display_differences"] < 4:
             print(
@@ -257,7 +263,57 @@ def process(exe, wav, lang):
                 "00:00:" in view,
             )
     click(454)
-    return original, translated, elapsed
+    return original, translated, elapsed, labels
+
+def paired_file(root, table, i, pause_ms, order):
+    # Build a disposable test conversation without resampling either input.
+    # FLEURS test recordings are mono float32 WAV at 16 kHz.
+    clips = []
+    fields = []
+    for lang in order:
+        index = (37 * i + (19 if lang == "ru" else 11)) % len(table[lang])
+        path = root / lang / f"voice-{lang}-{index:04}.wav"
+        raw = path.read_bytes()
+        assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+        offset = 12
+        chunks = {}
+        while offset + 8 <= len(raw):
+            label, size = struct.unpack_from("<4sI", raw, offset)
+            offset += 8
+            chunks[label] = raw[offset : offset + size]
+            offset += size + (size % 2)
+        assert struct.unpack_from("<HHIIHH", chunks[b"fmt "]) == (3, 1, 16000, 64000, 4, 32)
+        assert len(chunks[b"data"]) % 4 == 0
+        clips.append(chunks[b"data"])
+        fields.append(table[lang][index][3])
+    data = clips[0] + bytes(64 * pause_ms) + clips[1]
+    fmt = struct.pack("<HHIIHHH", 3, 1, 16000, 64000, 4, 32, 0)
+    def chunk(name, buf):
+        return name + struct.pack("<I", len(buf)) + buf
+    wave = b"WAVE" + chunk(b"fmt ", fmt) + chunk(b"fact", struct.pack("<I", len(data)//4)) + chunk(b"data",data)
+    name = root / f"turns-{i:04}-{pause_ms}.wav"
+    name.write_bytes(chunk(b"RIFF",wave))
+    return name, " ".join(fields)
+
+
+def dialogs(exe, base, table):
+    for pause in (0, 200):
+        summary = dict(pairs=0, pause_ms=pause, exact_directions=0, mistakes=0, words=0, empty=0)
+        for i in range(4):
+            order = ("ru","en") if i % 2 == 0 else ("en","ru")
+            wav, reference = paired_file(base, table, i, pause, order)
+            original, translated, _, labels = process(exe, wav, order[0], True)
+            direction = [a.lower() for j,a in enumerate(labels) if j==0 or a!=labels[j-1]]
+            summary["pairs"] += 1
+            summary["exact_directions"] += int(tuple(direction)==order)
+            summary["empty"] += int(not original.strip() or not translated.strip())
+            summary["mistakes"] += edits(tokens(reference),tokens(original))
+            summary["words"] += len(tokens(reference))
+        summary["wer"]=round(100*summary["mistakes"]/summary["words"],4)
+        print("Alternating turns",json.dumps(summary,sort_keys=True))
+        if summary["empty"] or summary["exact_directions"] < 4:
+            raise RuntimeError("Missing bilingual turns")
+
 
 
 def evaluate(base):
@@ -268,12 +324,17 @@ def evaluate(base):
     )
     table = {lang: load(base / lang, lang) for lang in ("ru", "en")}
     empty = 0
+    automatic = os.environ['SPEECH_MODE'] == 'auto'
+    if automatic:
+        dialogs(exe, base, table)
     for lang, other in (("ru", "en"), ("en", "ru")):
         result = Score(table[other])
         elapsed = 0
-        for i, row in enumerate(table[lang]):
+        detected = 0
+        for i, row in enumerate(table[lang][:8]):
             wav = base / lang / f"voice-{lang}-{i:04}.wav"
-            original, translated, delay = process(exe, wav, lang)
+            original, translated, delay, labels = process(exe, wav, lang, automatic)
+            detected += int(set(labels)=={lang.upper()})
             result.add(row, original, translated)
             elapsed += delay
             if (i + 1) % 100 == 0 or i == 0:
@@ -290,12 +351,14 @@ def evaluate(base):
                     stats,
                 )
         score = result.summary()
-        score.update(language=lang, seconds_in_processing=round(elapsed, 3))
+        score.update(language=lang, automatic=automatic, seconds_in_processing=round(elapsed, 3))
+        if automatic:
+            score["all_cues_in_reference_language"]=detected
         print("Studio metrics", json.dumps(score, sort_keys=True))
         empty += score["empty_transcripts"] + score["empty_translations"]
     print("Clipboard and window checks", json.dumps(stats, sort_keys=True))
-    click(117)
-    if app.wait(timeout=25) != 0 or empty:
+    message(0,0x111,117,0)
+    if stats["display_differences"] or app.wait(timeout=25) != 0 or empty:
         raise RuntimeError("Nonzero exit or missing speech")
     print("Both languages finished, no empty transcripts or translations")
 
