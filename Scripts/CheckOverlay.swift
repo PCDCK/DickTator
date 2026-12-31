@@ -231,15 +231,38 @@ import SwiftUI
     while files.matches == nil && Date() < deadline { wait(0.05) }
     precondition(files.matches?.count == 1 && files.history.count == total)
     let cue = files.matches![0]
+    files.edit(cue)
+    let entry = files.editing!
+    precondition(files.history[entry] == cue && files.draft?.index == entry)
+    files.update(\.original, value: "Проверка правок")
+    files.edit(at: (entry + 1) % total)
+    precondition(files.corrections.count == 1)
+    files.edit(at: entry)
+    precondition(files.draft?.original == "Проверка правок")
+    files.resetPhrase()
+    precondition(files.corrections.isEmpty)
+    if fromWindows == nil {
+      files.update(\.translated, value: "Прогноз погоды")
+      files.persistCorrections(to: temp)
+      while files.saving && Date() < deadline { wait(0.05) }
+      precondition(files.history[entry].translated == "Прогноз погоды")
+      precondition(files.snapshot.revision != nil && files.snapshot.folder != temp.path)
+      precondition(files.query.isEmpty && files.matches == nil)
+      let unchanged = try String(contentsOf: manifest, encoding: .utf8)
+      precondition(unchanged == synthetic)
+    }
     if fromWindows != nil {
       files.isolate(cue.track)
       files.seek(cue.start)
       precondition(files.solo == cue.track && files.positionMs == cue.start)
     }
     files.query = "погод"
+    files.edit(at: 0)
+    files.update(\.original, value: "Forget on suspend")
     files.suspend()
     wait(0.25)
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
+    precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")
     let mic = StudioSource.microphone("")
     precondition((try? StudioSource.validate([mic, mic])) == nil)
@@ -324,6 +347,10 @@ import SwiftUI
     job.expand()
     precondition(job.expanded)
     try render(view, theme + "-studio-search", small.width, small.height)
+    job.edit(at: 1)
+    job.update(\.translated, value: "Начнём после перерыва.")
+    try render(view, theme + "-studio-editor", small.width, small.height)
+    job.endEditing()
     job.clear()
     precondition(!job.expanded && job.query.isEmpty && job.matches == nil)
     precondition(!job.reviewable && job.positionMs == 0 && job.solo == -1)

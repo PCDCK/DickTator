@@ -315,6 +315,9 @@ impl Ui {
             SendDlgItemMessageW(main, SEEK, TBM_SETLINESIZE, 0, 100);
             SendDlgItemMessageW(main, SEEK, TBM_SETPAGESIZE, 0, 500);
             SendDlgItemMessageW(main, QUERY, EM_SETLIMITTEXT, 256, 0);
+            for id in [ORIGINAL, TRANS] {
+                SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8192, 0);
+            }
             SendDlgItemMessageW(
                 main,
                 QUERY,
@@ -379,6 +382,12 @@ impl Ui {
                 (COPY_TRANSLATED, "Коп. перевод"),
                 (EXPORT, "Сохранить"),
                 (CLEAR_RESULT, "×"),
+                (EDIT, "Правка"),
+                (PREVIOUS, "Назад"),
+                (NEXT, "Далее"),
+                (RESET_PHRASE, "Вернуть исходный текст"),
+                (DISCARD, "Отмена"),
+                (SAVE_COPY, "Сохранить копию"),
                 (EMPTY, "Здесь появятся речь и перевод"),
                 (CHOOSE, "Перетащи файл или нажми, чтобы выбрать"),
                 (LANGUAGE, "Язык речи"),
@@ -605,11 +614,32 @@ impl Ui {
     }
 
     pub fn focus_query(&self) {
+        self.focus_text(QUERY);
+    }
+
+    pub fn focus_text(&self, id: i32) {
         unsafe {
-            let field = GetDlgItem(self.main, QUERY);
+            let field = GetDlgItem(self.main, id);
             SetFocus(field);
             SendMessageW(field, EM_SETSEL, 0, -1);
         }
+    }
+
+    pub fn selected_phrase(&self, transcript: &Transcript) -> usize {
+        if !self.rich {
+            return 0;
+        }
+        let mut position = 0u32;
+        unsafe {
+            SendDlgItemMessageW(
+                self.main,
+                RESULT,
+                EM_GETSEL,
+                (&raw mut position) as usize,
+                0,
+            );
+        }
+        transcript.phrase_at(position)
     }
 
     pub fn result(&self, text: &Transcript, tail: bool, interactive: bool) {

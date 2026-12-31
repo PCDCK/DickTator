@@ -95,7 +95,8 @@ private final class StudioWindow: NSWindow {
     return false
   }
   private func sync() {
-    if status.studioWorking != working { status.studioWorking = working }
+    let hold = working || jobs.values.contains { $0.editing != nil }
+    if status.studioWorking != hold { status.studioWorking = hold }
     objectWillChange.send()
     changed()
     if let job = recording, job.floating && job.capturing && !suspended {
@@ -143,6 +144,17 @@ private final class StudioWindow: NSWindow {
   func resume() { suspended = false }
   func quit() -> NSApplication.TerminateReply {
     stopPlayback()
+    let edits = jobs.values.filter { !$0.saving && !$0.corrections.isEmpty }
+    if let job = edits.first {
+      show(job.page)
+      let alert = NSAlert()
+      alert.messageText = "Выйти без сохранения правок?"
+      alert.informativeText = "Несохранённые изменения расшифровок будут потеряны."
+      alert.addButton(withTitle: "Продолжить правку")
+      alert.addButton(withTitle: "Выйти без сохранения")
+      guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+      edits.forEach { $0.endEditing() }
+    }
     guard working else { return .terminateNow }
     terminating = true
     for job in jobs.values { job.stop() }

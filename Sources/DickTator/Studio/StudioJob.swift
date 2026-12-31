@@ -42,6 +42,8 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var expanded = false
   @Published var query = "" { didSet { if oldValue != query { search() } } }
   @Published private(set) var matches: [StudioSnapshot.Cue]?
+  @Published private(set) var editing: Int?
+  @Published private(set) var corrections: [Int: StudioCorrection] = [:]
   @Published var levels = [Int]()
   @Published var tracks = [StudioTrack]()
   @Published var running = false
@@ -73,7 +75,7 @@ struct StudioLane: Identifiable, Equatable {
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
-  var hasTranslation: Bool { snapshot.recent.contains { !$0.translated.isEmpty } }
+  var hasTranslation: Bool { snapshot.hasTranslation || snapshot.recent.contains { !$0.translated.isEmpty } }
   var capturing: Bool {
     page.streams && running && !stopping && !closing && consent == nil && session != nil
   }
@@ -170,7 +172,7 @@ struct StudioLane: Identifiable, Equatable {
     "webm", "aiff", "aif", "caf", "mka", "mkv", "dicktator",
   ]
   func selectAudio(_ url: URL) {
-    guard !running, !saving else { return }
+    guard !running, !saving, editing == nil else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
       error = "Выбери поддерживаемый аудиофайл или проект DickTator."
       return
@@ -224,7 +226,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func start() {
-    guard !running, !saving else { return }
+    guard !running, !saving, editing == nil else { return }
     guard canStart() else {
       error = "Сначала останови активную запись или диктовку."
       return
@@ -365,6 +367,7 @@ struct StudioLane: Identifiable, Equatable {
   }
   func suspend() {
     pausePlayback()
+    endEditing()
     collapse()
     input = ""
     file = nil
@@ -383,6 +386,7 @@ struct StudioLane: Identifiable, Equatable {
   func clear() {
     guard !running, !saving else { return }
     pausePlayback()
+    endEditing()
     collapse()
     positionMs = 0
     solo = -1
@@ -406,8 +410,103 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func collapse() {
+    guard editing == nil else { return }
     expanded = false
     query = ""
+  }
+
+  var recordingProject: Bool { page == .record || snapshot.restored?.audio == true }
+
+  func edit(_ cue: StudioSnapshot.Cue) {
+    guard let index = history.firstIndex(of: cue) else { return }
+    edit(at: index)
+  }
+
+  func edit(at index: Int) {
+    guard history.indices.contains(index), snapshot.done, page != .text, !running, !saving else { return }
+    let entering = editing == nil
+    expand()
+    dismissFeedback()
+    editing = index
+    seek(history[index].start, play: false)
+    if entering { stateChanged() }
+  }
+
+  var draft: StudioCorrection? {
+    guard let i = editing, history.indices.contains(i) else { return nil }
+    return corrections[i] ?? StudioCorrection(index: i, original: history[i].original,
+                                               translated: history[i].translated)
+  }
+
+  func update(_ field: WritableKeyPath<StudioCorrection, String>, value: String) {
+    guard !saving, var edit = draft else { return }
+    edit[keyPath: field] = value
+    let old = history[edit.index]
+    corrections[edit.index] = old.original == edit.original && old.translated == edit.translated ? nil : edit
+    error = ""
+  }
+
+  func resetPhrase() {
+    guard !saving, let i = editing else { return }
+    corrections[i] = nil
+    error = ""
+  }
+
+  func endEditing() {
+    guard editing != nil else { return }
+    pausePlayback()
+    editing = nil
+    corrections.removeAll()
+    stateChanged()
+  }
+
+  func saveCorrections() {
+    guard let session, editing != nil, !saving, !corrections.isEmpty else { return }
+    if recordingProject { persistCorrections(to: nil) }
+    else {
+      chooseFolder("Сохранить копию") { [weak self] url in
+        guard let self, self.session === session else { return }
+        self.persistCorrections(to: url)
+      }
+    }
+  }
+
+  func persistCorrections(to folder: URL?) {
+    guard let session, editing != nil, !saving, !corrections.isEmpty else { return }
+    let edits = Array(corrections.values)
+    if let empty = edits.first(where: { $0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+      edit(at: empty.index)
+      error = "Введи текст оригинала."
+      return
+    }
+    pausePlayback()
+    saving = true
+    stateChanged()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result {
+        try session.revise(edits, destination: folder)
+        return (try session.snapshot(), try session.cues())
+      }
+      DispatchQueue.main.async {
+        self.saving = false
+        if self.suppressResults {
+          self.clear()
+        } else {
+          switch result {
+          case .success(let (snapshot, cues)):
+            self.endEditing()
+            self.snapshot = snapshot
+            self.history = cues
+            self.query = ""
+            self.copied = nil
+            self.error = ""
+            self.message = "Копия сохранена · " + (snapshot.revision ?? "DickTator")
+          case .failure(let error): self.error = error.localizedDescription
+          }
+        }
+        self.stateChanged()
+      }
+    }
   }
 
   private func search() {

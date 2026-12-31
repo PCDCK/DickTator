@@ -11,6 +11,15 @@ struct StudioResult: View {
   private var hasDraft: Bool { job.snapshot.meters.contains { !$0.draft.isEmpty } }
 
   var body: some View {
+    if let i = job.editing, job.history.indices.contains(i),
+       job.tracks.indices.contains(job.history[i].track) {
+      StudioEditor(job: job, index: i, cue: job.history[i], track: job.tracks[job.history[i].track])
+    } else {
+      result
+    }
+  }
+
+  private var result: some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
         Text(isText ? "Перевод" : "Расшифровка")
@@ -117,12 +126,23 @@ struct StudioResult: View {
   }
 
   private var transcript: some View {
-    ScrollViewReader { scroller in
+    let visible = cues
+    return ScrollViewReader { scroller in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 15) {
-          ForEach(cues.indices, id: \.self) { index in
-            let cue = cues[index]
-            line(track: cue.track, time: cue.start, text: cue.original, translation: cue.translated)
+          ForEach(visible.indices, id: \.self) { index in
+            let cue = visible[index]
+            HStack(alignment: .top) {
+              line(track: cue.track, time: cue.start, text: cue.original, translation: cue.translated)
+              if job.expanded {
+                Button { job.edit(cue) } label: {
+                  Image(systemName: "pencil").frame(width: 24, height: 22)
+                    .foregroundStyle(p.secondary)
+                }.buttonStyle(.plain).disabled(job.saving)
+                  .help("Исправить фразу и перевод")
+                  .accessibilityLabel("Исправить фразу " + StudioSnapshot.timestamp(cue.start))
+              }
+            }
           }
           ForEach(Array(job.snapshot.meters.enumerated()), id: \.offset) { i, meter in
             if !meter.draft.isEmpty {
@@ -197,6 +217,13 @@ private struct StudioSearch: View {
       Text("\(job.matches?.count ?? job.history.count) / \(job.history.count)")
         .foregroundStyle(p.secondary).monospacedDigit()
         .help("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.")
+      Button {
+        if let cue = (job.matches ?? job.history).first { job.edit(cue) }
+      } label: {
+        Label("Правка", systemImage: "pencil").foregroundStyle(p.accent)
+      }.buttonStyle(.plain).keyboardShortcut("e", modifiers: .command)
+        .disabled(job.saving || (job.matches ?? job.history).isEmpty)
+        .help("Исправить текст и перевод · ⌘E")
     }
     .font(.system(size: 13))
     .padding(.horizontal, 17).frame(height: 42)
@@ -204,7 +231,7 @@ private struct StudioSearch: View {
   }
 }
 
-private struct StudioReview: View {
+struct StudioReview: View {
   @ObservedObject var job: StudioJob
   @Environment(\.colorScheme) private var scheme
   @State private var target: Double?

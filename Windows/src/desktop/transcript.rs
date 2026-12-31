@@ -72,6 +72,11 @@ impl Transcript {
         let &(pos, time) = self.markers.get(end.checked_sub(1)?)?;
         (offset - pos <= 8).then_some(time)
     }
+    pub fn phrase_at(&self, offset: u32) -> usize {
+        self.markers
+            .partition_point(|&(pos, _)| pos <= offset)
+            .saturating_sub(1)
+    }
 
     fn push(&mut self, part: Part, text: &str) {
         self.plain.push_str(text);

@@ -1,6 +1,6 @@
 use super::{
-    audio::Source, files, layout::*, paint::Signal, playback::Player, session::Session, settings,
-    transcript::Transcript,
+    audio::Source, editor::Editor, files, layout::*, paint::Signal, playback::Player,
+    session::Session, settings, transcript::Transcript,
 };
 use crate::recognition::{LANGUAGES, suffix};
 use dicktator_core::studio::{Config, Mode, Snapshot, Track};
@@ -45,6 +45,7 @@ pub struct Project {
     pub signal: Signal,
     pub result: Transcript,
     pub search: Search,
+    pub editor: Option<Editor>,
     pub copied: Option<bool>,
     pub save: Option<Receiver<Saved>>,
     discard: bool,
@@ -106,6 +107,7 @@ impl Project {
             signal: Signal::default(),
             result: Transcript::default(),
             search: Search::default(),
+            editor: None,
             copied: None,
             save: None,
             discard: false,
@@ -210,7 +212,7 @@ impl Project {
         }
     }
     pub fn translated(&self) -> bool {
-        self.state.recent.iter().any(|c| !c.translated.is_empty())
+        self.state.has_translation
     }
     pub fn search(&mut self, query: String) {
         if query == self.search.query {
@@ -285,6 +287,7 @@ impl Project {
             export: !self.running && (self.state.count > 0 || self.state.folder.is_some()),
             review: self.reviewable(),
             expanded: self.search.expanded,
+            editing: self.editor.is_some(),
             archive: self.archive(),
             multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
@@ -297,7 +300,7 @@ impl Project {
         text: String,
         mics: &[super::audio::Device],
     ) -> Result<(), &'static str> {
-        if self.busy() {
+        if self.busy() || self.editor.is_some() {
             return Ok(());
         }
         let mut sources = vec![];
@@ -394,6 +397,7 @@ impl Project {
     pub fn suspend(&mut self) {
         self.pause_playback();
         self.search = Search::default();
+        self.editor = None;
         self.file = None;
         if self.busy() {
             self.discard = true;
@@ -413,6 +417,7 @@ impl Project {
         self.playback_error.clear();
         self.session = None;
         self.search = Search::default();
+        self.editor = None;
         self.stopping = false;
         self.state = Snapshot::default();
         self.signal = Signal::default();
@@ -453,6 +458,21 @@ impl Project {
             self.save = None;
             self.notice.clear();
             match saved {
+                Ok(_) if self.editor.is_some() => {
+                    self.editor = None;
+                    self.copied = None;
+                    self.search = Search {
+                        expanded: true,
+                        ..Search::default()
+                    };
+                    if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) {
+                        self.state = studio.snapshot();
+                        if let Some(name) = &self.state.revision {
+                            self.notice = format!("Копия сохранена · {name}");
+                        }
+                    }
+                    self.filter();
+                }
                 Ok(path) => self.state.folder = Some(path),
                 Err(error) => self.notice = error.into(),
             }

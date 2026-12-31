@@ -100,12 +100,34 @@ impl Workspace {
             job.stop();
         }
     }
+    pub fn confirm_quit(&mut self, ui: &Ui) -> bool {
+        use windows_sys::core::w;
+        let pending = self
+            .jobs
+            .iter()
+            .position(|job| !job.busy() && job.editor.as_ref().is_some_and(|e| e.pending()));
+        let Some(i) = pending else { return true };
+        self.select(RECORD + i as i32, ui);
+        ui.show();
+        unsafe {
+            MessageBoxW(
+                ui.main,
+                w!(
+                    "Выйти без сохранения правок?\nНесохранённые изменения расшифровок будут потеряны."
+                ),
+                w!("DickTator"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            ) == IDYES
+        }
+    }
     pub fn suspend(&mut self, ui: &Ui) {
         for job in &mut self.jobs {
             job.suspend();
         }
         ui.hide_captions();
         ui.title(TYPED, "");
+        ui.title(ORIGINAL, "");
+        ui.title(TRANS, "");
         ui.title(QUERY, "");
         ui.title(RESULT, "");
         self.rendered = Rendered::default();
@@ -117,6 +139,8 @@ impl Workspace {
             return;
         }
         if self.page != page {
+            ui.title(ORIGINAL, "");
+            ui.title(TRANS, "");
             for job in &mut self.jobs {
                 job.pause_playback();
             }
@@ -217,7 +241,7 @@ impl Workspace {
 
     pub fn file(&mut self, file: PathBuf, ui: &Ui) {
         let job = &mut self.jobs[(FILE - RECORD) as usize];
-        if !job.busy() {
+        if !job.busy() && job.editor.is_none() {
             if job.file.as_ref() != Some(&file) {
                 job.clear();
             }
@@ -252,7 +276,39 @@ impl Workspace {
         let i = self.index();
         let capturing = self.streaming();
         let job = &mut self.jobs[i];
+        if job.editor.is_some() {
+            match id {
+                ORIGINAL | TRANS => {
+                    if notification == EN_CHANGE && !job.busy() {
+                        if let Some(editor) = &mut job.editor {
+                            editor.read(ui);
+                        }
+                    } else if matches!(notification, EN_SETFOCUS | EN_KILLFOCUS) {
+                        ui.repaint();
+                    }
+                    return;
+                }
+                PLAY | SOLO | SEEK => {}
+                _ => {
+                    if job.editor_action(ui, id, capturing) {
+                        self.render(ui, true);
+                        if matches!(id, PREVIOUS | NEXT | RESET_PHRASE) {
+                            ui.focus_text(ORIGINAL);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         match id {
+            EDIT => {
+                let selected = ui.selected_phrase(&job.result);
+                if job.enter_editor(selected) {
+                    self.render(ui, true);
+                    ui.focus_text(ORIGINAL);
+                }
+                return;
+            }
             START | PROCESS if job.search.expanded => return,
             START | PROCESS if job.running => job.stop(),
             PAUSE => job.pause(),
@@ -551,6 +607,12 @@ impl Workspace {
         let job = &self.jobs[self.index()];
         if full {
             controls(ui, job);
+            if let Some(editor) = &job.editor {
+                editor.render(ui, job);
+            } else if layout::get().screen.editing {
+                ui.title(ORIGINAL, "");
+                ui.title(TRANS, "");
+            }
         }
         let cache = &mut self.rendered;
         if job.mode.streams() {
@@ -771,6 +833,7 @@ fn controls(ui: &Ui, job: &Project) {
             ),
         );
         ui.enable(RESET_QUERY, !job.search.query.is_empty());
+        ui.enable(EDIT, idle && job.search.matches != Some(0));
     }
     if job.reviewable() {
         ui.title(

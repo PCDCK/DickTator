@@ -69,12 +69,20 @@ struct StudioSnapshot: Decodable, Equatable {
   var recent: [Cue] = []
   var count = 0
   var folder: String?
+  var revision: String?
+  var hasTranslation = false
   var restored: Restored?
   var error = ""
 
   static func timestamp(_ ms: Int) -> String {
     String(format: "%02d:%02d:%02d", ms / 3_600_000, ms / 60000 % 60, ms / 1000 % 60)
   }
+}
+
+struct StudioCorrection: Codable, Equatable, Sendable {
+  let index: Int
+  var original: String
+  var translated: String
 }
 
 // A handle owns the Rust worker. Strong references in the capture queues keep
@@ -118,6 +126,13 @@ final class StudioSession: @unchecked Sendable {
 
   func save(to folder: URL) throws {
     if let error = studio_export(handle, folder.path) { throw StudioError(Self.take(error)) }
+  }
+
+  func revise(_ edits: [StudioCorrection], destination: URL?) throws {
+    let json = String(decoding: try JSONEncoder().encode(edits), as: UTF8.self)
+    if let error = studio_revise(handle, json, destination?.path) {
+      throw StudioError(Self.take(error))
+    }
   }
 
   func pause(_ paused: Bool) { studio_pause(handle, paused) }

@@ -1,0 +1,286 @@
+//! Inline corrections keep the player visible and edits local until Save Copy.
+//! The full transcript index is stable while a search narrows the visible list.
+use super::{
+    files,
+    layout::*,
+    project::{Project, timestamp},
+    ui::Ui,
+};
+use dicktator_core::studio::{Correction, Cue, Mode};
+use std::{collections::BTreeMap, sync::mpsc, thread};
+use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+pub struct Editor {
+    cues: Vec<Cue>,
+    index: usize,
+    changes: BTreeMap<usize, Correction>,
+}
+
+impl Editor {
+    pub fn pending(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    fn update(&mut self, original: String, translated: String) {
+        let index = self.index;
+        let cue = &self.cues[index];
+        if original == cue.original && translated == cue.translated {
+            self.changes.remove(&index);
+        } else {
+            self.changes.insert(
+                index,
+                Correction {
+                    index,
+                    original,
+                    translated,
+                },
+            );
+        }
+    }
+
+    pub fn read(&mut self, ui: &Ui) {
+        let read = |id| ui.read(id).replace("\r\n", "\n");
+        self.update(read(ORIGINAL), read(TRANS));
+        self.changed(ui);
+    }
+
+    fn changed(&self, ui: &Ui) {
+        let count = self.changes.len();
+        ui.title(EDIT_COUNT, &format!("Изменено · {count}"));
+        ui.enable(RESET_PHRASE, self.changes.contains_key(&self.index));
+        ui.enable(SAVE_COPY, self.pending());
+    }
+
+    pub fn render(&self, ui: &Ui, job: &Project) {
+        let i = self.index;
+        let cue = &self.cues[i];
+        let track = &job.tracks[cue.track];
+        let ru = track.language == "ru";
+        ui.title(HEADER, "Правка фраз");
+        ui.title(PHRASE, &format!("{} / {}", i + 1, self.cues.len()));
+        ui.title(REPLAY, &timestamp(cue.start));
+        ui.title(SPEAKER, &track.name);
+        ui.title(
+            ORIGINAL_LABEL,
+            if ru {
+                "Оригинал · RU"
+            } else {
+                "Оригинал · EN"
+            },
+        );
+        ui.title(
+            TRANS_LABEL,
+            if ru {
+                "Перевод · EN"
+            } else {
+                "Перевод · RU"
+            },
+        );
+        let (original, translated) = self
+            .changes
+            .get(&i)
+            .map_or((&cue.original, &cue.translated), |c| {
+                (&c.original, &c.translated)
+            });
+        for (id, value) in [(ORIGINAL, original), (TRANS, translated)] {
+            if ui.read(id).replace("\r\n", "\n") != *value {
+                ui.title(id, &value.replace('\n', "\r\n"));
+            }
+            ui.enable(id, !job.busy());
+        }
+        ui.title(
+            EDIT_INFO,
+            if job.has_recording() {
+                "Копия появится рядом с записью. Исходный проект и WAV сохранятся."
+            } else {
+                "Выбери папку для копии с текстом и субтитрами. Звук в копию не входит."
+            },
+        );
+        ui.enable(PREVIOUS, !job.busy() && i > 0);
+        ui.enable(NEXT, !job.busy() && i + 1 < self.cues.len());
+        ui.enable(REPLAY, job.reviewable() && !job.busy());
+        ui.enable(DISCARD, !job.busy());
+        ui.title(
+            SAVE_COPY,
+            if job.busy() {
+                "Сохраняю…"
+            } else {
+                "Сохранить копию"
+            },
+        );
+        if job.busy() {
+            ui.enable(SAVE_COPY, false);
+            ui.enable(RESET_PHRASE, false);
+        } else {
+            self.changed(ui);
+        }
+    }
+}
+
+impl Project {
+    fn has_recording(&self) -> bool {
+        self.mode == Mode::Record || self.state.restored.as_ref().is_some_and(|r| r.audio)
+    }
+
+    pub fn enter_editor(&mut self, selection: usize) -> bool {
+        if self.busy() || !self.state.done || self.mode == Mode::Text || self.editor.is_some() {
+            return false;
+        }
+        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
+            return false;
+        };
+        let cues = studio.cues();
+        if cues.is_empty() {
+            return false;
+        }
+        let index = if self.search.query.trim().is_empty() {
+            selection.min(cues.len() - 1)
+        } else {
+            let matches = studio.cues_matching(&self.search.query);
+            let Some(cue) = matches.get(selection).or_else(|| matches.first()) else {
+                return false;
+            };
+            let Some(index) = cues.iter().position(|entry| entry == cue) else {
+                return false;
+            };
+            index
+        };
+        self.search.expanded = true;
+        self.editor = Some(Editor {
+            cues,
+            index,
+            changes: BTreeMap::new(),
+        });
+        self.go_to(index);
+        true
+    }
+
+    fn go_to(&mut self, index: usize) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let Some(cue) = editor.cues.get(index) else {
+            return;
+        };
+        let start = cue.start;
+        editor.index = index;
+        self.notice.clear();
+        self.pause_playback();
+        if self.reviewable() {
+            self.seek(start, false);
+        }
+    }
+
+    pub fn editor_action(&mut self, ui: &Ui, id: i32, capturing: bool) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        match id {
+            PREVIOUS if editor.index > 0 => {
+                let index = editor.index - 1;
+                self.go_to(index);
+            }
+            NEXT if editor.index + 1 < editor.cues.len() => {
+                let index = editor.index + 1;
+                self.go_to(index);
+            }
+            RESET_PHRASE => {
+                editor.changes.remove(&editor.index);
+                self.notice.clear();
+            }
+            REPLAY if capturing => {
+                self.playback_error =
+                    "Чтобы прослушать запись, сначала останови захват звука.".into();
+            }
+            REPLAY => {
+                let time = editor.cues[editor.index].start;
+                if self.reviewable() {
+                    self.seek(time, true);
+                }
+            }
+            DISCARD => {
+                if editor.pending()
+                    && unsafe {
+                        MessageBoxW(
+                            ui.main,
+                            w!("Отменить все правки?"),
+                            w!("DickTator"),
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                        ) != IDYES
+                    }
+                {
+                    return false;
+                }
+                self.editor = None;
+                self.pause_playback();
+                self.notice.clear();
+            }
+            SAVE_COPY => {
+                editor.read(ui);
+                if !editor.pending() {
+                    return false;
+                }
+                if let Some(bad) = editor
+                    .changes
+                    .values()
+                    .find(|c| c.original.trim().is_empty())
+                {
+                    let index = bad.index;
+                    self.go_to(index);
+                    self.notice = "Введи текст оригинала.".into();
+                    return true;
+                }
+                let patches = editor.changes.values().cloned().collect::<Vec<_>>();
+                self.pause_playback();
+                let dest = if self.has_recording() {
+                    None
+                } else {
+                    let Ok(path) = files::choose(ui.main, true) else {
+                        return true;
+                    };
+                    Some(path)
+                };
+                if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) {
+                    let (tx, rx) = mpsc::channel();
+                    self.save = Some(rx);
+                    self.notice.clear();
+                    thread::spawn(move || {
+                        let _ = tx.send(studio.revise(&patches, dest.as_deref()));
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn corrections_follow_the_selected_phrase_and_can_be_undone() {
+        let mut editor = Editor {
+            cues: vec![
+                Cue {
+                    original: "До".into(),
+                    ..Cue::default()
+                },
+                Cue::default(),
+            ],
+            index: 0,
+            changes: BTreeMap::new(),
+        };
+        editor.update("После".into(), "After".into());
+        editor.index = 1;
+        editor.update("Потом".into(), "Later".into());
+        editor.index = 0;
+        assert_eq!(editor.changes[&0].original, "После");
+        editor.update("До".into(), "".into());
+        assert_eq!(editor.changes.len(), 1);
+        assert_eq!(editor.changes[&1].translated, "Later");
+    }
+}

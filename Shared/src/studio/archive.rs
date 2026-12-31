@@ -44,6 +44,17 @@ pub(super) fn save(
     tracks: &[Track],
     cues: &[Cue],
 ) -> Result<()> {
+    save_as(folder, NAME, mode, duration_ms, tracks, cues)
+}
+
+pub(super) fn save_as(
+    folder: &Path,
+    name: &str,
+    mode: Mode,
+    duration_ms: u64,
+    tracks: &[Track],
+    cues: &[Cue],
+) -> Result<()> {
     let data = Document {
         version: VERSION,
         audio: mode == Mode::Record,
@@ -55,7 +66,7 @@ pub(super) fn save(
     if json.len() as u64 > LIMIT {
         return Err("Проект слишком большой. Текст и субтитры сохранены отдельно.");
     }
-    export::write_file(folder, NAME, &json)
+    export::write_file(folder, name, &json)
 }
 
 fn read(path: &Path) -> Result<Document<Vec<Track>, Vec<Cue>>> {
@@ -118,6 +129,7 @@ impl Studio {
         let mut view = Snapshot {
             done: true,
             count: doc.cues.len(),
+            has_translation: doc.cues.iter().any(|c| !c.translated.is_empty()),
             duration_ms: doc.duration_ms,
             recent: doc.cues[doc.cues.len().saturating_sub(12)..].to_vec(),
             folder: Some(folder.to_path_buf()),
@@ -145,6 +157,7 @@ impl Studio {
         let (tx, _) = mpsc::sync_channel(0);
         Ok(Self {
             control,
+            revision_gate: Mutex::new(()),
             tx,
             mode,
             tracks,

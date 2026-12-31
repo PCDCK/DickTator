@@ -71,6 +71,21 @@ pub const TRAY_PAUSE: i32 = 481;
 pub const CAP_PAUSE: i32 = 503;
 pub const CAP_STOP: i32 = 504;
 pub const CAP_CLOSE: i32 = 505;
+pub const EDIT: i32 = 510;
+pub const EDIT_COUNT: i32 = 511;
+pub const PREVIOUS: i32 = 512;
+pub const PHRASE: i32 = 513;
+pub const NEXT: i32 = 514;
+pub const REPLAY: i32 = 515;
+pub const SPEAKER: i32 = 516;
+pub const RESET_PHRASE: i32 = 517;
+pub const ORIGINAL_LABEL: i32 = 518;
+pub const ORIGINAL: i32 = 519;
+pub const TRANS_LABEL: i32 = 520;
+pub const TRANS: i32 = 521;
+pub const EDIT_INFO: i32 = 522;
+pub const DISCARD: i32 = 523;
+pub const SAVE_COPY: i32 = 524;
 
 pub const RAIL: i32 = 200;
 pub const LEFT: i32 = RAIL + 28;
@@ -89,6 +104,7 @@ pub struct Screen {
     pub export: bool,
     pub review: bool,
     pub expanded: bool,
+    pub editing: bool,
     pub archive: bool,
     pub multi: bool,
     pub clear: bool,
@@ -108,6 +124,7 @@ impl Default for Screen {
             export: false,
             review: false,
             expanded: false,
+            editing: false,
             archive: false,
             multi: false,
             clear: false,
@@ -229,7 +246,7 @@ impl Geometry {
     }
     // Returning None hides a control. Never hide/re-show an unchanged input
     // when results update, so caret and keyboard state survive UI refreshes.
-    fn position(self, id: i32) -> Option<(i32, i32, i32, i32)> {
+    pub fn position(self, id: i32) -> Option<(i32, i32, i32, i32)> {
         let t = self.screen;
         let x = LEFT;
         let r = self.right();
@@ -237,9 +254,11 @@ impl Geometry {
         let h = self.height;
         let stream = matches!(t.page, RECORD | LIVE);
         let result = self.result_y();
-        let search = if t.expanded { 42 } else { 0 };
+        let search = if t.expanded && !t.editing { 42 } else { 0 };
         let bar = search + if t.review { 42 } else { 0 };
         let bottom = h - 24;
+        let editor = result + 55 + bar;
+        let section = (bottom - editor - 125) / 2;
         let row = |n: i32| 246 + 49 * n;
         let toggle = row(self.rows()) - 1;
         let group = match id {
@@ -282,6 +301,26 @@ impl Geometry {
             115 if t.page == DICTATION => (x + 15, 423, w - 30, h - 540),
             116 if t.page == DICTATION => (x, h - 75, 200, 33),
             _ if t.page == DICTATION => return None,
+            EDIT if t.expanded && !t.editing => (r - 93, result + 52, 80, 30),
+            EDIT_COUNT if t.editing => (x + 173, result + 6, w - 413, 34),
+            PREVIOUS if t.editing => (r - 233, result + 8, 70, 30),
+            PHRASE if t.editing => (r - 160, result + 8, 79, 30),
+            NEXT if t.editing => (r - 78, result + 8, 65, 30),
+            REPLAY if t.editing => (x + 12, editor, 87, 30),
+            SPEAKER if t.editing => (x + 108, editor, w - 325, 30),
+            RESET_PHRASE if t.editing => (r - 211, editor, 197, 30),
+            ORIGINAL_LABEL if t.editing => (x + 17, editor + 34, w - 34, 24),
+            TRANS_LABEL if t.editing => (x + 17, editor + 34 + section, w - 34, 24),
+            ORIGINAL | TRANS if t.editing => (
+                x + 28,
+                editor + 68 + if id == TRANS { section } else { 0 },
+                w - 56,
+                section - 48,
+            ),
+            EDIT_INFO if t.editing => (x + 17, bottom - 84, w - 34, 24),
+            DISCARD if t.editing => (r - 286, bottom - 47, 101, 34),
+            SAVE_COPY if t.editing => (r - 174, bottom - 47, 158, 34),
+            _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
             ACTIVITY if stream => (x + 36, 108, 150, 19),
@@ -336,9 +375,9 @@ impl Geometry {
             EXPAND if !t.running && t.copy && t.page != TEXT => (r - 82, result + 8, 33, 30),
             CLEAR_RESULT if t.clear => (r - 44, result + 8, 33, 30),
             FIND if t.expanded => (x + 16, result + 52, 60, 30),
-            QUERY if t.expanded => (x + 92, result + 58, w - 334, 21),
-            MATCHES if t.expanded => (r - 213, result + 52, 108, 30),
-            RESET_QUERY if t.expanded => (r - 102, result + 52, 89, 30),
+            QUERY if t.expanded => (x + 92, result + 58, w - 413, 21),
+            MATCHES if t.expanded => (r - 292, result + 52, 106, 30),
+            RESET_QUERY if t.expanded => (r - 183, result + 52, 88, 30),
             PLAY if t.review => (x + 16, result + search + 52, 87, 30),
             POSITION if t.review => (x + 117, result + search + 52, 145, 30),
             SEEK if t.review => (
@@ -421,7 +460,12 @@ mod tests {
         for (width, height) in [(MIN_WIDTH, MIN_HEIGHT), (990, 704), (1366, 768)] {
             for three in [false, true] {
                 for page in RECORD..=DICTATION {
-                    for (busy, expanded) in [(false, false), (true, false), (false, true)] {
+                    for (busy, expanded, editing) in [
+                        (false, false, false),
+                        (true, false, false),
+                        (false, true, false),
+                        (false, true, true),
+                    ] {
                         let g = Geometry {
                             width,
                             height,
@@ -439,12 +483,13 @@ mod tests {
                                 review: !busy && matches!(page, RECORD | FILE),
                                 multi: true,
                                 expanded: expanded && matches!(page, RECORD | LIVE | FILE),
+                                editing: editing && matches!(page, RECORD | LIVE | FILE),
                                 archive: page == FILE && three,
                                 clear: !busy,
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=MIX_INFO {
+                        for id in 1..=SAVE_COPY {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO) {
                                     30

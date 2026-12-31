@@ -8,10 +8,12 @@ mod document;
 mod export;
 mod playback;
 mod record;
+mod revision;
 mod speech;
 
 pub use archive::{Restored, is_project};
 pub use playback::Playback;
+pub use revision::Correction;
 
 use crate::{Files, LANGUAGES, Models};
 use serde::{Deserialize, Serialize};
@@ -194,6 +196,9 @@ pub struct Snapshot {
     pub count: usize,
     pub folder: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub has_translation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub restored: Option<Restored>,
     pub error: String,
 }
@@ -206,6 +211,7 @@ struct State {
 
 impl State {
     fn commit(&mut self, cue: Cue) {
+        self.view.has_translation |= !cue.translated.is_empty();
         self.view.count += 1;
         if self.view.recent.len() == 12 {
             self.view.recent.remove(0);
@@ -278,6 +284,7 @@ impl Control {
 
 pub struct Studio {
     control: Arc<Control>,
+    revision_gate: Mutex<()>,
     tx: SyncSender<record::Packet>,
     mode: Mode,
     tracks: Vec<Track>,
@@ -338,6 +345,7 @@ impl Studio {
                 }
                 state.cues.sort_by_key(|cue| (cue.start, cue.track));
                 state.view.recent = state.cues[state.cues.len().saturating_sub(12)..].to_vec();
+                state.view.has_translation = state.cues.iter().any(|c| !c.translated.is_empty());
                 if mode == Mode::Record
                     && let Some(dir) = state.view.folder.clone()
                 {
@@ -362,6 +370,7 @@ impl Studio {
             .map_err(|_| "Не удалось запустить обработку")?;
         Ok(Self {
             control,
+            revision_gate: Mutex::new(()),
             tx,
             mode,
             gain: tracks.iter().map(|_| AtomicU16::new(100)).collect(),

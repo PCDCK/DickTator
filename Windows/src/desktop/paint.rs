@@ -137,6 +137,9 @@ impl Colors {
             | HEADER..=RESULT
             | EMPTY
             | TYPED
+            | EDIT..=ORIGINAL_LABEL
+            | TRANS_LABEL
+            | EDIT_INFO..=SAVE_COPY
             | GAIN..=LAST_MUTE => self.field,
             _ => self.surface,
         }
@@ -211,8 +214,10 @@ pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
         SetTextColor(
             dc,
             match id {
-                103 | 104 => p.mint,
-                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO | MATCHES | FIND => p.dim,
+                103 | 104 | TRANS_LABEL => p.mint,
+                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO | MATCHES | FIND | ORIGINAL_LABEL
+                | EDIT_INFO => p.dim,
+                EDIT_COUNT => p.accent,
                 ACTIVITY | CLOCK => WHITE,
                 MESSAGE => p.warning,
                 _ => p.ink,
@@ -427,9 +432,25 @@ pub fn background(hwnd: HWND) {
         if t.page != DICTATION {
             card(g.result_y(), g.height - g.result_y() - 24);
             canvas.fill(g.rect(x + 1, g.result_y() + 46, w - 2, 1), p.line);
-            if t.expanded {
+            if t.editing {
+                for id in [ORIGINAL, TRANS] {
+                    if let Some((left, top, width, height)) = g.position(id) {
+                        canvas.round(
+                            g.rect(left - 11, top - 8, width + 22, height + 16),
+                            v(9),
+                            p.surface,
+                            if GetFocus() == GetDlgItem(hwnd, id) {
+                                p.accent
+                            } else {
+                                p.line
+                            },
+                        );
+                    }
+                }
+                canvas.fill(g.rect(x + 1, g.height - 83, w - 2, 1), p.line);
+            } else if t.expanded {
                 canvas.round(
-                    g.rect(x + 80, g.result_y() + 52, w - 310, 30),
+                    g.rect(x + 80, g.result_y() + 52, w - 389, 30),
                     v(7),
                     p.field,
                     p.line,
@@ -437,7 +458,7 @@ pub fn background(hwnd: HWND) {
                 canvas.fill(g.rect(x + 1, g.result_y() + 88, w - 2, 1), p.line);
             }
             if t.review {
-                let offset = if t.expanded { 130 } else { 88 };
+                let offset = if t.expanded && !t.editing { 130 } else { 88 };
                 canvas.fill(g.rect(x + 1, g.result_y() + offset, w - 2, 1), p.line);
             }
         }
@@ -517,6 +538,7 @@ fn button(id: i32) -> bool {
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
+        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY
     )
 }
 
@@ -763,10 +785,13 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                 &mut detail,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-        } else if matches!(id, PROCESS | PLAY | FOLDER | EXPORT | SWAP | 116 | 118) {
+        } else if matches!(
+            id,
+            PROCESS | PLAY | FOLDER | EXPORT | SWAP | 116 | 118 | SAVE_COPY | DISCARD
+        ) {
             let fill = if !enabled {
                 p.line
-            } else if matches!(id, PROCESS | PLAY) {
+            } else if matches!(id, PROCESS | PLAY | SAVE_COPY) {
                 p.accent
             } else if hover || pressed {
                 p.selected
@@ -779,7 +804,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                 canvas.glyph(SWAP, v(19), area.bottom / 2, p.accent);
                 bounds.left += v(21);
             }
-            if matches!(id, PROCESS | PLAY) && enabled {
+            if matches!(id, PROCESS | PLAY | SAVE_COPY) && enabled {
                 color = p.on_accent;
             }
             bounds.left += v(6);
@@ -919,7 +944,7 @@ impl Fonts {
                 let index = match id {
                     102 => 3,
                     TITLE => 4,
-                    RESULT | TYPED | 115 => 7,
+                    RESULT | TYPED | ORIGINAL | TRANS | 115 => 7,
                     CLOCK => 5,
                     113 | SOURCES | HEADER | CHOOSE => 2,
                     103
@@ -932,6 +957,11 @@ impl Fonts {
                     | COPY_ORIGINAL..=CLEAR_RESULT
                     | REMOVE..=LAST_REMOVE
                     | GAIN..=MIX_INFO
+                    | EDIT_INFO
+                    | RESET_PHRASE
+                    | PREVIOUS
+                    | NEXT
+                    | PHRASE
                     | 1
                     | 117
                     | MESSAGE

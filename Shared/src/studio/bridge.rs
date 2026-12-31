@@ -1,6 +1,6 @@
 //! Shared ownership stays in Swift. Multiple audio queues may call feed on
 //! the same handle. The Rust handle's public API requires shared access only.
-use super::{Assets, Config, Playback, SpeechModel, Studio};
+use super::{Assets, Config, Correction, Playback, SpeechModel, Studio};
 use std::{
     ffi::{CStr, CString, c_char},
     path::Path,
@@ -111,6 +111,25 @@ unsafe extern "C" fn studio_export(handle: *const Studio, folder: *const c_char)
         .err()
         .map_or(ptr::null_mut(), owned)
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_revise(
+    handle: *const Studio,
+    json: *const c_char,
+    folder: *const c_char,
+) -> *mut c_char {
+    let save = || {
+        let session = unsafe { handle.as_ref() }.ok_or("Нет результата")?;
+        let data = unsafe { utf8(json) }.ok_or("Не удалось прочитать правки")?;
+        let edits: Vec<Correction> =
+            serde_json::from_str(data).map_err(|_| "Не удалось прочитать правки")?;
+        let dir = unsafe { utf8(folder) }
+            .filter(|s| !s.is_empty())
+            .map(Path::new);
+        session.revise(&edits, dir)
+    };
+    save().err().map_or(ptr::null_mut(), owned)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_player_new(
     handle: *const Studio,

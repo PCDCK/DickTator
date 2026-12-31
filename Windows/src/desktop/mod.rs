@@ -1,8 +1,11 @@
 mod audio;
+mod editor;
 mod engine;
 mod files;
 mod layout;
 mod loopback;
+#[cfg(test)]
+mod packaged;
 mod paint;
 mod playback;
 mod project;
@@ -418,6 +421,9 @@ impl App {
     }
 
     fn quit(&mut self) {
+        if self.quitting || !self.studio.confirm_quit(&self.ui) {
+            return;
+        }
         self.quitting = true;
         self.reset();
         self.studio.stop_all();
@@ -463,7 +469,9 @@ impl App {
                     self.quit();
                 }
             }
-            RECORD..=layout::TRAY_PAUSE | CAP_PAUSE..=CAP_CLOSE => {
+            RECORD..=layout::TRAY_PAUSE
+            | CAP_PAUSE..=CAP_CLOSE
+            | layout::EDIT..=layout::SAVE_COPY => {
                 self.studio.action(&self.ui, id, notification);
                 self.update_studio();
             }
@@ -527,11 +535,36 @@ impl App {
             && unsafe { IsChild(self.ui.main, msg.hwnd) } != 0
         {
             if msg.wParam == VK_ESCAPE as usize && layout::get().screen.expanded {
-                self.action(layout::EXPAND, 0);
+                self.action(
+                    if layout::get().screen.editing {
+                        layout::DISCARD
+                    } else {
+                        layout::EXPAND
+                    },
+                    0,
+                );
                 return true;
             }
             if !down(VK_CONTROL) {
                 return false;
+            }
+            if layout::get().screen.editing {
+                let command = match msg.wParam {
+                    0x53 => Some(layout::SAVE_COPY), // Ctrl+S
+                    0xdb => Some(layout::PREVIOUS),  // Ctrl+[
+                    0xdd => Some(layout::NEXT),      // Ctrl+]
+                    _ => None,
+                };
+                if let Some(id) = command {
+                    self.action(id, 0);
+                    return true;
+                }
+            } else if msg.wParam == 0x45
+                && self.studio.page != DICTATION
+                && self.studio.page != layout::TEXT
+            {
+                self.action(layout::EDIT, 0);
+                return true;
             }
             if msg.wParam == 0x46 && self.studio.page != DICTATION {
                 self.action(layout::FIND, 0);
@@ -555,7 +588,7 @@ impl App {
             if msg.wParam == 0x41
                 && matches!(
                     unsafe { GetDlgCtrlID(msg.hwnd) },
-                    TYPED | layout::QUERY | layout::RESULT
+                    TYPED | layout::QUERY | layout::RESULT | layout::ORIGINAL | layout::TRANS
                 )
             {
                 unsafe {

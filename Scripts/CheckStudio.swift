@@ -228,6 +228,19 @@ import Foundation
       let cues = try session.cues()
       precondition(Set(cues.map(\.track)) == [0, 1])
       precondition(cues.allSatisfy { !$0.translated.isEmpty })
+      try opened.revise([StudioCorrection(index: 0, original: "Правка", translated: "Edit")],
+                        destination: nil)
+      let saved = try opened.snapshot()
+      let revision = StudioConfig(mode: "file", tracks: [ru], translate: false,
+                                  input: folder.appendingPathComponent(saved.revision!).path)
+      let edited = try StudioSession(revision, resources: folder)
+      let after = try edited.cues()
+      precondition(after[0].original == "Правка" && after[0].start == original[0].start)
+      precondition(after[0].translated == "Edit" && saved.hasTranslation)
+      _ = try edited.playback(at: 15, track: 1)
+      let unchanged = try StudioSession(archive, resources: folder).cues()
+      precondition(unchanged == original)
+      print("Correction saved and playable. Original unchanged.")
     } else {
       precondition(result.count == 0)
     }
