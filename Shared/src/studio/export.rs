@@ -282,7 +282,7 @@ impl Language {
         let translated = match self {
             Self::Original => false,
             Self::Translation => true,
-            Self::All(target) => tracks[cue.track].language != target,
+            Self::All(target) => cue.source_language(&tracks[cue.track]) != target,
         };
         if translated {
             &cue.translated
@@ -394,10 +394,14 @@ pub(super) fn save_result(
         (Language::Original, "transcript"),
         (Language::Translation, "translation"),
     ];
-    if tracks.iter().any(|t| t.language != tracks[0].language)
-        && !cues.is_empty()
-        && cues.iter().all(|c| !c.translated.is_empty())
-    {
+    let bilingual = tracks.iter().any(|t| t.language != tracks[0].language)
+        || cues.first().is_some_and(|first| {
+            cues.iter().any(|cue| {
+                cue.source_language(&tracks[cue.track])
+                    != first.source_language(&tracks[first.track])
+            })
+        });
+    if bilingual && !cues.is_empty() && cues.iter().all(|c| !c.translated.is_empty()) {
         outputs.extend([(Language::All("ru"), "ru"), (Language::All("en"), "en")]);
     }
     for (lang, name) in outputs {
@@ -527,6 +531,7 @@ mod tests {
         ];
         let cues = [
             Cue {
+                language: None,
                 track: 0,
                 start: 0,
                 end: 1200,
@@ -534,6 +539,7 @@ mod tests {
                 translated: "Hi".into(),
             },
             Cue {
+                language: None,
                 track: 1,
                 start: 900,
                 end: 2100,
@@ -611,6 +617,7 @@ mod tests {
             },
         ];
         let cues = vec![Cue {
+            language: None,
             track: 1,
             start: 3661002,
             end: 3663999,

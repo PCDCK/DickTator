@@ -1,6 +1,10 @@
 //! Offline FLEURS evaluation of the same file path used by both clients.
 //! No network, transcripts, filenames or per-clip results in the report.
-use dicktator_core::studio::{Assets, Config, Mode, SpeechModel, Studio, Track};
+//! --auto uses the opposite fallback so a correct transcript cannot come
+//! from supplying the expected language to the detector.
+use dicktator_core::studio::{
+    AUTO, Assets, Config, Mode, SpeechModel, SpokenLanguage, Studio, Track,
+};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -123,7 +127,20 @@ impl ChrF {
     }
 }
 
-fn evaluate(source: &[Clip], target: &[Clip], language: &str, translate: bool) -> Result<()> {
+fn evaluate(
+    source: &[Clip],
+    target: &[Clip],
+    language: &str,
+    translate: bool,
+    auto: bool,
+) -> Result<()> {
+    let selection = if auto { AUTO } else { language };
+    let opposite = if language == "ru" {
+        SpokenLanguage::English
+    } else {
+        SpokenLanguage::Russian
+    };
+    let mut other_language = 0;
     let mut references = HashMap::new();
     for row in target {
         if let Some(old) = references.insert(row.id, &row.raw)
@@ -142,11 +159,12 @@ fn evaluate(source: &[Clip], target: &[Clip], language: &str, translate: bool) -
             mode: Mode::File,
             tracks: vec![Track {
                 name: "FLEURS".into(),
-                language: language.into(),
+                language: selection.into(),
             }],
             translate,
             input: Some(clip.path.clone()),
             audio_track: None,
+            fallback_language: auto.then_some(opposite),
             initial_gain: vec![],
             text: String::new(),
             output: None,
@@ -172,6 +190,13 @@ fn evaluate(source: &[Clip], target: &[Clip], language: &str, translate: bool) -
             return Err(state.error.into());
         }
         let cues = job.cues();
+        if auto
+            && cues
+                .iter()
+                .any(|cue| cue.language.map(SpokenLanguage::code) != Some(language))
+        {
+            other_language += 1;
+        }
         let mut original = String::new();
         let mut translated = String::new();
         for cue in cues {
@@ -211,7 +236,8 @@ fn evaluate(source: &[Clip], target: &[Clip], language: &str, translate: bool) -
     println!(
         "{}",
         json!({
-            "language": language, "clips": source.len(), "audio_ms": audio_ms,
+            "language": language, "selection": selection, "clips": source.len(), "audio_ms": audio_ms,
+            "clips_with_unexpected_language": auto.then_some(other_language),
             "total_ms": ms, "real_time_factor": ms / audio_ms as f64, "first_ms": first,
             "p50_ms": percentile(50), "p95_ms": percentile(95),
             "word_errors": word_errors, "words": words, "wer_percent": word_errors as f64 * 100. / words as f64,
@@ -230,22 +256,27 @@ fn main() -> Result<()> {
     let split = args.next().ok_or("Expected dev or test")?;
     let mut args = args.peekable();
     let limit = args
-        .next_if(|v| v != "--asr-only")
+        .next_if(|v| !v.starts_with("--"))
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(usize::MAX);
-    let translate = match args.next().as_deref() {
-        None => true,
-        Some("--asr-only") => false,
-        _ => return Err("Expected --asr-only or no flag".into()),
-    };
-    if args.next().is_some() || !matches!(split.as_str(), "dev" | "test") || limit == 0 {
-        return Err("Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE] [--asr-only]".into());
+    let (mut translate, mut auto) = (true, false);
+    for flag in args {
+        match flag.as_str() {
+            "--asr-only" if translate => translate = false,
+            "--auto" if !auto => auto = true,
+            _ => return Err("Expected --asr-only and/or --auto once each".into()),
+        }
+    }
+    if !matches!(split.as_str(), "dev" | "test") || limit == 0 {
+        return Err(
+            "Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE] [--asr-only] [--auto]".into(),
+        );
     }
     let ru = corpus(&base.join("ru").join(&split))?;
     let en = corpus(&base.join("en").join(&split))?;
-    evaluate(&ru[..limit.min(ru.len())], &en, "ru", translate)?;
-    evaluate(&en[..limit.min(en.len())], &ru, "en", translate)
+    evaluate(&ru[..limit.min(ru.len())], &en, "ru", translate, auto)?;
+    evaluate(&en[..limit.min(en.len())], &ru, "en", translate, auto)
 }
 
 #[cfg(test)]

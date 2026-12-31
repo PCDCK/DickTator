@@ -1,7 +1,8 @@
+mod router;
 use super::{Assets, Config, Control, Cue, Mode, Result, audio, export, record};
 use crate::{Decoder, PRIME_MS, PRIMING, SAMPLE_RATE, append, suffix, translation::Translator};
+use router::{Direction, Recognize, Stream};
 use std::{
-    collections::BTreeMap,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ const INFERENCE: &str = "Не удалось начать распознаван
 
 struct Lane<'a> {
     decoder: Decoder<'a>,
+    samples: u64,
     cues: Phrases<'a>,
     last_draft: Option<Instant>,
     needs_preview: bool,
@@ -20,24 +22,28 @@ struct Lane<'a> {
 /// File and live decoders publish the same timed, searchable phrases.
 struct Phrases<'a> {
     index: usize,
-    translator: Option<&'a Translator>,
+    translator: Option<&'a Direction<'a>>,
     lead_ms: u64,
+    offset_ms: u64,
+    language: Option<super::SpokenLanguage>,
     last_word: Option<Word>,
     last_end: u64,
 }
 
 impl<'a> Phrases<'a> {
-    fn new(index: usize, translator: Option<&'a Translator>) -> Self {
+    fn new(index: usize, translator: Option<&'a Direction<'a>>) -> Self {
         Self {
             index,
             translator,
             lead_ms: PRIME_MS,
+            offset_ms: 0,
+            language: None,
             last_word: None,
             last_end: 0,
         }
     }
 
-    fn commit(&mut self, control: &Control, words: &[Word], limit_ms: u64) {
+    fn commit(&mut self, control: &Control, words: &[Word], limit_ms: u64) -> Result<()> {
         let skip =
             usize::from(self.last_word.is_some() && self.last_word.as_ref() == words.first());
         if let Some(w) = words.last() {
@@ -55,7 +61,8 @@ impl<'a> Phrases<'a> {
             let (sentence, rest) = words.split_at(end);
             words = rest;
             let mut cues = self.break_lines(sentence, limit_ms);
-            if let Some(engine) = self.translator {
+            if let Some(direction) = self.translator {
+                let engine = direction.model()?;
                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
                 if let Some(translations) = engine.sentence(&parts) {
                     for (cue, translated) in cues.iter_mut().zip(translations) {
@@ -72,6 +79,7 @@ impl<'a> Phrases<'a> {
                 state.commit(cue);
             }
         }
+        Ok(())
     }
 
     fn break_lines(&mut self, mut words: &[Word], limit_ms: u64) -> Vec<Cue> {
@@ -93,9 +101,10 @@ impl<'a> Phrases<'a> {
             );
             self.last_end = end;
             cues.push(Cue {
+                language: self.language,
                 track: self.index,
-                start,
-                end,
+                start: self.offset_ms + start,
+                end: self.offset_ms + end,
                 original,
                 translated: String::new(),
             });
@@ -162,25 +171,34 @@ impl Lane<'_> {
         meter.translated.clear();
     }
 
-    fn update(&mut self, control: &Control, events: Vec<Event>) {
+    fn update(&mut self, control: &Control, events: Vec<Event>) -> Result<()> {
+        let limit = if self.cues.language.is_some() {
+            ms(self.samples)
+        } else {
+            u64::MAX
+        };
         for event in events {
             match event {
                 Event::Eou { .. } => {}
                 Event::Commit(words) => {
-                    self.cues.commit(control, &words, u64::MAX);
+                    self.cues.commit(control, &words, limit)?;
                     self.reset_draft(control);
                 }
                 Event::Replace(words) => {
-                    // A formatter may replace all words of this lane in one pass.
+                    // Replace only this language segment, preserving earlier turns.
                     {
                         let mut state = control.lock();
-                        state.cues.retain(|cue| cue.track != self.cues.index);
+                        state.cues.retain(|cue| {
+                            cue.track != self.cues.index || cue.start < self.cues.offset_ms
+                        });
                         state.view.count = state.cues.len();
-                        state.view.recent.retain(|cue| cue.track != self.cues.index);
+                        state.view.recent.retain(|cue| {
+                            cue.track != self.cues.index || cue.start < self.cues.offset_ms
+                        });
                     }
                     self.cues.last_end = 0;
                     self.cues.last_word = None;
-                    self.cues.commit(control, &words, u64::MAX);
+                    self.cues.commit(control, &words, limit)?;
                     self.reset_draft(control);
                 }
                 Event::Partial { open, tail } => {
@@ -200,12 +218,26 @@ impl Lane<'_> {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl<'a> Recognize<'a> for Lane<'a> {
+    fn begin(models: &'a Models, language: &'static str, cues: Phrases<'a>) -> Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new(models, language).map_err(|_| INFERENCE)?,
+            samples: 0,
+            cues,
+            last_draft: None,
+            needs_preview: false,
+        })
     }
 
-    fn push(&mut self, control: &Control, pcm: &[f32]) {
+    fn feed(&mut self, control: &Control, pcm: &[f32]) -> Result<()> {
         for chunk in pcm.chunks(1600) {
+            self.samples += chunk.len() as u64;
             let events = self.decoder.session.push(chunk);
-            self.update(control, events);
+            self.update(control, events)?;
         }
         // Retry a deferred draft even when the next block is silence.
         if self.needs_preview
@@ -217,9 +249,19 @@ impl Lane<'_> {
             self.needs_preview = false;
             self.last_draft = Some(Instant::now());
             let draft = control.lock().view.meters[self.cues.index].draft.clone();
-            let preview = engine.translate(&draft);
+            let preview = engine.model()?.translate(&draft);
             control.lock().view.meters[self.cues.index].translated = preview;
         }
+        Ok(())
+    }
+
+    fn end(mut self, control: &Control) -> Result<()> {
+        let events = self.decoder.session.finish();
+        self.update(control, events)?;
+        if self.cues.language.is_some() {
+            self.reset_draft(control);
+        }
+        Ok(())
     }
 }
 
@@ -275,57 +317,55 @@ fn infer(
     control: &Control,
     speech: mpsc::Receiver<record::Block>,
 ) -> Result<()> {
-    let mut languages = BTreeMap::new();
-    if config.translate || config.mode == Mode::Text {
-        for track in &config.tracks {
-            if !languages.contains_key(&track.language) {
-                languages.insert(
-                    track.language.clone(),
-                    Translator::load(&assets.translations, &track.language)?,
-                );
-            }
-        }
-    }
     if config.mode == Mode::Text {
+        let translator = Translator::load(&assets.translations, &config.tracks[0].language)?;
         control.lock().view.loading = false;
-        let translator = languages.get(&config.tracks[0].language).ok_or(INFERENCE)?;
-        return super::document::run(&config.text, translator, control);
+        return super::document::run(&config.text, &translator, control);
     }
-
     if config.mode == Mode::File
         && let Some(path) = config.input.as_deref().filter(|p| super::is_subtitle(p))
     {
-        return super::subtitles::run(path, languages.get(&config.tracks[0].language), control);
+        let translator = config
+            .translate
+            .then(|| Translator::load(&assets.translations, &config.tracks[0].language))
+            .transpose()?;
+        return super::subtitles::run(path, translator.as_ref(), control);
     }
 
+    let auto = config
+        .tracks
+        .iter()
+        .any(|track| track.language == super::AUTO);
+    let detector = auto.then(|| assets.speech.detector().load()).transpose()?;
     let models = assets.speech.load()?;
+    let directions = crate::LANGUAGES.map(|code| Direction::new(&assets.translations, code));
+    let translations: &[_] = if config.translate { &directions } else { &[] };
     if config.mode == Mode::File {
-        return transcribe(
-            config,
-            control,
-            &models,
-            languages.get(&config.tracks[0].language),
-        );
+        let lane = Stream::<Offline>::new(config, 0, &models, translations, detector.as_ref())?;
+        return transcribe(config, control, lane);
     }
-    let mut lanes = vec![];
-    for (index, track) in config.tracks.iter().enumerate() {
-        let decoder = Decoder::new(&models, &track.language).map_err(|_| INFERENCE)?;
-        lanes.push(Lane {
-            decoder,
-            cues: Phrases::new(index, languages.get(&track.language)),
-            last_draft: None,
-            needs_preview: false,
-        });
+    let mut lanes = Vec::with_capacity(config.tracks.len());
+    for index in 0..config.tracks.len() {
+        lanes.push(Stream::<Lane>::new(
+            config,
+            index,
+            &models,
+            translations,
+            detector.as_ref(),
+        )?);
     }
     control.lock().view.loading = false;
     for block in speech {
-        lanes[block.track].push(control, &block.pcm);
+        lanes[block.track].push(control, &block.pcm)?;
     }
-    for lane in &mut lanes {
-        let events = lane.decoder.session.finish();
-        lane.update(control, events);
+    for lane in lanes {
+        lane.finish(control)?;
     }
     Ok(())
+}
+
+fn ms(samples: u64) -> u64 {
+    samples * 1000 / u64::from(SAMPLE_RATE)
 }
 
 const FILE_WINDOW: usize = SAMPLE_RATE as usize * 8;
@@ -341,61 +381,87 @@ fn file_decoder<'a>(models: &'a Models, language: &str) -> Result<(Transcription
 
 // A finished recording has no use for repeated live previews. Drain decoded
 // pieces as PCM arrives so the recognizer can discard its older audio window.
-fn transcribe(
-    config: &Config,
-    control: &Control,
-    models: &Models,
-    translator: Option<&Translator>,
-) -> Result<()> {
-    let path = config.input.as_deref().ok_or("Выбери аудиофайл")?;
-    let (mut decoder, lead_ms) = file_decoder(models, &config.tracks[0].language)?;
-    let mut phrases = Phrases::new(0, translator);
-    phrases.lead_ms = lead_ms;
-    let mut count = 0_u64;
-    control.lock().view.loading = false;
-    let mut drain = |decoder: &mut Transcription<'_>, count: u64| {
+struct Offline<'a> {
+    decoder: Transcription<'a>,
+    phrases: Phrases<'a>,
+    count: u64,
+    remaining: usize,
+}
+
+impl Offline<'_> {
+    fn drain(&mut self, control: &Control) -> Result<()> {
         if control.stopped() {
             return Err(super::STOPPED);
         }
-        for words in decoder {
+        for words in &mut self.decoder {
             if control.stopped() {
                 return Err(super::STOPPED);
             }
-            phrases.commit(control, &words, count * 1000 / u64::from(SAMPLE_RATE));
+            self.phrases.commit(control, &words, ms(self.count))?;
         }
         Ok(())
-    };
-    // A pull during a short VAD lead-in can discard the unvoiced onset.
-    // Give it context and use exactly the same boundaries for WAV, Opus,
-    // AAC etc. Only the recognizer holds the PCM, never a second buffer.
-    let mut remaining = FILE_WINDOW;
-    let (index, envelope) =
-        audio::decode_file(path, config.audio_track, |mut pcm, frames, total| {
-            if control.stopped() {
-                return Err(super::STOPPED);
+    }
+}
+
+impl<'a> Recognize<'a> for Offline<'a> {
+    fn begin(models: &'a Models, language: &'static str, mut phrases: Phrases<'a>) -> Result<Self> {
+        let (decoder, lead_ms) = file_decoder(models, language)?;
+        phrases.lead_ms = lead_ms;
+        Ok(Self {
+            decoder,
+            phrases,
+            count: 0,
+            remaining: FILE_WINDOW,
+        })
+    }
+
+    fn feed(&mut self, control: &Control, mut pcm: &[f32]) -> Result<()> {
+        // Keep the same full-context pulls for WAV, Opus, AAC and all other
+        // codecs, irrespective of the input packet or detector block size.
+        while !pcm.is_empty() {
+            let (chunk, rest) = pcm.split_at(pcm.len().min(self.remaining));
+            self.decoder.push(chunk);
+            pcm = rest;
+            self.count += chunk.len() as u64;
+            self.remaining -= chunk.len();
+            if self.remaining == 0 {
+                self.drain(control)?;
+                self.remaining = FILE_WINDOW;
             }
-            while !pcm.is_empty() {
-                let (chunk, rest) = pcm.split_at(pcm.len().min(remaining));
-                decoder.push(chunk);
-                pcm = rest;
-                count += chunk.len() as u64;
-                remaining -= chunk.len();
-                if remaining == 0 {
-                    drain(&mut decoder, count)?;
-                    remaining = FILE_WINDOW;
-                }
-            }
-            let mut state = control.lock();
-            state.view.duration_ms = count * 1000 / u64::from(SAMPLE_RATE);
-            state.view.progress = total
-                .filter(|&n| n > 0)
-                .map(|n| (frames.saturating_mul(100) / n).min(99) as u8);
-            Ok(())
-        })?;
-    decoder.finish();
-    drain(&mut decoder, count)?;
+        }
+        Ok(())
+    }
+
+    fn end(mut self, control: &Control) -> Result<()> {
+        self.decoder.finish();
+        self.drain(control)
+    }
+}
+
+fn transcribe<'a>(
+    config: &Config,
+    control: &Control,
+    mut lane: Stream<'a, Offline<'a>>,
+) -> Result<()> {
+    let path = config.input.as_deref().ok_or("Выбери аудиофайл")?;
+    let mut count = 0_u64;
+    control.lock().view.loading = false;
+    let (index, envelope) = audio::decode_file(path, config.audio_track, |pcm, frames, total| {
+        if control.stopped() {
+            return Err(super::STOPPED);
+        }
+        lane.push(control, pcm)?;
+        count += pcm.len() as u64;
+        let mut state = control.lock();
+        state.view.duration_ms = ms(count);
+        state.view.progress = total
+            .filter(|&n| n > 0)
+            .map(|n| (frames.saturating_mul(100) / n).min(99) as u8);
+        Ok(())
+    })?;
+    lane.finish(control)?;
     let _ = control.media.set(index);
-    let row = envelope.finish(count * 1000 / u64::from(SAMPLE_RATE));
+    let row = envelope.finish(ms(count));
     let _ = control.waveform.set(std::sync::Arc::new(vec![row]));
     control.lock().view.progress = Some(100);
     Ok(())

@@ -110,11 +110,12 @@ enum StudioInterruption: Hashable {
     guard !suspended, !terminating, let job = jobs[.file] else { return }
     show(.file)
     guard !job.running, !job.saving, job.editing == nil else {
-      job.error = "Заверши работу с текущим файлом и повтори открытие."
+      job.error = tr("Заверши работу с текущим файлом и повтори открытие.",
+                     "Finish working on the current file, then try opening this one again.")
       return
     }
     guard urls.count == 1, let url = urls.first else {
-      job.error = "Открой один файл за раз."
+      job.error = tr("Открой один файл за раз.", "Open one file at a time.")
       return
     }
     job.selectAudio(url)
@@ -313,10 +314,11 @@ enum StudioInterruption: Hashable {
     if let job = edits.first {
       show(job.page)
       let alert = NSAlert()
-      alert.messageText = "Выйти без сохранения правок?"
-      alert.informativeText = "Несохранённые изменения расшифровок будут потеряны."
-      alert.addButton(withTitle: "Продолжить правку")
-      alert.addButton(withTitle: "Выйти без сохранения")
+      alert.messageText = tr("Выйти без сохранения правок?", "Quit without saving changes?")
+      alert.informativeText = tr("Несохранённые изменения расшифровок будут потеряны.",
+                                 "You’ll lose any unsaved changes to your transcripts.")
+      alert.addButton(withTitle: tr("Продолжить правку", "Keep Editing"))
+      alert.addButton(withTitle: tr("Выйти без сохранения", "Quit Without Saving"))
       guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
     }
     activeJobs.values.filter { !$0.saving }.forEach { $0.endEditing() }

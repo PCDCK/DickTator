@@ -39,21 +39,24 @@ pub fn choose(owner: RawWindow, folder: bool) -> Result<PathBuf> {
         let mut options = picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT;
         if folder {
             options |= FOS_PICKFOLDERS;
-            picker.SetTitle(w!("Папка для сохранения"))?;
+            picker.SetTitle(ui_wide!("Папка для сохранения", "Destination folder"))?;
         } else {
             options |= FOS_FILEMUSTEXIST;
-            picker.SetTitle(w!("Выбери медиа, субтитры или проект DickTator"))?;
+            picker.SetTitle(ui_wide!(
+                "Выбери медиа, субтитры или проект DickTator",
+                "Choose media, subtitles or a DickTator project"
+            ))?;
             picker.SetFileTypes(&[
                 COMDLG_FILTERSPEC {
-                    pszName: w!("Медиа, субтитры и проекты DickTator"),
+                    pszName: ui_wide!("Медиа, субтитры и проекты DickTator", "Media, subtitles and DickTator projects"),
                     pszSpec: w!("*.wav;*.wave;*.mp3;*.m4a;*.mp4;*.aac;*.flac;*.ogg;*.oga;*.opus;*.webm;*.aif;*.aiff;*.caf;*.mka;*.mkv;*.srt;*.vtt;*.dicktator"),
                 },
                 COMDLG_FILTERSPEC {
-                    pszName: w!("Субтитры SRT и WebVTT"),
+                    pszName: ui_wide!("Субтитры SRT и WebVTT", "SRT and WebVTT subtitles"),
                     pszSpec: w!("*.srt;*.vtt"),
                 },
                 COMDLG_FILTERSPEC {
-                    pszName: w!("Проекты DickTator"),
+                    pszName: ui_wide!("Проекты DickTator", "DickTator projects"),
                     pszSpec: w!("*.dicktator"),
                 },
             ])?;

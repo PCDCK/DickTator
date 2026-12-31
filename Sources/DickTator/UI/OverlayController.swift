@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import SwiftUI
 
 /// Fit the most recent words without changing the transcript that will be inserted.
@@ -78,7 +79,8 @@ private struct OverlayView: View {
   }
 
   private func manualHeader(compact: Bool) -> some View {
-    HStack(spacing: compact ? 7 : 10) {
+    let copy = tr("Скопировать", "Copy")
+    return HStack(spacing: compact ? 7 : 10) {
       if !compact { indicator.accessibilityHidden(true) }
       Text(meter.phase.title)
         .font(.system(size: 13, weight: .semibold))
@@ -89,17 +91,16 @@ private struct OverlayView: View {
         if compact {
           Image(systemName: "doc.on.doc").frame(width: 16, height: 16)
         } else {
-          Text("Скопировать")
+          Text(copy)
         }
       }
       .buttonStyle(PulseButton(primary: true, compact: true))
-      .accessibilityLabel("Скопировать")
-      .help("Скопировать")
+      .accessibilityLabel(copy).help(copy)
       Button(action: meter.dismiss) {
         Image(systemName: "xmark.circle.fill")
           .font(.system(size: 16)).frame(width: 24, height: 26).contentShape(Rectangle())
       }
-      .buttonStyle(.plain).foregroundStyle(palette.secondary).accessibilityLabel("Закрыть")
+      .buttonStyle(.plain).foregroundStyle(palette.secondary).accessibilityLabel(tr("Закрыть", "Close"))
     }
   }
 
@@ -116,13 +117,15 @@ private struct OverlayView: View {
           HStack(spacing: 10) {
             indicator.accessibilityHidden(true)
             Text(
-              meter.phase == .microphoneError ? "Проверь микрофон и доступ к нему" : meter.phase.title
+              meter.phase == .microphoneError
+                ? tr("Проверь микрофон и доступ к нему", "Check microphone access") : meter.phase.title
             )
             .font(.system(size: 13, weight: .semibold))
-            .fixedSize(horizontal: false, vertical: true)
+            .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.9)
             Spacer(minLength: 0)
             if !meter.language.isEmpty {
               Text(meter.language)
+                .lineLimit(1).fixedSize()
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.secondary)
             }
@@ -152,6 +155,7 @@ private struct OverlayView: View {
   }
 }
 final class OverlayController {
+  private static let compactSize = NSSize(width: 212, height: 50)
   private let meter = Meter()
   private let panel: NSPanel
   private var screen: NSScreen?
@@ -160,7 +164,8 @@ final class OverlayController {
 
   init(liveMaterials: Bool = true) {
     panel = NSPanel(
-      contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+      contentRect: NSRect(origin: .zero, size: Self.compactSize),
+      styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
     panel.isFloatingPanel = true
     panel.becomesKeyOnlyIfNeeded = true
@@ -178,14 +183,19 @@ final class OverlayController {
   }
   func begin(_ code: String) {
     reset()
-    meter.language = code.uppercased()
+    meter.language = Language(rawValue: code)?.shortName ?? code
     screen = NSScreen.main ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
     layout()
   }
   func volume(_ value: Float) {
     meter.levels = [min(1, max(0, value)), meter.levels[0], meter.levels[1]]
   }
-  func draft(_ text: String) {
+  func draft(_ text: String, language: Language? = nil) {
+    // A language decision may arrive without a change in the recognized words.
+    if let language, language != .automatic {
+      let code = language.shortName
+      if meter.language != code { meter.language = code }
+    }
     guard lastDraft != text else { return }
     lastDraft = text
     let visible = (screen ?? NSScreen.main)?.visibleFrame.width ?? 450
@@ -219,6 +229,11 @@ final class OverlayController {
     meter.phase = .microphoneError
     layout()
   }
+  func modelError() {
+    reset()
+    meter.phase = .modelError
+    layout()
+  }
   private func reset() {
     animationID = UUID()
     lastDraft = nil
@@ -233,11 +248,11 @@ final class OverlayController {
     guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
     let compact = meter.text.isEmpty && !meter.manual
     // Both languages and the longer processing title must fit without resizing mid-session.
-    let width: CGFloat = min(
-      visible.width - 30, compact ? (meter.phase == .microphoneError ? 315 : 212) : 420)
+    let error = meter.phase == .microphoneError || meter.phase == .modelError
+    let width: CGFloat = min(visible.width - 30, compact ? (error ? 315 : Self.compactSize.width) : 420)
     let contentHeight = compact ? 0 : DraftLayout.height(meter.text, width: width - 40)
     let height: CGFloat =
-      compact ? 50 : 61 + min(meter.manual ? 125 : 64, ceil(contentHeight * 1.17))
+      compact ? Self.compactSize.height : 61 + min(meter.manual ? 125 : 64, ceil(contentHeight * 1.17))
     let frame = NSRect(
       x: visible.midX - width / 2, y: visible.minY + 30, width: width, height: height)
     panel.ignoresMouseEvents = !meter.manual

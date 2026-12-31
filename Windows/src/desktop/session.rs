@@ -2,6 +2,7 @@
 //! the complete set of WASAPI clients. Every selected source is prepared
 //! before opening the first one. All devices are dropped on any failure.
 use super::audio::{Capture, Source};
+use crate::interface::tr;
 use crate::recognition;
 use dicktator_core::studio::{Config, Studio};
 use std::{
@@ -22,8 +23,15 @@ pub struct Session {
     pub stop: Arc<AtomicBool>,
 }
 
-const FAILED: &str = "Не удалось начать обработку";
-const LOST: &str = "Источник звука отключён. Обнови список и запусти запись заново.";
+fn failed_error() -> &'static str {
+    tr("Не удалось начать обработку", "Unable to start processing")
+}
+fn lost_error() -> &'static str {
+    tr(
+        "Источник звука отключён. Обнови список и запусти запись заново.",
+        "Audio source disconnected. Refresh the list and restart recording.",
+    )
+}
 
 impl Session {
     pub fn open(config: Config, sources: Vec<Source>) -> Result<Self, &'static str> {
@@ -38,22 +46,27 @@ impl Session {
                     let mut captures = Vec::new();
                     for source in &sources {
                         if quit.load(Ordering::Acquire) {
-                            return Err("Запись отменена");
+                            return Err(tr("Запись отменена", "Recording cancelled"));
                         }
                         captures.push(Capture::prepare(source, false).map_err(
                             |_| match source {
-                                Source::Mic(_) => "Проверь микрофон и доступ к нему в Windows.",
-                                Source::Speakers => {
-                                    "Не удалось открыть системное устройство вывода."
-                                }
-                                Source::Application(_) => {
-                                    "Приложение недоступно. Включи звук и обнови список."
-                                }
+                                Source::Mic(_) => tr(
+                                    "Проверь микрофон и доступ к нему в Windows.",
+                                    "Check your microphone and permissions in Windows.",
+                                ),
+                                Source::Speakers => tr(
+                                    "Не удалось открыть системное устройство вывода.",
+                                    "Unable to open the system output device.",
+                                ),
+                                Source::Application(_) => tr(
+                                    "Приложение недоступно. Включи звук и обнови список.",
+                                    "App unavailable. Play sound and refresh the list.",
+                                ),
                             },
                         )?);
                     }
                     if quit.load(Ordering::Acquire) {
-                        return Err("Запись отменена");
+                        return Err(tr("Запись отменена", "Recording cancelled"));
                     }
                     let studio = Arc::new(Studio::start(config, recognition::assets()?)?);
                     Ok((studio, captures))
@@ -79,7 +92,7 @@ impl Session {
                     }
                 }
             })
-            .map_err(|_| FAILED)?;
+            .map_err(|_| failed_error())?;
         Ok(Self {
             opening: Some(waiting),
             studio: None,
@@ -92,7 +105,7 @@ impl Session {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => Err(FAILED),
+                Err(TryRecvError::Disconnected) => Err(failed_error()),
             };
             self.opening = None;
             self.studio = Some(result?);
@@ -116,20 +129,29 @@ impl Drop for Session {
 fn validate(config: &Config, sources: &[Source]) -> Result<(), &'static str> {
     if config.mode.streams() {
         if sources.is_empty() || sources.len() != config.tracks.len() {
-            return Err("Выбери микрофон или звук приложения.");
+            return Err(tr(
+                "Выбери микрофон или звук приложения.",
+                "Choose a microphone or app audio.",
+            ));
         }
     } else if !sources.is_empty() {
-        return Err("Для этой задачи захват звука не требуется.");
+        return Err(tr(
+            "Для этой задачи захват звука не требуется.",
+            "This task does not use audio capture.",
+        ));
     }
     for (i, source) in sources.iter().enumerate() {
         if sources[..i].contains(source) {
-            return Err("Источник уже добавлен.");
+            return Err(tr("Источник уже добавлен.", "Source already added."));
         }
     }
     if sources.contains(&Source::Speakers)
         && sources.iter().any(|s| matches!(s, Source::Application(_)))
     {
-        return Err("Весь системный звук уже включает приложения. Выбери один вариант.");
+        return Err(tr(
+            "Весь системный звук уже включает приложения. Выбери один вариант.",
+            "System audio already includes apps. Choose one source.",
+        ));
     }
     Ok(())
 }
@@ -140,7 +162,7 @@ fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result
         if stop.load(Ordering::Acquire) || studio.stopping() {
             return Ok(());
         }
-        client.start().map_err(|_| LOST)?;
+        client.start().map_err(|_| lost_error())?;
         if !studio.feed(i, client.rate, client.channels, &[]) {
             return Ok(());
         }
@@ -150,19 +172,22 @@ fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result
         let finish = stop.load(Ordering::Acquire);
         if finish {
             for capture in clients.iter_mut() {
-                capture.stop().map_err(|_| LOST)?;
+                capture.stop().map_err(|_| lost_error())?;
             }
         }
         for (i, client) in clients.iter_mut().enumerate() {
             pcm.clear();
-            let age = client.read_timed(&mut pcm).map_err(|_| LOST)?;
+            let age = client.read_timed(&mut pcm).map_err(|_| lost_error())?;
             if !pcm.is_empty() {
                 last[i] = Instant::now();
                 if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
                     return Ok(());
                 }
             } else if client.is_microphone() && last[i].elapsed() > Duration::from_secs(3) {
-                return Err("Нет данных от микрофона. Проверь доступ в настройках Windows.");
+                return Err(tr(
+                    "Нет данных от микрофона. Проверь доступ в настройках Windows.",
+                    "No microphone input. Check permissions in Windows Settings.",
+                ));
             }
         }
         if finish {
@@ -191,6 +216,7 @@ mod tests {
             translate: false,
             input: None,
             audio_track: None,
+            fallback_language: None,
             initial_gain: vec![],
             output: None,
             text: String::new(),

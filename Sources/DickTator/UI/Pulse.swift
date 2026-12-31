@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import SwiftUI
 
 enum PulseArt {
@@ -64,16 +65,16 @@ enum PulseStatus {
   var busy: Bool { self == .listening || self == .processing }
   var title: String {
     switch self {
-    case .loading: return "Загружаю модель…"
-    case .permissions: return "Нужны разрешения"
-    case .ready: return "Готов к диктовке"
-    case .listening: return "Слушаю"
-    case .processing: return "Обрабатываю…"
-    case .manual: return "Текст готов"
-    case .verify: return "Проверь вставку"
-    case .noSpeech: return "Не слышу речи"
-    case .microphoneError: return "Проверь микрофон"
-    case .modelError: return "Не удалось загрузить модель"
+    case .loading: return tr("Загружаю модель…", "Loading model…")
+    case .permissions: return tr("Нужны разрешения", "Permissions required")
+    case .ready: return tr("Готов к диктовке", "Ready to dictate")
+    case .listening: return tr("Слушаю", "Listening")
+    case .processing: return tr("Обрабатываю…", "Processing…")
+    case .manual: return tr("Текст готов", "Text ready")
+    case .verify: return tr("Проверь вставку", "Check pasted text")
+    case .noSpeech: return tr("Не слышу речи", "No speech detected")
+    case .microphoneError: return tr("Проверь микрофон", "Check microphone")
+    case .modelError: return tr("Не удалось загрузить модель", "Couldn’t load model")
     }
   }
   func color(_ palette: PulsePalette) -> Color {

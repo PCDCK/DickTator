@@ -9,6 +9,8 @@ use windows_sys::Win32::{
 
 pub const OPEN_STUDIO: i32 = 304;
 pub const OPEN_COMPACT: i32 = 305;
+pub const SPEECH_AUTO: i32 = 307;
+pub const SPEECH_LABEL: i32 = 308;
 pub const RECORD: i32 = 400;
 pub const LIVE: i32 = 401;
 pub const FILE: i32 = 402;
@@ -74,6 +76,9 @@ pub const WAV_FOLDER: i32 = 479;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
 pub const AUTO_LANGUAGE: i32 = 482;
+pub const AUTO_LANE: i32 = 483;
+pub const LAST_AUTO_LANE: i32 = 485;
+pub const SOURCE_AUTO: i32 = 486;
 pub const CAP_PAUSE: i32 = 503;
 pub const CAP_STOP: i32 = 504;
 pub const CAP_CLOSE: i32 = 505;
@@ -127,6 +132,7 @@ pub struct Screen {
     pub editing: bool,
     pub paged: bool,
     pub archive: bool,
+    pub subtitle: bool,
     pub file_streams: bool,
     pub multi: bool,
     pub clear: bool,
@@ -152,6 +158,7 @@ impl Default for Screen {
             editing: false,
             paged: false,
             archive: false,
+            subtitle: false,
             file_streams: false,
             multi: false,
             clear: false,
@@ -369,9 +376,11 @@ impl Geometry {
         let right = w - 26;
         Some(match id {
             101 => (24, 17, 58, 58),
-            102 => (96, 14, w - 232, 35),
-            104 => (96, 49, w - 222, 23),
-            302 | 303 => (right - 96 + 49 * (id - 302), 29, 47, 32),
+            102 => (96, 14, w - 330, 35),
+            104 => (96, 49, w - 330, 23),
+            SPEECH_LABEL => (right - 198, 29, 53, 32),
+            SPEECH_AUTO => (right - 138, 29, 56, 32),
+            302 | 303 => (right - 80 + 41 * (id - 302), 29, 39, 32),
             107 | 109 => (75, 95 + 44 * ((id - 107) / 2), 147, 30),
             108 | 110 => (226, 95 + 44 * ((id - 108) / 2), right - 239, 215),
             111 | 112 => (43, 183 + 44 * (id - 111), w - 86, 30),
@@ -417,6 +426,7 @@ impl Geometry {
             INPUT..=SECOND_APP => id - INPUT,
             METER..=LAST_METER => id - METER,
             FIRST_LANG..=LAST_LANG => (id - FIRST_LANG) / 2,
+            AUTO_LANE..=LAST_AUTO_LANE => id - AUTO_LANE,
             REMOVE..=LAST_REMOVE => id - REMOVE,
             GAIN..=LAST_GAIN => id - GAIN,
             MUTE..=LAST_MUTE => id - MUTE,
@@ -456,12 +466,14 @@ impl Geometry {
                 } else {
                     23
                 },
-                w - 184,
+                w - if t.page == DICTATION { 210 } else { 184 },
                 38,
             ),
             SUBTITLE if t.page == FILE && t.expanded => (x, 55, w, 22),
             104 if t.page == DICTATION => (x, 55, w, 22),
-            302 | 303 if t.page == DICTATION => (r - 91 + 46 * (id - 302), 24, 43, 29),
+            SPEECH_LABEL if t.page == DICTATION => (r - 198, 24, 53, 29),
+            SPEECH_AUTO if t.page == DICTATION => (r - 138, 24, 56, 29),
+            302 | 303 if t.page == DICTATION => (r - 80 + 41 * (id - 302), 24, 39, 29),
             107 | 109 if t.page == DICTATION => (x + 49, 104 + 54 * ((id - 107) / 2), 160, 35),
             108 | 110 if t.page == DICTATION => {
                 (x + 226, 104 + 54 * ((id - 108) / 2), w - 247, 215)
@@ -534,20 +546,23 @@ impl Geometry {
             REFRESH if stream && !t.running => (r - if add { 181 } else { 40 }, 190, 40, 29),
             ADD if stream && add => (r - 133, 190, 133, 29),
             INPUT..=SECOND_APP if lane && t.running => (x + 49, row, w - 344, 235),
-            INPUT..=SECOND_APP if lane => (x + 49, row, w - 339, 235),
+            INPUT..=SECOND_APP if lane => (x + 49, row, w - 375, 235),
             METER..=LAST_METER if lane && t.running => (r - 285, row + 3, 112, 23),
             GAIN..=LAST_GAIN if lane && t.lanes[source] => {
                 if t.running {
                     (r - 163, row, 110, 30)
                 } else {
-                    (r - 280, row, 72, 30)
+                    (r - 316, row, 72, 30)
                 }
             }
             MUTE..=LAST_MUTE if lane && t.lanes[source] => {
-                (r - if t.running { 43 } else { 199 }, row, 30, 30)
+                (r - if t.running { 43 } else { 235 }, row, 30, 30)
+            }
+            AUTO_LANE..=LAST_AUTO_LANE if lane && !t.running && t.lanes[source] => {
+                (r - 193, row, 49, 30)
             }
             FIRST_LANG..=LAST_LANG if lane && !t.running && t.lanes[source] => {
-                (r - 155 + (id % 2) * 44, row, 42, 30)
+                (r - 142 + (id % 2) * 38, row, 36, 30)
             }
             REMOVE..=LAST_REMOVE if lane && !t.running && (group != 1 || t.lanes[1]) => {
                 (r - 56, row, 44, 30)
@@ -558,16 +573,28 @@ impl Geometry {
             AUDIO_LABEL if t.file_streams => (x, 232, 105, 32),
             AUDIO_STREAM if t.file_streams => (x + 113, 232, w - 113, 256),
             LANGUAGE if t.page == FILE && t.archive => (x, offset, w - 304, 34),
-            LANGUAGE if t.page == FILE => (x, offset, 85, 34),
-            SOURCE_RU | SOURCE_EN if t.page == FILE && !t.archive => {
-                (x + 92 + (id - SOURCE_RU) * 43, offset + 3, 41, 29)
+            LANGUAGE if t.page == FILE => (x, offset, 98, 34),
+            SOURCE_AUTO if t.page == FILE && !t.archive && !t.subtitle => {
+                (x + 102, offset + 3, 50, 29)
             }
-            TRANSLATE if t.page == FILE && !t.archive => (x + 190, offset, 124, 34),
+            SOURCE_RU | SOURCE_EN if t.page == FILE && !t.archive => (
+                x + if t.subtitle { 102 } else { 154 } + (id - SOURCE_RU) * 39,
+                offset + 3,
+                37,
+                29,
+            ),
+            TRANSLATE if t.page == FILE && !t.archive => {
+                (x + if t.subtitle { 192 } else { 244 }, offset, 124, 34)
+            }
             SWAP if t.page == TEXT => (x, offset, 240, 34),
             AUTO_LANGUAGE if t.page == TEXT && !t.running => (x + 254, offset, 104, 34),
             CLEAR_TYPED if t.page == TEXT && !t.running => (r - 238, offset, 90, 34),
             TYPED if t.page == TEXT => (x + 15, 142, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),
+            PROGRESS if t.page == FILE && !t.archive && t.running => {
+                let progress = (w - 529).clamp(88, 146);
+                (r - 146 - progress, offset, progress, 34)
+            }
             PROGRESS if !stream && t.running => (r - 293, offset, 146, 34),
             MESSAGE if t.message => (x, result - 31, w - if t.wav_folder { 164 } else { 0 }, 24),
             HEADER if self.show_header() => (x + 16, result + 6, 154, 34),
@@ -689,7 +716,7 @@ mod tests {
             assert!(g.position(115).is_some() && g.position(1).is_some());
             assert!((RECORD..=LOCATE).all(|id| g.position(id).is_none()));
             let mut rects = Vec::new();
-            for id in 1..=OPEN_COMPACT {
+            for id in 1..=SPEECH_LABEL {
                 if let Some((x, y, w, h)) = g.position(id) {
                     let h = if matches!(id, 108 | 110) { 30 } else { h };
                     assert!(
@@ -777,6 +804,7 @@ mod tests {
                                     && three
                                     && matches!(page, RECORD | LIVE | FILE),
                                 archive: page == FILE && three,
+                                subtitle: false,
                                 file_streams: page == FILE && !three,
                                 clear: !busy,
                             },

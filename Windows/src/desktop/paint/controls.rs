@@ -1,12 +1,14 @@
 //! Presentation only. Buttons, check boxes, radio groups and combo boxes
 //! retain the Win32 role, accessible name, value, tab order and hit testing.
 use super::{brush::*, motion::State, *};
+use crate::interface::tr;
 use tiny_skia::{LineCap, Stroke, StrokeDash};
 
 pub(super) fn label(id: i32) -> bool {
     matches!(
         id,
         202..=204 | 501 | 502 | 102..=104
+            | SPEECH_LABEL
             | 107
             | 109
             | 113
@@ -277,7 +279,13 @@ fn button_item(b: &mut Brush, id: i32, text: &mut Caption, p: Colors, enabled: b
             text.left(if matches!(id, 111 | 112) { 38 } else { 1 }, 50);
             text.color = mix(ink_color, p.accent, hot * 0.75);
         }
-        302 | 303 | FIRST_LANG..=LAST_LANG | SOURCE_RU | SOURCE_EN => {
+        302
+        | 303
+        | SPEECH_AUTO
+        | AUTO_LANE..=SOURCE_AUTO
+        | FIRST_LANG..=LAST_LANG
+        | SOURCE_RU
+        | SOURCE_EN => {
             let fill = mix(p.accent, p.ink, state.down * 0.12);
             if hot > 0. {
                 b.panel(area, mid, &ink(p.ink, (hot * 22.) as u8));
@@ -572,7 +580,7 @@ pub(super) fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                         || checked
                             && matches!(
                                 id,
-                                302 | 303 | FIRST_LANG..=LAST_LANG | SOURCE_RU | SOURCE_EN
+                                302 | 303 | SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | FIRST_LANG..=LAST_LANG | SOURCE_RU | SOURCE_EN
                             )
                     {
                         p.on_accent
@@ -598,7 +606,10 @@ pub(super) fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             text.color = p.text(id);
         }
         if id == CHOOSE {
-            let detail = wide("Аудио · Видео · Субтитры · Проекты");
+            let detail = wide(tr(
+                "Аудио · Видео · Субтитры · Проекты",
+                "Audio · Video · Subtitles · Projects",
+            ));
             let mut line = Caption::new(area, p.dim);
             line.bounds.top += g.v(76);
             let small = SendDlgItemMessageW(GetParent(hwnd), LANGUAGE, WM_GETFONT, 0, 0);

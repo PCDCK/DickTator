@@ -1,4 +1,5 @@
 import AVFoundation
+import Core
 import Foundation
 
 /// One cancellable, short queue of stereo buffers. Only the worker touches
@@ -8,7 +9,8 @@ final class StudioPlayback: @unchecked Sendable {
   private let gate = NSLock()
   private var cancelled = false
   private var stopped: Bool { gate.withLock { cancelled } }
-  private let unavailable = StudioError("Звук недоступен. Проверь устройство вывода.")
+  private let unavailable = StudioError(tr("Звук недоступен. Проверь устройство вывода.",
+                                           "Audio is unavailable. Check your output device."))
 
   func cancel() { gate.withLock { cancelled = true } }
 
@@ -38,7 +40,10 @@ final class StudioPlayback: @unchecked Sendable {
     if n == 0 { return nil }
     guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(n)),
       let data = buffer.floatChannelData, format.channelCount == 2, !format.isInterleaved
-    else { throw StudioError("Не удалось подготовить звук для воспроизведения.") }
+    else {
+      throw StudioError(tr("Не удалось подготовить звук для воспроизведения.",
+                           "Couldn’t prepare audio for playback."))
+    }
     buffer.frameLength = UInt32(n)
     for i in 0..<n {
       data[0][i] = pcm[2 * i]

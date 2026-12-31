@@ -2,6 +2,7 @@
 //! A native edit keeps its original notification target. Create each child
 //! directly on the final dialog, never under a temporary parent.
 use super::*;
+use crate::interface::tr;
 use windows_sys::Win32::System::SystemServices::{
     SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
 };
@@ -20,96 +21,133 @@ use Kind::*;
 
 // Declaration order is also the keyboard traversal order. The native text
 // remains available to Narrator when an action uses a symbol on screen.
-const ITEMS: &[(i32, Kind, &str)] = &[
-    (SUBTITLE, Label, ""),
-    (FOLDER, Button, "Папка записи"),
-    (ACTIVITY, Label, "Готов к записи"),
-    (CLOCK, Label, "00:00:00"),
-    (WAVE, Meter, ""),
-    (START, Button, "Записать"),
-    (PAUSE, Button, "Пауза"),
-    (SOURCES, Label, "Источники"),
-    (REFRESH, Button, "Обновить"),
-    (ADD, Button, "+ Приложение"),
-    (INPUT, Menu, ""),
-    (METER, Meter, ""),
-    (FIRST_LANG, Language, "RU"),
-    (FIRST_LANG + 1, Language, "EN"),
-    (REMOVE, Button, "Выкл."),
-    (GAIN, Button, ""),
-    (MUTE, Check, ""),
-    (FIRST_APP, Menu, ""),
-    (METER + 1, Meter, ""),
-    (FIRST_LANG + 2, Language, "RU"),
-    (FIRST_LANG + 3, Language, "EN"),
-    (REMOVE + 1, Button, "Убрать приложение"),
-    (GAIN + 1, Button, ""),
-    (MUTE + 1, Check, ""),
-    (SECOND_APP, Menu, ""),
-    (LAST_METER, Meter, ""),
-    (FIRST_LANG + 4, Language, "RU"),
-    (LAST_LANG, Language, "EN"),
-    (LAST_REMOVE, Button, "Убрать приложение"),
-    (LAST_GAIN, Button, ""),
-    (LAST_MUTE, Check, ""),
-    (TRANSLATE, Check, "Перевод"),
-    (FLOAT, Check, "Поверх окон"),
-    (CHOOSE, Button, "Выбрать файл"),
-    (AUDIO_LABEL, Label, "Звук файла"),
-    (AUDIO_STREAM, Menu, ""),
-    (LANGUAGE, Label, "Язык речи"),
-    (SOURCE_RU, Language, "RU"),
-    (SOURCE_EN, Language, "EN"),
-    (SWAP, Button, "С русского на английский"),
-    (AUTO_LANGUAGE, Check, "Авто"),
-    (CLEAR_TYPED, Button, "Очистить"),
-    (TYPED, Edit, ""),
-    (PROCESS, Button, "Распознать"),
-    (PROGRESS, Label, ""),
-    (MESSAGE, Label, ""),
-    (WAV_FOLDER, Button, "Открыть папку WAV"),
-    (HEADER, Label, "Расшифровка"),
-    (COPY_ORIGINAL, Button, "Коп. текст"),
-    (COPY_TRANSLATED, Button, "Коп. перевод"),
-    (EXPORT, Button, "Сохранить"),
-    (EXPAND, Button, ""),
-    (CLEAR_RESULT, Button, "Очистить результат"),
-    (FIND, Label, "Поиск"),
-    (LOCATE, Button, "К фразе"),
-    (PAGE_RANGE, Menu, ""),
-    (QUERY, Edit, ""),
-    (MATCHES, Label, ""),
-    (RESET_QUERY, Button, "Сбросить"),
-    (EDIT, Button, "Правка"),
-    (EDIT_COUNT, Label, ""),
-    (PREVIOUS, Button, "Назад"),
-    (PHRASE, Label, ""),
-    (NEXT, Button, "Далее"),
-    (PLAY, Button, ""),
-    (BACK_FIVE, Button, ""),
-    (FORWARD_FIVE, Button, ""),
-    (POSITION, Label, ""),
-    (SOLO, Menu, ""),
-    (SAVE_WAV, Button, ""),
-    (FIRST_WAVE, Button, ""),
-    (FIRST_WAVE + 1, Button, ""),
-    (FIRST_WAVE + 2, Button, ""),
-    (LAST_WAVE, Button, ""),
-    (SEEK, Seek, "Позиция воспроизведения"),
-    (REPLAY, Button, ""),
-    (SPEAKER, Label, ""),
-    (RESET_PHRASE, Button, "Вернуть исходный текст"),
-    (ORIGINAL_LABEL, Label, ""),
-    (ORIGINAL, Edit, ""),
-    (TRANS_LABEL, Label, ""),
-    (SUGGEST, Button, ""),
-    (TRANS, Edit, ""),
-    (EDIT_INFO, Label, ""),
-    (DISCARD, Button, "Отмена"),
-    (SAVE_COPY, Button, "Сохранить копию"),
-    (RESULT, Edit, ""),
-    (EMPTY, Label, "Здесь появятся речь и перевод"),
-];
+static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 92]> = std::sync::LazyLock::new(|| {
+    [
+        (SUBTITLE, Label, ""),
+        (FOLDER, Button, tr("Папка записи", "Recording folder")),
+        (ACTIVITY, Label, tr("Готов к записи", "Ready to record")),
+        (CLOCK, Label, "00:00:00"),
+        (WAVE, Meter, ""),
+        (START, Button, tr("Записать", "Record")),
+        (PAUSE, Button, tr("Пауза", "Pause")),
+        (SOURCES, Label, tr("Источники", "Sources")),
+        (REFRESH, Button, tr("Обновить", "Refresh")),
+        (ADD, Button, tr("+ Приложение", "+ App")),
+        (INPUT, Menu, ""),
+        (METER, Meter, ""),
+        (AUTO_LANE, Language, tr("Авто", "Auto")),
+        (FIRST_LANG, Language, "RU"),
+        (FIRST_LANG + 1, Language, "EN"),
+        (REMOVE, Button, tr("Выкл.", "Off")),
+        (GAIN, Button, ""),
+        (MUTE, Check, ""),
+        (FIRST_APP, Menu, ""),
+        (METER + 1, Meter, ""),
+        (AUTO_LANE + 1, Language, tr("Авто", "Auto")),
+        (FIRST_LANG + 2, Language, "RU"),
+        (FIRST_LANG + 3, Language, "EN"),
+        (REMOVE + 1, Button, tr("Убрать приложение", "Remove app")),
+        (GAIN + 1, Button, ""),
+        (MUTE + 1, Check, ""),
+        (SECOND_APP, Menu, ""),
+        (LAST_METER, Meter, ""),
+        (LAST_AUTO_LANE, Language, tr("Авто", "Auto")),
+        (FIRST_LANG + 4, Language, "RU"),
+        (LAST_LANG, Language, "EN"),
+        (LAST_REMOVE, Button, tr("Убрать приложение", "Remove app")),
+        (LAST_GAIN, Button, ""),
+        (LAST_MUTE, Check, ""),
+        (TRANSLATE, Check, tr("Перевод", "Translation")),
+        (FLOAT, Check, tr("Поверх окон", "Always on top")),
+        (CHOOSE, Button, tr("Выбрать файл", "Choose file")),
+        (AUDIO_LABEL, Label, tr("Звук файла", "File audio")),
+        (AUDIO_STREAM, Menu, ""),
+        (LANGUAGE, Label, tr("Язык речи", "Speech")),
+        (SOURCE_AUTO, Language, tr("Авто", "Auto")),
+        (SOURCE_RU, Language, "RU"),
+        (SOURCE_EN, Language, "EN"),
+        (
+            SWAP,
+            Button,
+            tr("С русского на английский", "Russian to English"),
+        ),
+        (AUTO_LANGUAGE, Check, tr("Авто", "Auto")),
+        (CLEAR_TYPED, Button, tr("Очистить", "Clear")),
+        (TYPED, Edit, ""),
+        (PROCESS, Button, tr("Распознать", "Transcribe")),
+        (PROGRESS, Label, ""),
+        (MESSAGE, Label, ""),
+        (
+            WAV_FOLDER,
+            Button,
+            tr("Открыть папку WAV", "Open WAV folder"),
+        ),
+        (HEADER, Label, tr("Расшифровка", "Transcript")),
+        (COPY_ORIGINAL, Button, tr("Коп. текст", "Copy text")),
+        (
+            COPY_TRANSLATED,
+            Button,
+            tr("Коп. перевод", "Copy translation"),
+        ),
+        (EXPORT, Button, tr("Сохранить", "Save")),
+        (EXPAND, Button, ""),
+        (
+            CLEAR_RESULT,
+            Button,
+            tr("Очистить результат", "Clear result"),
+        ),
+        (FIND, Label, tr("Поиск", "Search")),
+        (LOCATE, Button, tr("К фразе", "Locate")),
+        (PAGE_RANGE, Menu, ""),
+        (QUERY, Edit, ""),
+        (MATCHES, Label, ""),
+        (RESET_QUERY, Button, tr("Сбросить", "Reset")),
+        (EDIT, Button, tr("Правка", "Edit")),
+        (EDIT_COUNT, Label, ""),
+        (PREVIOUS, Button, tr("Назад", "Back")),
+        (PHRASE, Label, ""),
+        (NEXT, Button, tr("Далее", "Next")),
+        (PLAY, Button, ""),
+        (BACK_FIVE, Button, ""),
+        (FORWARD_FIVE, Button, ""),
+        (POSITION, Label, ""),
+        (SOLO, Menu, ""),
+        (SAVE_WAV, Button, ""),
+        (FIRST_WAVE, Button, ""),
+        (FIRST_WAVE + 1, Button, ""),
+        (FIRST_WAVE + 2, Button, ""),
+        (LAST_WAVE, Button, ""),
+        (
+            SEEK,
+            Seek,
+            tr("Позиция воспроизведения", "Playback position"),
+        ),
+        (REPLAY, Button, ""),
+        (SPEAKER, Label, ""),
+        (
+            RESET_PHRASE,
+            Button,
+            tr("Вернуть исходный текст", "Restore original text"),
+        ),
+        (ORIGINAL_LABEL, Label, ""),
+        (ORIGINAL, Edit, ""),
+        (TRANS_LABEL, Label, ""),
+        (SUGGEST, Button, ""),
+        (TRANS, Edit, ""),
+        (EDIT_INFO, Label, ""),
+        (DISCARD, Button, tr("Отмена", "Cancel")),
+        (SAVE_COPY, Button, tr("Сохранить копию", "Save copy")),
+        (RESULT, Edit, ""),
+        (
+            EMPTY,
+            Label,
+            tr(
+                "Здесь появятся речь и перевод",
+                "Speech and translation will appear here",
+            ),
+        ),
+    ]
+});
 
 impl Kind {
     fn control(&self, id: i32) -> (windows_sys::core::PCWSTR, u32) {
@@ -118,7 +156,7 @@ impl Kind {
             Button => (WC_BUTTONW, WS_TABSTOP),
             Check => (WC_BUTTONW, WS_TABSTOP | BS_AUTOCHECKBOX as u32),
             Language => {
-                let first = id == SOURCE_RU || id < LAST_LANG && (id - FIRST_LANG) % 2 == 0;
+                let first = matches!(id, AUTO_LANE..=SOURCE_AUTO);
                 (
                     WC_BUTTONW,
                     (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32 | if first { group } else { 0 },
@@ -163,8 +201,12 @@ pub(super) enum Group {
 impl Group {
     fn of(id: i32) -> Self {
         match id {
-            FOLDER..=LAST_REMOVE | FLOAT | GAIN..=LAST_MUTE => Self::Capture,
-            CHOOSE..=PROGRESS | AUDIO_LABEL | AUDIO_STREAM | AUTO_LANGUAGE => Self::Import,
+            FOLDER..=LAST_REMOVE | FLOAT | GAIN..=LAST_MUTE | AUTO_LANE..=LAST_AUTO_LANE => {
+                Self::Capture
+            }
+            CHOOSE..=PROGRESS | AUDIO_LABEL | AUDIO_STREAM | AUTO_LANGUAGE | SOURCE_AUTO => {
+                Self::Import
+            }
             PLAY..=SOLO | QUERY..=RESET_QUERY | FIND | SAVE_WAV | EDIT..=LAST_WAVE | LOCATE => {
                 Self::Review
             }
@@ -187,7 +229,7 @@ pub(super) fn install(window: HWND, group: Group) -> Option<Vec<HWND>> {
     unsafe {
         let instance = GetModuleHandleW(null_mut());
         let mut children = Vec::new();
-        for (id, kind, text) in ITEMS {
+        for (id, kind, text) in ITEMS.iter() {
             if Group::of(*id) != group {
                 continue;
             }
@@ -225,13 +267,13 @@ mod tests {
     #[test]
     fn studio_controls_have_independent_ids_and_native_language_groups() {
         let mut ids = std::collections::HashSet::new();
-        for (id, kind, text) in ITEMS {
+        for (id, kind, text) in ITEMS.iter() {
             assert!(*id >= SUBTITLE && ids.insert(*id));
             let (_, flags) = kind.control(*id);
             assert_eq!(flags & WS_VISIBLE, 0);
             if matches!(kind, Language) {
-                assert_eq!(flags & WS_GROUP != 0, *text == "RU");
-                assert_eq!(flags & WS_TABSTOP != 0, *text == "RU");
+                assert_eq!(flags & WS_GROUP != 0, *text == tr("Авто", "Auto"));
+                assert_eq!(flags & WS_TABSTOP != 0, *text == tr("Авто", "Auto"));
             }
         }
     }

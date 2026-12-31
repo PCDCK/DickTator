@@ -72,6 +72,7 @@ fn main() {
             mode: Mode::Record,
             tracks,
             translate: true,
+            fallback_language: None,
             initial_gain: vec![100, 75, 0],
             input: None,
             audio_track: None,

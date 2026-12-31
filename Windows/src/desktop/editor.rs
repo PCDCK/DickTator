@@ -6,6 +6,7 @@ use super::{
     project::{Project, timestamp},
     ui::Ui,
 };
+use crate::interface::tr;
 use dicktator_core::studio::{Correction, Cue, Mode, SuggestionJob};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
@@ -56,7 +57,10 @@ impl Editor {
 
     fn changed(&self, ui: &Ui) {
         let count = self.changes.len();
-        ui.title(EDIT_COUNT, &format!("Изменено · {count}"));
+        ui.title(
+            EDIT_COUNT,
+            &ui_format!("Изменено · {count}", "Edited · {count}"),
+        );
         ui.enable(RESET_PHRASE, self.changes.contains_key(&self.index));
         ui.enable(SAVE_COPY, self.pending());
     }
@@ -66,25 +70,25 @@ impl Editor {
         let locked = job.busy() || self.translation.is_some();
         let cue = &self.cues[i];
         let track = &job.tracks[cue.track];
-        let ru = track.language == "ru";
-        ui.title(HEADER, "Правка фраз");
+        let ru = cue.source_language(track) == "ru";
+        ui.title(HEADER, tr("Правка фраз", "Edit cues"));
         ui.title(PHRASE, &format!("{} / {}", i + 1, self.cues.len()));
         ui.title(REPLAY, &timestamp(cue.start));
         ui.title(SPEAKER, &track.name);
         ui.title(
             ORIGINAL_LABEL,
             if ru {
-                "Оригинал · RU"
+                tr("Оригинал · RU", "Original · RU")
             } else {
-                "Оригинал · EN"
+                tr("Оригинал · EN", "Original · EN")
             },
         );
         ui.title(
             TRANS_LABEL,
             if ru {
-                "Перевод · EN"
+                tr("Перевод · EN", "Translation · EN")
             } else {
-                "Перевод · RU"
+                tr("Перевод · RU", "Translation · RU")
             },
         );
         let (original, translated) = self
@@ -102,9 +106,9 @@ impl Editor {
         ui.title(
             EDIT_INFO,
             if job.has_recording() {
-                "Копия появится рядом с записью. Исходный проект и WAV сохранятся."
+                tr("Копия появится рядом с записью. Исходный проект и WAV сохранятся.", "The copy will be saved next to the recording. The original project and audio will be preserved.")
             } else {
-                "Выбери папку для копии с текстом и субтитрами. Звук в копию не входит."
+                tr("Выбери папку для копии с текстом и субтитрами. Звук в копию не входит.", "Choose a folder for a copy with text and subtitles. Audio is excluded.")
             },
         );
         ui.enable(PREVIOUS, !locked && i > 0);
@@ -117,15 +121,15 @@ impl Editor {
             if self.translation.is_some() {
                 &self.progress
             } else {
-                "Перевести пустые поля"
+                tr("Перевести пустые поля", "Translate empty fields")
             },
         );
         ui.title(
             SAVE_COPY,
             if job.busy() {
-                "Сохраняю…"
+                tr("Сохраняю…", "Saving…")
             } else {
-                "Сохранить копию"
+                tr("Сохранить копию", "Save copy")
             },
         );
         if locked {
@@ -153,7 +157,12 @@ impl Project {
         };
         let state = worker.poll();
         if !state.done {
-            let title = format!("Стоп · {} / {}", state.completed, state.total);
+            let title = ui_format!(
+                "Стоп · {} / {}",
+                "Stop · {} / {}",
+                state.completed,
+                state.total
+            );
             if editor.progress == title {
                 return false;
             }
@@ -165,8 +174,9 @@ impl Project {
             self.notice = state.error.into();
             return true;
         }
-        self.notice.confirm(format!(
+        self.notice.confirm(ui_format!(
             "Заполнено переводов · {} из {}",
+            "Translations filled · {} of {}",
             state.suggestions.len(),
             state.total
         ));
@@ -252,8 +262,11 @@ impl Project {
                 self.notice.clear();
             }
             REPLAY if capturing => {
-                self.playback_error =
-                    "Чтобы прослушать запись, сначала останови захват звука.".into();
+                self.playback_error = tr(
+                    "Чтобы прослушать запись, сначала останови захват звука.",
+                    "Stop recording before playback.",
+                )
+                .into();
             }
             REPLAY => {
                 let time = editor.cues[editor.index].start;
@@ -266,7 +279,7 @@ impl Project {
                     && unsafe {
                         MessageBoxW(
                             ui.main,
-                            w!("Отменить все правки?"),
+                            ui_wide!("Отменить все правки?", "Discard all edits?"),
                             w!("DickTator"),
                             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                         ) != IDYES
@@ -294,7 +307,7 @@ impl Project {
                 {
                     let index = bad.index;
                     self.go_to(index);
-                    self.notice = "Введи текст оригинала.".into();
+                    self.notice = tr("Введи текст оригинала.", "Enter the original text.").into();
                     return true;
                 }
                 let patches = editor.changes.values().cloned().collect::<Vec<_>>();
@@ -308,7 +321,7 @@ impl Project {
                         .and_then(|assets| studio.suggest(assets.translations, &patches))
                     {
                         Ok(job) => {
-                            editor.progress = "Остановить".into();
+                            editor.progress = tr("Остановить", "Stop").into();
                             editor.translation = Some(job);
                         }
                         Err(error) => self.notice = error.into(),

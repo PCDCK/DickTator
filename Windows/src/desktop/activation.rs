@@ -144,8 +144,9 @@ pub fn activate(file: Option<PathBuf>) {
                 if file.as_deref().is_some_and(|path| !forward(window, path)) {
                     MessageBoxW(
                         null_mut(),
-                        w!(
-                            "Не удалось передать файл. Заверши текущее действие и перетащи файл в открытое окно DickTator."
+                        ui_wide!(
+                            "Не удалось передать файл. Заверши текущее действие и перетащи файл в открытое окно DickTator.",
+                            "Unable to open the file. Finish the current task and drop it onto the DickTator window."
                         ),
                         w!("DickTator"),
                         MB_ICONINFORMATION,
@@ -160,7 +161,10 @@ pub fn activate(file: Option<PathBuf>) {
         unsafe {
             MessageBoxW(
                 null_mut(),
-                w!("Окно DickTator пока недоступно. Повтори открытие файла."),
+                ui_wide!(
+                    "Окно DickTator пока недоступно. Повтори открытие файла.",
+                    "The DickTator window is unavailable. Try opening the file again."
+                ),
                 w!("DickTator"),
                 MB_ICONINFORMATION,
             );

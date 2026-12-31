@@ -190,8 +190,8 @@ impl Colors {
                 Indicator::Busy => self.violet,
                 Indicator::Attention => self.warning,
             },
-            114 | 119 | 120 | SUBTITLE | EMPTY | PROGRESS | MATCHES | FIND | ORIGINAL_LABEL
-            | EDIT_INFO => self.dim,
+            114 | 119 | 120 | SPEECH_LABEL | SUBTITLE | EMPTY | PROGRESS | MATCHES | FIND
+            | ORIGINAL_LABEL | EDIT_INFO => self.dim,
             EDIT_COUNT if !self.contrast => self.accent,
             ACTIVITY | CLOCK if !self.contrast => WHITE,
             MESSAGE if SIGNAL.get().confirmed => self.mint,
@@ -323,11 +323,15 @@ pub fn update_signal(hwnd: HWND, signal: Signal) {
     }
 }
 
-pub fn release() {
+pub fn suspend() {
     motion::stop_all();
     HOVER.set(null_mut());
-    plate::clear();
     timeline::release();
+}
+
+pub fn release() {
+    suspend();
+    plate::clear();
 }
 
 pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
@@ -436,7 +440,7 @@ fn combo(id: i32) -> bool {
 }
 fn button(id: i32) -> bool {
     matches!(id,
-        1 | 111 | 112 | 116 | 118 | 302 | 303 | OPEN_STUDIO | OPEN_COMPACT | RECORD..=DICTATION | FOLDER | START | PAUSE
+        1 | 111 | 112 | 116 | 118 | 302 | 303 | SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | OPEN_STUDIO | OPEN_COMPACT | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY | LOCATE
         | BACK_FIVE..=LAST_WAVE
@@ -639,6 +643,7 @@ impl Fonts {
                 113 | SOURCES | HEADER | CHOOSE => 2,
                 103
                 | 114
+                | SPEECH_LABEL
                 | 119
                 | 120
                 | LOCATE
@@ -664,6 +669,8 @@ impl Fonts {
                 | OPEN_STUDIO
                 | 302
                 | 303
+                | SPEECH_AUTO
+                | AUTO_LANE..=SOURCE_AUTO
                 | START
                 | PROCESS
                 | PLAY

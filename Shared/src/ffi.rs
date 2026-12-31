@@ -1,6 +1,10 @@
 //! macOS bridge. Swift holds the model owner for the lifetime of each
 //! recognition session and confines every call to the recognition queue.
-use crate::{Decoder, Models, studio::SpeechModel};
+use crate::{
+    Decoder, LANGUAGES, Models,
+    language::{AutoDecoder, DetectorModel, Dictation},
+    studio::SpeechModel,
+};
 use std::{
     ffi::{CStr, CString, c_char},
     ptr, slice,
@@ -8,8 +12,19 @@ use std::{
 };
 
 pub struct Live {
-    decoder: Option<Decoder<'static>>,
+    decoder: Option<Dictation<'static>>,
+    final_language: Option<&'static str>,
     output: CString,
+}
+
+impl Live {
+    fn new(decoder: Dictation<'static>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            decoder: Some(decoder),
+            final_language: None,
+            output: CString::default(),
+        }))
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -54,10 +69,60 @@ unsafe extern "C" fn dictation_new(
     let Ok(decoder) = Decoder::with_priming(model, lang, prime) else {
         return ptr::null_mut();
     };
-    Box::into_raw(Box::new(Live {
-        decoder: Some(decoder),
-        output: CString::default(),
-    }))
+    Live::new(Dictation::Manual(decoder))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dictation_new_auto(
+    model: *const Models,
+    directory: *const c_char,
+    fallback: *const c_char,
+    prime: bool,
+) -> *mut Live {
+    // SAFETY: as with dictation_new, Swift retains the model until free and
+    // keeps both NUL-terminated UTF-8 strings valid for the duration of this call.
+    let Some(model) = (unsafe { model.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if directory.is_null() || fallback.is_null() {
+        return ptr::null_mut();
+    }
+    let (Ok(directory), Ok(fallback)) = (unsafe {
+        (
+            CStr::from_ptr(directory).to_str(),
+            CStr::from_ptr(fallback).to_str(),
+        )
+    }) else {
+        return ptr::null_mut();
+    };
+    if !LANGUAGES.contains(&fallback) {
+        return ptr::null_mut();
+    }
+    let Ok(detector) = DetectorModel::Files(directory.into()).load() else {
+        return ptr::null_mut();
+    };
+    let Ok(decoder) = AutoDecoder::with_priming(model, detector, fallback, prime) else {
+        return ptr::null_mut();
+    };
+    Live::new(Dictation::Auto(decoder))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dictation_language(live: *const Live) -> *const c_char {
+    // SAFETY: the queue borrows a live handle and receives a static string.
+    let Some(live) = (unsafe { live.as_ref() }) else {
+        return ptr::null();
+    };
+    match live
+        .decoder
+        .as_ref()
+        .and_then(Dictation::active_language)
+        .or(live.final_language)
+    {
+        Some("ru") => c"ru".as_ptr(),
+        Some("en") => c"en".as_ptr(),
+        _ => ptr::null(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -86,7 +151,10 @@ unsafe extern "C" fn dictation_push(
         return false;
     }
     let samples = unsafe { slice::from_raw_parts(pcm, count) };
-    if let Some(draft) = decoder.push(samples) {
+    let Ok(draft) = decoder.try_push(samples) else {
+        return false;
+    };
+    if let Some(draft) = draft {
         let Ok(text) = CString::new(draft) else {
             return false;
         };
@@ -106,7 +174,11 @@ unsafe extern "C" fn dictation_finish(live: *mut Live) -> *const c_char {
     let Some(decoder) = live.decoder.take() else {
         return ptr::null();
     };
-    let Ok(text) = CString::new(decoder.finish()) else {
+    let Ok((text, language)) = decoder.try_finish() else {
+        return ptr::null();
+    };
+    live.final_language = language;
+    let Ok(text) = CString::new(text) else {
         return ptr::null();
     };
     live.output = text;
@@ -184,7 +256,58 @@ mod tests {
         unsafe {
             assert!(dictation_model_load(ptr::null(), 4).is_null());
             assert!(dictation_new(ptr::null(), c"ru".as_ptr(), true).is_null());
+            assert!(dictation_new_auto(ptr::null(), c".".as_ptr(), c"en".as_ptr(), true).is_null());
+            assert!(dictation_language(ptr::null()).is_null());
             dictation_model_free(ptr::null());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech and language models"]
+    fn auto_verifies_its_own_model_and_keeps_the_final_language_readable() {
+        let root = c"../.build/Models".as_ptr();
+        let en = c"en".as_ptr();
+        // SAFETY: all calls are serialized. The model is freed only after
+        // its sessions, and the test owns every pointer it passes.
+        unsafe {
+            let model = dictation_model_load(root, 4);
+            assert!(!model.is_null());
+            assert!(dictation_new_auto(model, ptr::null(), en, false).is_null());
+            assert!(dictation_new_auto(model, root, ptr::null(), false).is_null());
+            assert!(dictation_new_auto(model, root, c"auto".as_ptr(), false).is_null());
+            assert!(dictation_new_auto(model, c"no-models".as_ptr(), en, false).is_null());
+
+            let manual = dictation_new(model, en, false);
+            assert!(!manual.is_null());
+            let language = dictation_language(manual);
+            assert!(!language.is_null());
+            assert_eq!(CStr::from_ptr(language), c"en");
+            assert!(!dictation_finish(manual).is_null());
+            let language = dictation_language(manual);
+            assert!(!language.is_null());
+            assert_eq!(CStr::from_ptr(language), c"en");
+            dictation_free(manual);
+
+            let automatic = dictation_new_auto(model, root, en, true);
+            assert!(!automatic.is_null());
+            assert!(dictation_language(automatic).is_null());
+            let samples = [0.0; 1601];
+            let mut preview = ptr::null();
+            assert!(dictation_push(
+                automatic,
+                samples.as_ptr(),
+                samples.len(),
+                &mut preview
+            ));
+            assert!(preview.is_null());
+            let text = dictation_finish(automatic);
+            assert!(!text.is_null());
+            assert_eq!(CStr::from_ptr(text), c"");
+            assert!(dictation_language(automatic).is_null());
+            assert!(dictation_finish(automatic).is_null());
+            assert!(!dictation_push(automatic, ptr::null(), 0, &mut preview));
+            dictation_free(automatic);
+            dictation_model_free(model);
         }
     }
 

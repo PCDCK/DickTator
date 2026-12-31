@@ -27,8 +27,12 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$bin/DickTator" "$contents/MacOS/"
 strip -x "$contents/MacOS/DickTator"
 cp Resources/Info.plist "$contents/"
+for locale in ru en; do
+    plutil -lint "Resources/$locale.lproj/InfoPlist.strings"
+    cp -R "Resources/$locale.lproj" "$contents/Resources/"
+done
 mkdir -p "$contents/Resources/"{Models,Licenses}
-cp .build/Models/{en-ru-uk.tzf,silero_vad.onnx} "$contents/Resources/Models/"
+cp .build/Models/{en-ru-uk.tzf,silero_vad.onnx,tinylid.bin} "$contents/Resources/Models/"
 mkdir -p "$contents/Resources/Translations"
 while read -r name _; do
     cp "Vendor/Models/$name.zst" "$contents/Resources/Translations/"

@@ -31,7 +31,7 @@ final class SettingsStore: ObservableObject {
   init(_ prefs: UserDefaults = .standard) {
     self.prefs = prefs
     shortcut = Shortcut(rawValue: prefs.string(forKey: "shortcut") ?? "") ?? .rightOption
-    language = Language(rawValue: prefs.string(forKey: "language") ?? "") ?? .russian
+    language = Language(rawValue: prefs.string(forKey: "language") ?? "") ?? .automatic
     device = prefs.string(forKey: "device") ?? ""
     automaticInsertion = !prefs.bool(forKey: "manualCopy")
   }

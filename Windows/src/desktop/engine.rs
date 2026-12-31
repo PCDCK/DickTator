@@ -1,7 +1,8 @@
 //! The model lives on one worker. Every gesture has its own audio and result
 //! channels, so cancelling drops even a late result without reusing it.
 use super::audio::Capture;
-use crate::recognition::{self, Decoder};
+use crate::interface::tr;
+use crate::recognition;
 use std::{
     sync::{
         Arc, OnceLock,
@@ -16,6 +17,7 @@ pub enum Event {
     Listening,
     Level(u8),
     Draft(String),
+    Language(&'static str),
     Released(Duration),
     Finished(String),
     Error(&'static str),
@@ -68,26 +70,49 @@ impl Engine {
             let Ok(models) = model else {
                 return;
             };
-            for job in queue {
+            'jobs: for job in queue {
                 if job.cancelled.load(Ordering::Acquire) {
                     continue;
                 }
-                let Ok(mut decoder) = Decoder::new(&models, job.language) else {
-                    let _ = job
-                        .events
-                        .send(Event::Error("Не удалось начать распознавание"));
-                    continue;
+                let mut decoder = match recognition::dictation(&models, job.language) {
+                    Ok(decoder) => decoder,
+                    Err(reason) => {
+                        let _ = job
+                            .events
+                            .send(Event::Error(crate::interface::diagnostic(reason)));
+                        continue;
+                    }
                 };
+                let mut active = None;
                 while let Ok(pcm) = job.samples.recv() {
                     if job.cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Some(text) = decoder.push(&pcm) {
+                    let draft = match decoder.try_push(&pcm) {
+                        Ok(text) => text,
+                        Err(reason) => {
+                            let _ = job
+                                .events
+                                .send(Event::Error(crate::interface::diagnostic(reason)));
+                            continue 'jobs;
+                        }
+                    };
+                    if let Some(language) = decoder.active_language()
+                        && active != Some(language)
+                    {
+                        active = Some(language);
+                        let _ = job.events.send(Event::Language(language));
+                    }
+                    if let Some(text) = draft {
                         let _ = job.events.send(Event::Draft(text));
                     }
                 }
                 if !job.cancelled.load(Ordering::Acquire) {
-                    let _ = job.events.send(Event::Finished(decoder.finish()));
+                    let result = match decoder.try_finish() {
+                        Ok((text, _)) => Event::Finished(text),
+                        Err(reason) => Event::Error(crate::interface::diagnostic(reason)),
+                    };
+                    let _ = job.events.send(result);
                 }
             }
         });
@@ -145,13 +170,23 @@ fn record(
     samples: &SyncSender<Vec<f32>>,
     ui: &Sender<Event>,
 ) -> Result<(), &'static str> {
-    const DEVICE: &str = "Проверь микрофон и разрешения в Windows";
-    const BUSY: &str = "Не удалось обработать звук вовремя";
+    fn device_error() -> &'static str {
+        tr(
+            "Проверь микрофон и разрешения в Windows",
+            "Check your microphone and permissions in Windows",
+        )
+    }
+    fn busy_error() -> &'static str {
+        tr(
+            "Не удалось обработать звук вовремя",
+            "Audio could not be processed in time",
+        )
+    }
     if cancelled.load(Ordering::Acquire) || !held() {
         let _ = ui.send(Event::Released(Duration::ZERO));
         return Ok(());
     }
-    let mut capture = Capture::open(device).map_err(|_| DEVICE)?;
+    let mut capture = Capture::open(device).map_err(|_| device_error())?;
     let _ = ui.send(Event::Listening);
     let mut last = Instant::now();
     let mut pcm = Vec::with_capacity(960);
@@ -170,25 +205,25 @@ fn record(
         let finish = !held();
         if finish {
             let _ = ui.send(Event::Released(started.elapsed()));
-            capture.stop().map_err(|_| DEVICE)?;
+            capture.stop().map_err(|_| device_error())?;
         }
         if let Some((mixer, input)) = &mut stereo {
             input.clear();
-            capture.read(input).map_err(|_| DEVICE)?;
+            capture.read(input).map_err(|_| device_error())?;
             mixer.push(input, finish, &mut pcm);
         } else {
-            capture.read(&mut pcm).map_err(|_| DEVICE)?;
+            capture.read(&mut pcm).map_err(|_| device_error())?;
         }
         if pcm.len() >= 800 || (finish && !pcm.is_empty()) {
             let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len() as f32).sqrt();
             let _ = ui.send(Event::Level((rms.sqrt() * 180.0).min(100.0) as u8));
             samples
                 .try_send(std::mem::take(&mut pcm))
-                .map_err(|_| BUSY)?;
+                .map_err(|_| busy_error())?;
             last = Instant::now();
         }
         if last.elapsed() > Duration::from_secs(2) {
-            return Err(DEVICE);
+            return Err(device_error());
         }
         if finish {
             return Ok(());
@@ -262,6 +297,7 @@ mod tests {
             match rec.events.recv_timeout(Duration::from_secs(4)).unwrap() {
                 Event::Error(e) => panic!("{e}"),
                 Event::Draft(text) => draft |= !text.is_empty(),
+                Event::Language(code) => assert_eq!(code, lang),
                 Event::Level(level) => signal |= level > 0,
                 Event::Released(_) => released = true,
                 Event::Finished(text) => {

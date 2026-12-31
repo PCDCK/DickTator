@@ -29,6 +29,7 @@ for lang in ('ru', 'en'):
 PY
 
 cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --all-features --examples
+Shared/target/release/examples/check_bilingual "$fixtures" .build/Models Vendor/Models
 check=Shared/target/release/examples/check_project
 "$check" "$fixtures"
 "$check" "$fixtures" "$fixtures/ru.wav"

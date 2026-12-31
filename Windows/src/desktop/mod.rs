@@ -1,3 +1,4 @@
+use crate::interface::tr;
 mod activation;
 mod audio;
 mod discovery;
@@ -19,7 +20,7 @@ mod transcript;
 mod ui;
 mod workspace;
 
-use crate::recognition::LANGUAGES;
+use crate::recognition::{AUTO_INDEX, SPEECH_LANGUAGES, speech_label};
 use engine::{Engine, Event, Recording};
 use layout::{CAP_CLOSE, CAP_PAUSE, DICTATION, FILE, PROCESS, RECORD, START, TYPED};
 use settings::{KEYS, Settings};
@@ -223,13 +224,13 @@ impl App {
 
     fn update_tray(&mut self) {
         let title = if matches!(self.phase, Phase::Active(_)) {
-            "DickTator · Диктовка".to_string()
+            tr("DickTator · Диктовка", "DickTator · Dictation").to_string()
         } else if let Some(status) = self.studio.status() {
             format!("DickTator · {status}")
         } else {
             format!(
                 "DickTator · {} · {}",
-                LANGUAGES[self.prefs.language].to_uppercase(),
+                speech_label(self.prefs.language),
                 KEYS[self.prefs.key].0
             )
         };
@@ -293,22 +294,37 @@ impl App {
     fn resting_status(&self) {
         use paint::Indicator::*;
         let (text, indicator) = match self.phase {
-            Phase::Failed => ("Ошибка модели. Загрузи сборку заново.", Attention),
-            Phase::Loading => ("Подготовка модели…", Busy),
-            _ if !self.registered => ("Клавиша занята. Выбери другую.", Attention),
+            Phase::Failed => (
+                tr(
+                    "Ошибка модели. Загрузи сборку заново.",
+                    "Model error. Download the app again.",
+                ),
+                Attention,
+            ),
+            Phase::Loading => (tr("Подготовка модели…", "Loading model…"), Busy),
+            _ if !self.registered => (
+                tr(
+                    "Клавиша занята. Выбери другую.",
+                    "Key in use. Choose another.",
+                ),
+                Attention,
+            ),
             _ if !self.tray => (
-                "Трей недоступен. Окно останется на панели задач.",
+                tr(
+                    "Трей недоступен. Окно останется на панели задач.",
+                    "Tray unavailable. Using the taskbar.",
+                ),
                 Attention,
             ),
             _ if self.studio.streaming() => (
-                self.studio.status().unwrap_or("Запись"),
+                self.studio.status().unwrap_or(tr("Запись", "Recording")),
                 if self.studio.paused() {
                     Busy
                 } else {
                     Listening
                 },
             ),
-            _ => ("Можно диктовать", Ready),
+            _ => (tr("Можно диктовать", "Ready to dictate"), Ready),
         };
         self.ui.status(text, indicator);
         self.ui.dictation_hint(&self.prefs, self.studio.streaming());
@@ -383,12 +399,11 @@ impl App {
         self.studio.stop_playback(&self.ui);
         let key = KEYS[self.prefs.key].1;
         let language = self.prefs.language;
-        let Some(recording) =
-            self.engine
-                .start(LANGUAGES[language], self.prefs.device.clone(), move || {
-                    down(key)
-                })
-        else {
+        let Some(recording) = self.engine.start(
+            SPEECH_LANGUAGES[language],
+            self.prefs.device.clone(),
+            move || down(key),
+        ) else {
             self.phase = Phase::Failed;
             self.reset();
             self.ui.show();
@@ -412,8 +427,8 @@ impl App {
         self.ui.busy(true);
         self.update_tray();
         self.ui.present(
-            "Включаю микрофон…",
-            "Esc — отменить",
+            tr("Включаю микрофон…", "Starting microphone…"),
+            tr("Esc — отменить", "Esc to cancel"),
             language,
             false,
             paint::Indicator::Busy,
@@ -473,16 +488,23 @@ impl App {
                     let event = match gesture.recording.events.try_recv() {
                         Ok(event) => event,
                         Err(TryRecvError::Empty) => return,
-                        Err(TryRecvError::Disconnected) => Event::Error("Распознавание прервано"),
+                        Err(TryRecvError::Disconnected) => {
+                            Event::Error(tr("Распознавание прервано", "Transcription interrupted"))
+                        }
                     };
                     match event {
-                        Event::Listening if !gesture.released => {
-                            self.ui.heading("Слушаю", paint::Indicator::Listening)
-                        }
+                        Event::Listening if !gesture.released => self
+                            .ui
+                            .heading(tr("Слушаю", "Listening"), paint::Indicator::Listening),
                         Event::Level(level) if !gesture.released => self.ui.level(level),
+                        Event::Language(code) => self.ui.speech_badge(code),
                         Event::Draft(text) if !text.is_empty() => self.ui.draft(&text),
                         Event::Error(error) => {
-                            self.notice("Не удалось записать речь", error, None);
+                            self.notice(
+                                tr("Не удалось записать речь", "Unable to record speech"),
+                                error,
+                                None,
+                            );
                             return;
                         }
                         Event::Released(duration) => {
@@ -491,7 +513,8 @@ impl App {
                                 return;
                             }
                             gesture.released = true;
-                            self.ui.heading("Распознаю…", paint::Indicator::Busy);
+                            self.ui
+                                .heading(tr("Распознаю…", "Transcribing…"), paint::Indicator::Busy);
                             self.ui.level(0);
                         }
                         Event::Finished(text) if gesture.released => {
@@ -510,8 +533,11 @@ impl App {
     fn finish(&mut self, target: Option<Target>, text: String) {
         if text.is_empty() {
             self.notice(
-                "Не слышу речи",
-                "Проверь выбранный микрофон и попробуй ещё раз.",
+                tr("Не слышу речи", "No speech detected"),
+                tr(
+                    "Проверь выбранный микрофон и попробуй ещё раз.",
+                    "Check the selected microphone and try again.",
+                ),
                 None,
             );
             return;
@@ -522,9 +548,9 @@ impl App {
             return;
         }
         let title = if outcome == Outcome::Verify {
-            "Проверь вставку"
+            tr("Проверь вставку", "Check the inserted text")
         } else {
-            "Текст готов"
+            tr("Текст готов", "Text ready")
         };
         let detail = crate::recognition::suffix(&text, 120).to_owned();
         self.notice(title, &detail, Some(text));
@@ -571,8 +597,10 @@ impl App {
                     if target::copy(self.ui.overlay, text) {
                         self.reset();
                     } else {
-                        self.ui
-                            .heading("Буфер обмена занят. Повтори.", paint::Indicator::Attention);
+                        self.ui.heading(
+                            tr("Буфер обмена занят. Повтори.", "Clipboard busy. Try again."),
+                            paint::Indicator::Attention,
+                        );
                     }
                 }
             }
@@ -598,7 +626,7 @@ impl App {
                 self.ui.show();
             }
             RECORD..=layout::TRAY_PAUSE
-            | layout::AUTO_LANGUAGE
+            | layout::AUTO_LANGUAGE..=layout::SOURCE_AUTO
             | CAP_PAUSE..=CAP_CLOSE
             | layout::EDIT..=layout::LOCATE => {
                 self.studio.action(&self.ui, id, notification);
@@ -614,15 +642,19 @@ impl App {
                 if !settings::set_startup(self.ui.checked(STARTUP)) {
                     self.ui.check(STARTUP, settings::startup());
                     self.ui.status(
-                        "Не удалось изменить автозапуск",
+                        tr(
+                            "Не удалось изменить автозапуск",
+                            "Unable to change launch at sign-in",
+                        ),
                         paint::Indicator::Attention,
                     );
                 }
             }
             MIC if notification == CBN_DROPDOWN => self.studio.discover(&self.ui, false),
             KEY | MIC if notification != CBN_SELCHANGE => {}
-            KEY | MIC | AUTO | RUSSIAN | ENGLISH => {
+            KEY | MIC | AUTO | RUSSIAN | ENGLISH | layout::SPEECH_AUTO => {
                 match id {
+                    layout::SPEECH_AUTO => self.prefs.language = AUTO_INDEX,
                     RUSSIAN => self.prefs.language = 0,
                     ENGLISH => self.prefs.language = 1,
                     KEY => {
@@ -646,7 +678,10 @@ impl App {
                     self.resting_status();
                 } else {
                     self.ui.status(
-                        "Настройки действуют до перезапуска",
+                        tr(
+                            "Настройки действуют до перезапуска",
+                            "Settings apply until restart",
+                        ),
                         paint::Indicator::Attention,
                     );
                 }
@@ -902,7 +937,10 @@ pub fn run() -> ExitCode {
         } else {
             MessageBoxW(
                 null_mut(),
-                w!("Не удалось запустить DickTator."),
+                ui_wide!(
+                    "Не удалось запустить DickTator.",
+                    "Unable to start DickTator."
+                ),
                 w!("DickTator"),
                 MB_ICONERROR,
             );

@@ -1,5 +1,5 @@
 use super::wide;
-use crate::recognition::LANGUAGES;
+use crate::recognition::{SPEECH_LANGUAGES, speech_index};
 use std::ptr;
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
@@ -58,10 +58,7 @@ impl Settings {
         let lang = get(PREFS, "Language");
         let key = get(PREFS, "Shortcut");
         Self {
-            language: LANGUAGES
-                .iter()
-                .position(|s| Some(*s) == lang.as_deref())
-                .unwrap_or_default(),
+            language: speech_index(lang.as_deref()),
             key: KEYS
                 .iter()
                 .position(|k| Some(k.0) == key.as_deref())
@@ -72,7 +69,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> bool {
-        set(PREFS, "Language", LANGUAGES[self.language])
+        set(PREFS, "Language", SPEECH_LANGUAGES[self.language])
             && set(PREFS, "Shortcut", KEYS[self.key].0)
             && set(PREFS, "Microphone", &self.device)
             && set(

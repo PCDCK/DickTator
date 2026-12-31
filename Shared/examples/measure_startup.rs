@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let load = || match source {
-        Some((asr, vad)) => SpeechModel::Embedded { asr, vad }.load(),
+        Some((asr, vad)) => SpeechModel::Embedded { asr, vad, lid: &[] }.load(),
         None => SpeechModel::Files(dir.clone()).load(),
     };
 

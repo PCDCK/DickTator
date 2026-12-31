@@ -1,13 +1,40 @@
 import AVFoundation
 import AudioFIFO
 import AudioToolbox
+import Core
 import CoreAudio
 import Foundation
 
-private let noInput = StudioError("Микрофон недоступен. Проверь подключение и доступ к микрофону.")
-private let noTap = StudioError(
-  "Нет доступа к звуку. Проверь разрешение на запись системного аудио и перезапусти DickTator.")
-private let changed = StudioError("Источник звука изменился. Обнови список и запусти запись заново.")
+// These values can travel through the Rust worker and back in a snapshot.
+// Keep their wire values stable and localize only the text shown to the user.
+enum StudioCaptureIssue: String, LocalizedError {
+  case noInput = "Микрофон недоступен. Проверь подключение и доступ к микрофону."
+  case blocked = "Открой доступ к микрофону в системных настройках или отключи его в списке."
+  case denied = "Нет доступа к микрофону. Можно выбрать только звук приложения."
+  case noTap = "Нет доступа к звуку. Проверь разрешение на запись системного аудио и перезапусти DickTator."
+  case changed = "Источник звука изменился. Обнови список и запусти запись заново."
+  case overrun = "Не удалось принять звук вовремя. Проверь частоту и нагрузку на Mac."
+  case cancelled = "Запись отменена."
+
+  var message: String {
+    switch self {
+    case .noInput: return tr(rawValue, "Microphone unavailable. Check the connection and microphone access.")
+    case .blocked:
+      return tr(rawValue, "Allow microphone access in System Settings or turn off the microphone in the mixer.")
+    case .denied: return tr(rawValue, "Microphone access denied. You can still record app audio.")
+    case .noTap: return tr(rawValue, "Allow system audio recording in System Settings, then restart DickTator.")
+    case .changed: return tr(rawValue, "The audio source changed. Refresh the list and restart recording.")
+    case .overrun:
+      return tr(rawValue, "Audio capture fell behind. Check the sample rate and CPU usage on your Mac.")
+    case .cancelled: return tr(rawValue, "Recording canceled.")
+    }
+  }
+  var errorDescription: String? { message }
+
+  static func reason(_ error: Error) -> String {
+    (error as? Self)?.rawValue ?? error.localizedDescription
+  }
+}
 
 // One single-producer FIFO per input. Neither the AVAudioEngine tap nor
 // Core Audio's I/O proc allocates, calls the ML engine or waits on the disk.
@@ -24,7 +51,10 @@ final class StudioPipe: @unchecked Sendable {
 
   init(index: Int, rate: Double, channels: UInt32) throws {
     guard rate.isFinite, (8000...192000).contains(rate), let ring = fifo_create(channels)
-    else { throw StudioError("Выбери источник звука с частотой от 8 до 192 кГц.") }
+    else {
+      throw StudioError(tr("Выбери источник звука с частотой от 8 до 192 кГц.",
+                           "Choose an audio source with a sample rate between 8 and 192 kHz."))
+    }
     self.ring = ring
     fifo_enable(ring, false)
     self.index = index
@@ -75,7 +105,7 @@ final class StudioPipe: @unchecked Sendable {
     }
     if fifo_failed(ring) {
       fifo_cancel(ring)
-      session.fail("Не удалось принять звук вовремя. Проверь частоту и нагрузку на Mac.")
+      session.fail(StudioCaptureIssue.overrun.rawValue)
     }
   }
 }
@@ -95,20 +125,22 @@ private final class StudioMicrophone: StudioInput {
   private var last: UInt32 = 0
 
   init(_ uid: String, index: Int) throws {
-    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw noInput }
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw StudioCaptureIssue.noInput }
     let input = device.inputNode
     if !uid.isEmpty {
       guard let mic = Microphone.available().first(where: { $0.uid == uid }),
         let unit = input.audioUnit
-      else { throw noInput }
+      else { throw StudioCaptureIssue.noInput }
       var selected = mic.id
       guard AudioUnitSetProperty(
         unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &selected,
         UInt32(MemoryLayout.size(ofValue: selected))) == noErr
-      else { throw noInput }
+      else { throw StudioCaptureIssue.noInput }
     }
     let format = input.outputFormat(forBus: 0)
-    guard format.commonFormat == .pcmFormatFloat32, format.channelCount > 0 else { throw noInput }
+    guard format.commonFormat == .pcmFormatFloat32, format.channelCount > 0 else {
+      throw StudioCaptureIssue.noInput
+    }
     pipe = try StudioPipe(index: index, rate: format.sampleRate, channels: format.channelCount)
   }
 
@@ -122,17 +154,17 @@ private final class StudioMicrophone: StudioInput {
     }
     installed = true
     device.prepare()
-    do { try device.start() } catch { throw noInput }
+    do { try device.start() } catch { throw StudioCaptureIssue.noInput }
     observer = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange, object: device, queue: nil
-    ) { [weak session] _ in session?.fail(changed.localizedDescription) }
+    ) { [weak session] _ in session?.fail(StudioCaptureIssue.changed.rawValue) }
   }
 
   func check() throws {
     let count = pipe.received
     guard count != last, device.isRunning,
       AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    else { throw noInput }
+    else { throw StudioCaptureIssue.noInput }
     last = count
   }
   func stop() {
@@ -161,7 +193,7 @@ private final class StudioTap: StudioInput {
     do {
       let desc: CATapDescription
       if let selected {
-        guard selected.exists else { throw changed }
+        guard selected.exists else { throw StudioCaptureIssue.changed }
         desc = CATapDescription(stereoMixdownOfProcesses: [selected.id])
       } else {
         desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
@@ -171,13 +203,13 @@ private final class StudioTap: StudioInput {
       desc.isPrivate = true
       desc.muteBehavior = .unmuted
       if #available(macOS 26.0, *) { desc.isProcessRestoreEnabled = false }
-      guard AudioHardwareCreateProcessTap(desc, &tap) == noErr else { throw noTap }
+      guard AudioHardwareCreateProcessTap(desc, &tap) == noErr else { throw StudioCaptureIssue.noTap }
       let uid = try tapUID()
       format = try tapFormat()
       guard format.mFormatID == kAudioFormatLinearPCM,
         format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
         format.mBitsPerChannel == 32, format.mBytesPerFrame > 0
-      else { throw changed }
+      else { throw StudioCaptureIssue.changed }
 
       let description: [String: Any] = [
         kAudioAggregateDeviceNameKey: desc.name,
@@ -189,7 +221,7 @@ private final class StudioTap: StudioInput {
         ],
       ]
       guard AudioHardwareCreateAggregateDevice(description as CFDictionary, &device) == noErr
-      else { throw noTap }
+      else { throw StudioCaptureIssue.noTap }
       let pipe = try StudioPipe(
         index: index, rate: format.mSampleRate, channels: format.mChannelsPerFrame)
       self.pipe = pipe
@@ -197,7 +229,7 @@ private final class StudioTap: StudioInput {
         let first = time.pointee
         pipe.pushTap(data, hostTime: first.mFlags.contains(.hostTimeValid) ? first.mHostTime : 0)
       }
-      guard status == noErr, proc != nil else { throw noTap }
+      guard status == noErr, proc != nil else { throw StudioCaptureIssue.noTap }
     } catch {
       stop()
       throw error
@@ -214,7 +246,7 @@ private final class StudioTap: StudioInput {
     var size = UInt32(MemoryLayout.size(ofValue: identifier))
     guard AudioObjectGetPropertyData(tap, &property, 0, nil, &size, &identifier) == noErr,
       let uid = identifier?.takeRetainedValue() as String?, !uid.isEmpty
-    else { throw changed }
+    else { throw StudioCaptureIssue.changed }
     return uid
   }
 
@@ -225,19 +257,19 @@ private final class StudioTap: StudioInput {
       mElement: kAudioObjectPropertyElementMain)
     var size = UInt32(MemoryLayout.size(ofValue: result))
     guard AudioObjectGetPropertyData(tap, &property, 0, nil, &size, &result) == noErr
-    else { throw changed }
+    else { throw StudioCaptureIssue.changed }
     return result
   }
   // AudioDeviceStart can wait for the macOS system-audio permission sheet.
   // Leave the FIFO closed until all selected sources have been prepared.
   func prepare() throws {
-    guard process?.exists != false, let proc else { throw changed }
-    guard AudioDeviceStart(device, proc) == noErr else { throw noTap }
+    guard process?.exists != false, let proc else { throw StudioCaptureIssue.changed }
+    guard AudioDeviceStart(device, proc) == noErr else { throw StudioCaptureIssue.noTap }
     started = true
     try check()
   }
   func start(_ session: StudioSession) throws {
-    guard started, let pipe else { throw noTap }
+    guard started, let pipe else { throw StudioCaptureIssue.noTap }
     try check()
     pipe.attach(session)
   }
@@ -246,7 +278,7 @@ private final class StudioTap: StudioInput {
     guard process?.exists != false, now.mSampleRate == format.mSampleRate,
       now.mChannelsPerFrame == format.mChannelsPerFrame, now.mFormatFlags == format.mFormatFlags,
       now.mBytesPerFrame == format.mBytesPerFrame
-    else { throw changed }
+    else { throw StudioCaptureIssue.changed }
   }
 
   func stop() {
@@ -284,10 +316,10 @@ final class StudioCapture {
     switch source {
     case .microphone(let uid): return try StudioMicrophone(uid, index: index)
     case .application(let process):
-      guard #available(macOS 14.2, *) else { throw noTap }
+      guard #available(macOS 14.2, *) else { throw StudioCaptureIssue.noTap }
       return try StudioTap(process, index: index)
     case .system:
-      guard #available(macOS 14.2, *) else { throw noTap }
+      guard #available(macOS 14.2, *) else { throw StudioCaptureIssue.noTap }
       return try StudioTap(nil, index: index)
     }
   }
@@ -315,10 +347,10 @@ final class StudioCapture {
         // Preserve the original indices for the mixer, WAVs and languages.
         for microphone in [false, true] {
           for (i, item) in sources.enumerated() where item.mic == microphone {
-            guard !isStopping else { throw StudioError("Запись отменена.") }
+            guard !isStopping else { throw StudioCaptureIssue.cancelled }
             let input = try makeInput(item, i)
             inputs.append(input)
-            guard !isStopping else { throw StudioError("Запись отменена.") }
+            guard !isStopping else { throw StudioCaptureIssue.cancelled }
             try input.prepare()
           }
         }
@@ -326,11 +358,11 @@ final class StudioCapture {
           preparing = false
           return !stopping
         }
-        guard proceed else { throw StudioError("Запись отменена.") }
+        guard proceed else { throw StudioCaptureIssue.cancelled }
         let session = try StudioSession(config, resources: resources)
         self.session = session
         for input in inputs {
-          guard !isStopping else { throw StudioError("Запись отменена.") }
+          guard !isStopping else { throw StudioCaptureIssue.cancelled }
           try input.start(session)
         }
         if !inputs.isEmpty {
@@ -339,14 +371,14 @@ final class StudioCapture {
           timer.setEventHandler { [weak self] in
             guard let self else { return }
             do { for input in self.inputs { try input.check() } }
-            catch { self.finish(error.localizedDescription) }
+            catch { self.finish(StudioCaptureIssue.reason(error)) }
           }
           monitor = timer
           timer.activate()
         }
         DispatchQueue.main.async { completion(.success(session)) }
       } catch {
-        let errorMessage = error.localizedDescription
+        let errorMessage = StudioCaptureIssue.reason(error)
         let existing = session
         finish(errorMessage)
         DispatchQueue.main.async {

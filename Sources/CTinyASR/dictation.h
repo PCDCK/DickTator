@@ -3,12 +3,17 @@
 #include "../../Vendor/tinyasr/include/tinyasr.h"
 
 // The model must outlive every session. Calls on a session must be serialized.
-// Returned UTF-8 pointers are owned by the session until its next call or free.
+// Transcript pointers are owned by the session until its next push, finish or free.
 typedef struct dictation_session dictation_session;
 typedef struct dictation_model dictation_model;
 const dictation_model *dictation_model_load(const char *directory, uint32_t threads);
 void dictation_model_free(const dictation_model *model);
 dictation_session *dictation_new(const dictation_model *model, const char *language, bool prime);
+// Only Auto verifies and loads tinylid.bin. Pass "ru" or "en" as the fallback.
+dictation_session *dictation_new_auto(const dictation_model *model, const char *directory,
+                                      const char *fallback, bool prime);
+// Static "ru" or "en", or NULL until known. May also be read after finish.
+const char *dictation_language(const dictation_session *session);
 // Returns false on error. On success, a null preview means no change.
 bool dictation_push(dictation_session *session, const float *pcm, size_t count, const char **preview);
 const char *dictation_finish(dictation_session *session);
@@ -24,6 +29,8 @@ void dictation_stereo_free(dictation_stereo *);
 
 // The Swift object owns the studio handle through its last capture callback.
 // Every returned string (including an error) must be freed with studio_string_free.
+// NULL means that the diagnostic is unknown. Never use this for transcripts.
+char *studio_english_message(const char *message);
 typedef struct studio_handle studio_handle;
 studio_handle *studio_start(const char *config, const char *resources, char **error);
 bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,

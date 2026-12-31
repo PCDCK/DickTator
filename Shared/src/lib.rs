@@ -1,6 +1,8 @@
 //! Streaming speech and transcript rules shared by the two desktop clients.
 #[cfg(feature = "c-api")]
 mod ffi;
+pub mod language;
+pub mod messages;
 pub mod studio;
 pub mod translation;
 mod weights;

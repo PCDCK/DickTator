@@ -11,6 +11,8 @@ use super::{
     transcript::Marker,
     ui::Ui,
 };
+use crate::interface::tr;
+use crate::recognition::{AUTO_INDEX, speech_label};
 use dicktator_core::studio::Mode;
 use std::{
     path::PathBuf,
@@ -31,6 +33,7 @@ struct Rendered {
     time: String,
     status: String,
     progress: String,
+    gains: [Option<(usize, u16)>; 3],
     caption: Option<(String, String, bool)>,
 }
 
@@ -235,8 +238,9 @@ impl Workspace {
         unsafe {
             MessageBoxW(
                 ui.main,
-                w!(
-                    "Выйти без сохранения правок?\nНесохранённые изменения расшифровок будут потеряны."
+                ui_wide!(
+                    "Выйти без сохранения правок?\nНесохранённые изменения расшифровок будут потеряны.",
+                    "Quit without saving edits?\nUnsaved transcript changes will be lost."
                 ),
                 w!("DickTator"),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
@@ -387,11 +391,11 @@ impl Workspace {
             if n == 0 {
                 list.push(Choice {
                     source: None,
-                    label: "Микрофон выключен".into(),
+                    label: tr("Микрофон выключен", "Microphone off").into(),
                 });
                 list.push(Choice {
                     source: Some(Source::Mic(String::new())),
-                    label: "Системный микрофон".into(),
+                    label: tr("Системный микрофон", "System microphone").into(),
                 });
                 list.extend(self.mics.iter().map(|m| Choice {
                     source: Some(Source::Mic(m.id.clone())),
@@ -399,11 +403,11 @@ impl Workspace {
                 }));
             } else {
                 let hint = if !loopback::supported() {
-                    "Системный звук выключен"
+                    tr("Системный звук выключен", "System audio off")
                 } else if self.apps.is_empty() {
-                    "Включи звук и обнови список"
+                    tr("Включи звук и обнови список", "Play sound and refresh")
                 } else {
-                    "Выбрать приложение"
+                    tr("Выбрать приложение", "Choose app")
                 };
                 list.push(Choice {
                     source: None,
@@ -416,7 +420,7 @@ impl Workspace {
                 if n == 1 {
                     list.push(Choice {
                         source: Some(Source::Speakers),
-                        label: "Весь звук Windows".into(),
+                        label: tr("Весь звук Windows", "All Windows audio").into(),
                     });
                 }
             }
@@ -426,8 +430,10 @@ impl Workspace {
                 .position(|item| &item.source == current)
                 .unwrap_or_else(|| {
                     let name = match current {
-                        Some(Source::Application(a)) => format!("Недоступно · {}", a.name),
-                        _ => "Источник недоступен".into(),
+                        Some(Source::Application(a)) => {
+                            ui_format!("Недоступно · {}", "Unavailable · {}", a.name)
+                        }
+                        _ => tr("Источник недоступен", "Source unavailable").into(),
                     };
                     list.push(Choice {
                         source: current.clone(),
@@ -530,7 +536,7 @@ impl Workspace {
                 if let Some(row) = row {
                     ui.reveal(&self.jobs[i].result, row);
                 } else {
-                    ui.title(MATCHES, "Нет фраз");
+                    ui.title(MATCHES, tr("Нет фраз", "No cues"));
                 }
                 return;
             }
@@ -582,8 +588,11 @@ impl Workspace {
                 return;
             }
             PLAY | CUE if job.reviewable() && capturing => {
-                job.playback_error =
-                    "Чтобы прослушать запись, сначала останови захват звука.".into();
+                job.playback_error = tr(
+                    "Чтобы прослушать запись, сначала останови захват звука.",
+                    "Stop recording before playback.",
+                )
+                .into();
             }
             PLAY if job.reviewable() => {
                 if job.player.is_some() {
@@ -634,7 +643,11 @@ impl Workspace {
                 if let Some(folder) = &job.notice.folder
                     && !files::open_folder(ui.main, folder)
                 {
-                    job.notice = "Не удалось открыть папку WAV.".into();
+                    job.notice = tr(
+                        "Не удалось открыть папку WAV.",
+                        "Unable to open the WAV folder.",
+                    )
+                    .into();
                 }
             }
             SAVE_WAV if job.reviewable() => {
@@ -677,14 +690,22 @@ impl Workspace {
                         job.copied = Some(translated);
                         self.copied_at = Some(Instant::now());
                     } else {
-                        job.notice = "Буфер обмена занят. Попробуй ещё раз.".into();
+                        job.notice = tr(
+                            "Буфер обмена занят. Попробуй ещё раз.",
+                            "Clipboard busy. Try again.",
+                        )
+                        .into();
                     }
                 }
             }
             _ if job.busy() => return,
             START | PROCESS => {
                 if job.mode.streams() && capturing {
-                    job.notice = "Сначала останови запись на другой вкладке.".into();
+                    job.notice = tr(
+                        "Сначала останови запись на другой вкладке.",
+                        "Stop recording in the other tab first.",
+                    )
+                    .into();
                 } else {
                     let text = if job.mode == Mode::Text {
                         ui.read(TYPED)
@@ -722,6 +743,9 @@ impl Workspace {
                     job.notice.clear();
                 }
             }
+            AUTO_LANE..=LAST_AUTO_LANE => {
+                job.languages[(id - AUTO_LANE) as usize] = AUTO_INDEX;
+            }
             FIRST_LANG..=LAST_LANG => {
                 job.languages[((id - FIRST_LANG) / 2) as usize] = (id % 2) as usize;
             }
@@ -750,7 +774,8 @@ impl Workspace {
             EXPORT => {
                 if let Some(dir) = &job.state.folder {
                     if !files::open_folder(ui.main, dir) {
-                        job.notice = "Не удалось открыть папку.".into();
+                        job.notice =
+                            tr("Не удалось открыть папку.", "Unable to open the folder.").into();
                     }
                 } else if let Ok(path) = files::choose(ui.main, true) {
                     job.export(path);
@@ -766,7 +791,8 @@ impl Workspace {
                     return;
                 }
             }
-            SOURCE_RU | SOURCE_EN => job.languages[0] = (id == SOURCE_EN) as usize,
+            SOURCE_AUTO => job.choose_import_language(AUTO_INDEX),
+            SOURCE_RU | SOURCE_EN => job.choose_import_language((id == SOURCE_EN) as usize),
             AUTO_LANGUAGE if self.page == TEXT => {
                 job.automatic_language = ui.checked(AUTO_LANGUAGE);
                 if job.detect_language(&ui.read_prefix(TYPED, 4096)) {
@@ -916,7 +942,7 @@ impl Workspace {
         if self.page == DICTATION {
             if full {
                 paint::update_waveform(ui.main, None, None, 0);
-                ui.title(TITLE, "Диктовка");
+                ui.title(TITLE, tr("Диктовка", "Dictation"));
                 layout::apply(
                     ui.main,
                     Screen {
@@ -963,9 +989,27 @@ impl Workspace {
         }
         let cache = &mut self.rendered;
         if let Some(wav) = &job.wav {
-            ui.title(SAVE_WAV, &format!("Стоп {}%", wav.progress()));
+            ui.title(
+                SAVE_WAV,
+                &ui_format!("Стоп {}%", "Stop {}%", wav.progress()),
+            );
         }
         if job.mode.streams() {
+            // A language change only invalidates the corresponding lane.
+            // Rebuilding every picker would interrupt live keyboard focus.
+            for (lane, cached) in cache.gains.iter_mut().enumerate() {
+                let value = (job.lane_language(lane), job.gain[lane]);
+                if full || *cached != Some(value) {
+                    let (language, percent) = value;
+                    let label = if job.running {
+                        format!("{}  ·  {percent}%", speech_label(language))
+                    } else {
+                        format!("{percent}%")
+                    };
+                    ui.title(GAIN + lane as i32, &label);
+                    *cached = Some(value);
+                }
+            }
             let time = timestamp(job.state.duration_ms);
             if full || time != cache.time {
                 ui.title(CLOCK, &time);
@@ -1016,10 +1060,10 @@ impl Workspace {
 fn controls(ui: &Ui, job: &Project) {
     let mode = job.mode;
     let title = match mode {
-        Mode::Record => "Запись",
-        Mode::Live => "Субтитры",
-        Mode::File => "Файлы",
-        Mode::Text => "Перевод",
+        Mode::Record => tr("Запись", "Recording"),
+        Mode::Live => tr("Субтитры", "Captions"),
+        Mode::File => tr("Файлы", "Files"),
+        Mode::Text => tr("Перевод", "Translation"),
     };
     ui.title(TITLE, title);
     if mode == Mode::File
@@ -1038,31 +1082,22 @@ fn controls(ui: &Ui, job: &Project) {
         for n in 0..3 {
             let index = n as usize;
             ui.enable(INPUT + n, idle);
+            ui.check(AUTO_LANE + n, job.languages[index] == AUTO_INDEX);
+            ui.enable(AUTO_LANE + n, idle && job.source[index].is_some());
             for lang in 0..2 {
                 let id = FIRST_LANG + 2 * n + lang;
                 ui.check(id, job.languages[index] == lang as usize);
                 ui.enable(id, idle && job.source[index].is_some());
             }
             ui.enable(REMOVE + n, idle && (n != 1 || job.source[index].is_some()));
-            let lang = if job.languages[index] == 0 {
-                "RU"
-            } else {
-                "EN"
-            };
-            let gain = if job.running {
-                format!("{lang}  ·  {}%", job.gain[index])
-            } else {
-                format!("{}%", job.gain[index])
-            };
-            ui.title(GAIN + n, &gain);
             let mix = (idle || job.capturing()) && job.source[index].is_some();
             ui.enable(GAIN + n, mix);
             ui.title(
                 MUTE + n,
                 if job.muted[index] {
-                    "Включить"
+                    tr("Включить", "Unmute")
                 } else {
-                    "Заглушить"
+                    tr("Заглушить", "Mute")
                 },
             );
             ui.enable(MUTE + n, mix);
@@ -1071,9 +1106,9 @@ fn controls(ui: &Ui, job: &Project) {
         ui.title(
             REMOVE,
             if job.source[0].is_some() {
-                "Выкл."
+                tr("Выкл.", "Off")
             } else {
-                "Вкл."
+                tr("Вкл.", "On")
             },
         );
         let folder = job
@@ -1081,25 +1116,25 @@ fn controls(ui: &Ui, job: &Project) {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("Папка записи");
+            .unwrap_or(tr("Папка записи", "Recording folder"));
         ui.title(FOLDER, folder);
         ui.title(
             START,
             if job.running {
-                "Стоп"
+                tr("Стоп", "Stop")
             } else if mode == Mode::Record {
-                "Записать"
+                tr("Записать", "Record")
             } else {
-                "Начать"
+                tr("Начать", "Start")
             },
         );
         ui.enable(START, !job.stopping);
         ui.title(
             PAUSE,
             if job.state.paused {
-                "Продолжить"
+                tr("Продолжить", "Resume")
             } else {
-                "Пауза"
+                tr("Пауза", "Pause")
             },
         );
         ui.enable(PAUSE, job.capturing());
@@ -1113,7 +1148,10 @@ fn controls(ui: &Ui, job: &Project) {
     } else {
         let file = job.file_label();
         if job.media.tracks.len() > 1 {
-            let mut items = vec!["Выбери дорожку для распознавания"];
+            let mut items = vec![tr(
+                "Выбери дорожку для распознавания",
+                "Select the audio track to transcribe",
+            )];
             items.extend(job.media.tracks.iter().map(|s| s.label.as_str()));
             ui.choices(AUDIO_STREAM, &items);
             ui.select(AUDIO_STREAM, job.media.selected.map_or(0, |i| i + 1));
@@ -1122,38 +1160,43 @@ fn controls(ui: &Ui, job: &Project) {
         ui.title(
             LANGUAGE,
             if job.archive() {
-                "Проект без повторного распознавания"
+                tr(
+                    "Проект без повторного распознавания",
+                    "Open project without transcribing again",
+                )
             } else if job.subtitles() {
-                "Язык текста"
+                tr("Язык текста", "Text language")
             } else {
-                "Язык речи"
+                tr("Язык речи", "Speech")
             },
         );
-        ui.title(CHOOSE, file.unwrap_or("Выбрать файл"));
-        ui.check(SOURCE_RU, job.languages[0] == 0);
-        ui.check(SOURCE_EN, job.languages[0] == 1);
+        ui.title(CHOOSE, file.unwrap_or(tr("Выбрать файл", "Choose file")));
+        let language = job.import_language();
+        ui.check(SOURCE_AUTO, language == AUTO_INDEX);
+        ui.check(SOURCE_RU, language == 0);
+        ui.check(SOURCE_EN, language == 1);
         ui.check(AUTO_LANGUAGE, job.automatic_language);
         ui.enable(AUTO_LANGUAGE, idle);
         ui.title(
             SWAP,
             if job.languages[0] == 0 {
-                "С русского на английский"
+                tr("С русского на английский", "Russian to English")
             } else {
-                "С английского на русский"
+                tr("С английского на русский", "English to Russian")
             },
         );
         ui.title(
             PROCESS,
             if job.running {
-                "Отмена"
+                tr("Отмена", "Cancel")
             } else if job.media.probing() {
-                "Читаю файл…"
+                tr("Читаю файл…", "Reading file…")
             } else if mode == Mode::Text || (job.subtitles() && job.translate) {
-                "Перевести"
+                tr("Перевести", "Translate")
             } else if job.archive() || job.subtitles() {
-                "Открыть"
+                tr("Открыть", "Open")
             } else {
-                "Распознать"
+                tr("Распознать", "Transcribe")
             },
         );
         ui.enable(
@@ -1161,19 +1204,19 @@ fn controls(ui: &Ui, job: &Project) {
             !job.stopping && job.save.is_none() && (mode == Mode::Text || job.can_import()),
         );
         ui.enable(CLEAR_TYPED, idle && !ui.read_prefix(TYPED, 1).is_empty());
-        for id in [CHOOSE, SOURCE_RU, SOURCE_EN, SWAP, TYPED] {
+        for id in [CHOOSE, SOURCE_AUTO, SOURCE_RU, SOURCE_EN, SWAP, TYPED] {
             ui.enable(id, idle);
         }
     }
     ui.enable(TRANSLATE, idle);
-    ui.title(TRANSLATE, "Перевод");
+    ui.title(TRANSLATE, tr("Перевод", "Translation"));
     ui.check(TRANSLATE, job.translate);
     ui.title(
         EXPAND,
         if job.search.expanded {
-            "Свернуть расшифровку"
+            tr("Свернуть расшифровку", "Collapse transcript")
         } else {
-            "Развернуть и найти фразу"
+            tr("Развернуть и найти фразу", "Expand and find a cue")
         },
     );
     if ui.read(QUERY) != job.search.query {
@@ -1201,15 +1244,15 @@ fn controls(ui: &Ui, job: &Project) {
         ui.enable(EDIT, idle && job.search.count(job.state.count) > 0);
     }
     if job.reviewable() {
-        ui.title(BACK_FIVE, "−5 с");
-        ui.title(FORWARD_FIVE, "+5 с");
+        ui.title(BACK_FIVE, tr("−5 с", "−5 s"));
+        ui.title(FORWARD_FIVE, tr("+5 с", "+5 s"));
         for id in FIRST_WAVE..=LAST_WAVE {
             let track = job.tracks.get((id - FIRST_WAVE) as usize);
             let title = track.map_or("", |value| value.name.as_str());
             ui.title(
                 id,
-                if title == "Системный микрофон" {
-                    "Микрофон"
+                if title == tr("Системный микрофон", "System microphone") {
+                    tr("Микрофон", "Microphone")
                 } else {
                     title
                 },
@@ -1217,21 +1260,21 @@ fn controls(ui: &Ui, job: &Project) {
             ui.enable(id, job.wav.is_none());
         }
         if job.wav.is_none() {
-            ui.title(SAVE_WAV, "В WAV");
+            ui.title(SAVE_WAV, tr("В WAV", "To WAV"));
         }
         ui.enable(SAVE_WAV, idle || job.wav.is_some());
         ui.enable(SOLO, job.wav.is_none());
         ui.title(
             PLAY,
             if job.player.is_some() {
-                "Пауза"
+                tr("Пауза", "Pause")
             } else {
-                "Слушать"
+                tr("Слушать", "Play")
             },
         );
         ui.position(job.position, job.state.duration_ms);
         if job.tracks.len() > 1 {
-            let mut names = vec!["Все дорожки"];
+            let mut names = vec![tr("Все дорожки", "All tracks")];
             names.extend(job.tracks.iter().map(|track| track.name.as_str()));
             ui.choices(SOLO, &names);
             ui.select(SOLO, job.solo.map_or(0, |i| i + 1));
@@ -1239,46 +1282,46 @@ fn controls(ui: &Ui, job: &Project) {
     }
     ui.title(
         MESSAGE,
-        if job.playback_error.is_empty() {
+        crate::interface::diagnostic(if job.playback_error.is_empty() {
             &job.notice.text
         } else {
             &job.playback_error
-        },
+        }),
     );
     ui.title(
         HEADER,
         if mode == Mode::Text {
-            "Перевод"
+            tr("Перевод", "Translation")
         } else {
-            "Расшифровка"
+            tr("Расшифровка", "Transcript")
         },
     );
     ui.title(
         COPY_ORIGINAL,
         if job.copied == Some(false) {
-            "Готово"
+            tr("Готово", "Done")
         } else {
-            "Текст"
+            tr("Текст", "Text")
         },
     );
     ui.title(
         COPY_TRANSLATED,
         if job.copied == Some(true) {
-            "Готово"
+            tr("Готово", "Done")
         } else if mode == Mode::Text {
-            "Скопировать"
+            tr("Скопировать", "Copy")
         } else {
-            "Перевод"
+            tr("Перевод", "Translation")
         },
     );
     ui.title(
         EXPORT,
         if job.save.is_some() && job.wav.is_none() {
-            "Сохраняю…"
+            tr("Сохраняю…", "Saving…")
         } else if job.state.folder.is_some() {
-            "Открыть папку"
+            tr("Открыть папку", "Open folder")
         } else {
-            "Сохранить"
+            tr("Сохранить", "Save")
         },
     );
     ui.enable(EXPORT, idle);
@@ -1286,22 +1329,28 @@ fn controls(ui: &Ui, job: &Project) {
         EMPTY,
         if job.running {
             if mode.streams() {
-                "Ожидаю речь…"
+                tr("Ожидаю речь…", "Waiting for speech…")
             } else {
                 job.status()
             }
         } else if job.search.matches.is_some() {
-            "Совпадений нет"
+            tr("Совпадений нет", "No matches")
         } else if job.state.done {
-            "Нет распознанных фраз"
+            tr("Нет распознанных фраз", "No speech detected")
         } else if mode == Mode::Text {
-            "Здесь появится перевод"
+            tr(
+                "Здесь появится перевод",
+                "Your translation will appear here",
+            )
         } else if mode == Mode::File {
-            "Здесь появится текст"
+            tr("Здесь появится текст", "Your text will appear here")
         } else if job.translate {
-            "Здесь появятся речь и перевод"
+            tr(
+                "Здесь появятся речь и перевод",
+                "Speech and translation will appear here",
+            )
         } else {
-            "Здесь появится текст"
+            tr("Здесь появится текст", "Your text will appear here")
         },
     );
 }

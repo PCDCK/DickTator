@@ -9,6 +9,7 @@ private final class Stream {
   private let buffer: AVAudioPCMBuffer
   private let resampler: PCMConverter
   private var session: RecognitionSession?
+  private var detectsLanguage = false
   private let handler: (AudioCaptureService.Event) -> Void
 
   init(
@@ -37,13 +38,16 @@ private final class Stream {
     do {
       guard let model else { throw RecognitionError.model }
       session = try model.makeSession(language: language)
-    } catch { abort() }
+      detectsLanguage = language == .automatic
+    } catch { abort(error) }
   }
 
-  private func abort() {
+  private func abort(_ error: Error) {
     fifo_cancel(ring)
     session = nil
-    handler(.failed)
+    // TinyLID is loaded on demand. A damaged detector must not look like
+    // a microphone failure or prevent retrying with an explicit language.
+    handler(error is RecognitionError ? .modelError : .failed)
   }
 
   // Only the serial recognition queue reads the FIFO or touches the C session.
@@ -63,7 +67,11 @@ private final class Stream {
         if !pcm.isEmpty {
           let power = pcm.reduce(Float.zero) { $0 + $1 * $1 } / Float(pcm.count)
           peak = max(peak, sqrtf(power))
-          if let text = try session.push(pcm) { handler(.draft(text)) }
+          if let text = try session.push(pcm) {
+            // Keep the manual label fixed. Automatic recognition updates
+            // the HUD in the same event as the draft, without a second poll.
+            handler(.draft(text, language: detectsLanguage ? session.detectedLanguage : nil))
+          }
         }
       }
       guard !fifo_cancelled(ring), !fifo_failed(ring) else { throw AudioIssue.overflow }
@@ -76,7 +84,7 @@ private final class Stream {
       } else if gotAudio {
         handler(.volume(min(1, sqrtf(peak * 5))))
       }
-    } catch { if !fifo_cancelled(ring) { abort() } }
+    } catch { if !fifo_cancelled(ring) { abort(error) } }
   }
 }
 
@@ -84,8 +92,9 @@ final class AudioCaptureService {
   enum Event {
     case started
     case volume(Float)
-    case draft(String)
+    case draft(String, language: Language? = nil)
     case final(String)
+    case modelError
     case failed
   }
   private let capture = DispatchQueue(label: "DickTator.capture", qos: .userInitiated)

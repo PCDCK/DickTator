@@ -80,7 +80,7 @@ struct StudioView: View {
           if inside { hovering = page }
           else if hovering == page { hovering = nil }
         }
-        .accessibilityValue(active ? "Активно" : "")
+        .accessibilityValue(active ? tr("Активно", "Active") : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .keyboardShortcut(key(page), modifiers: [.command])
         .help("\(page.title) · ⌘\(String(key(page).character))")
@@ -88,18 +88,20 @@ struct StudioView: View {
       Spacer(minLength: 12)
       HStack(spacing: 9) {
         StudioSymbol(name: "lock.shield.fill", color: p.mint, size: 29)
-        Text("На устройстве").fontWeight(.semibold).foregroundStyle(p.mint)
+        Text(tr("На устройстве", "On device")).fontWeight(.semibold).foregroundStyle(p.mint)
       }
-      .help("Аудио, распознавание и перевод остаются на компьютере.")
+      .help(tr("Аудио, распознавание и перевод остаются на компьютере.",
+               "Audio, transcription and translation stay on your computer."))
       .padding(.horizontal, 7).padding(.bottom, 8)
       Divider().padding(.horizontal, 7)
       Button(action: studio.showDictation) {
-        Label("Компактный вид", systemImage: "rectangle.compress.vertical")
+        Label(tr("Компактный вид", "Compact view"), systemImage: "rectangle.compress.vertical")
           .font(.system(size: 13, weight: .medium))
           .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
       }
       .buttonStyle(StudioPress()).foregroundStyle(p.secondary).padding(.horizontal, 9)
-      .help("Открыть компактное окно диктовки. Запись продолжится.")
+      .help(tr("Открыть компактное окно диктовки. Запись продолжится.",
+               "Open the compact dictation window. Recording continues."))
     }
     .animation(still ? nil : .snappy(duration: 0.23, extraBounce: 0.05), value: studio.page)
     .animation(still ? nil : .easeOut(duration: 0.11), value: hovering)
@@ -147,13 +149,13 @@ struct StudioDesk: View {
         Spacer(minLength: 0)
         if job.page == .record && !job.expanded {
           Button(action: job.setOutputFolder) {
-            Label(job.output.lastPathComponent.isEmpty ? "Папка" : job.output.lastPathComponent,
+            Label(job.output.lastPathComponent.isEmpty ? tr("Папка", "Folder") : job.output.lastPathComponent,
                   systemImage: "folder.fill")
               .truncationMode(.middle).frame(maxWidth: 142)
           }
           .buttonStyle(PulseButton(compact: true)).disabled(locked)
-          .help("Папка записи · " + job.output.path)
-          .accessibilityLabel("Папка записи · " + job.output.lastPathComponent)
+          .help(tr("Папка записи · ", "Recording folder · ") + job.output.path)
+          .accessibilityLabel(tr("Папка записи · ", "Recording folder · ") + job.output.lastPathComponent)
         }
       }
       .frame(minHeight: 40)
@@ -178,31 +180,38 @@ struct StudioDesk: View {
         .fixedSize(horizontal: false, vertical: true).font(.system(size: 12, weight: .medium))
       Spacer(minLength: 0)
       if job.confirmed && job.wavFolder != nil {
-        Button("Открыть папку WAV", action: job.showWavFolder)
+        Button(tr("Открыть папку WAV", "Open WAV folder"), action: job.showWavFolder)
           .buttonStyle(.plain).foregroundStyle(p.accent).font(.system(size: 12, weight: .medium))
       }
-      if job.error.contains("микрофон") && !PermissionManager.microphone {
-        Button("Настройки", action: PermissionManager.requestMic)
+      if job.needsMicrophonePermission && !PermissionManager.microphone {
+        Button(tr("Настройки", "Settings"), action: PermissionManager.requestMic)
           .buttonStyle(PulseButton(compact: true))
       }
       Button(action: job.dismissFeedback) {
         Image(systemName: "xmark").frame(width: 18, height: 18)
       }
-      .buttonStyle(.plain).accessibilityLabel("Закрыть сообщение")
+      .buttonStyle(.plain).accessibilityLabel(tr("Закрыть сообщение", "Dismiss message"))
     }
     .foregroundStyle(job.confirmed ? p.mint : p.warning)
   }
 
+  private var fileDetail: String {
+    if job.file == nil {
+      return tr("Аудио · Видео · Субтитры · Проекты", "Audio · Video · Subtitles · Projects")
+    }
+    if job.probing { return tr("Ищу аудиодорожки…", "Finding audio tracks…") }
+    return tr("Выбрать другой файл", "Choose another file")
+  }
+
   private var fileInput: some View {
-    VStack(spacing: 14) {
+    let prompt = targeting ? tr("Отпусти файл", "Drop to open") : tr("Выбрать файл", "Choose a file")
+    return VStack(spacing: 14) {
       Button(action: job.chooseAudio) {
         VStack(spacing: 8) {
           dropSymbol
-          Text(job.fileLabel ?? (targeting ? "Отпусти файл" : "Выбрать файл"))
+          Text(job.fileLabel ?? prompt)
             .font(.system(size: 16, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-          Text(job.file == nil ? "Аудио · Видео · Субтитры · Проекты"
-               : job.probing ? "Ищу аудиодорожки…" : "Выбрать другой файл")
-            .foregroundStyle(p.secondary)
+          Text(fileDetail).foregroundStyle(p.secondary)
         }
         .frame(maxWidth: .infinity).padding(20)
         .background(p.current.opacity(targeting ? 0.92 : hovering && !locked ? 0.28 : 0),
@@ -217,7 +226,9 @@ struct StudioDesk: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain).disabled(locked)
-      .help(job.fileLabel ?? "Выбери или перетащи WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, SRT, VTT или .dicktator")
+      .help(job.fileLabel ?? tr(
+        "Выбери или перетащи WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, SRT, VTT или .dicktator",
+        "Choose or drop a WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, SRT, VTT or .dicktator file"))
       .onHover { hovering = $0 }
       .animation(still ? nil : .easeOut(duration: 0.15), value: hovering)
       .animation(still ? nil : .snappy(duration: 0.2), value: targeting)
@@ -228,26 +239,29 @@ struct StudioDesk: View {
       } isTargeted: { targeting = $0 }
       if job.mediaTracks.count > 1 {
         HStack(spacing: 14) {
-          Text("Звук файла").fontWeight(.medium)
-          Picker("Звук файла", selection: Binding(get: { job.selectedTrack },
+          let track = tr("Звук файла", "Audio track")
+          Text(track).fontWeight(.medium)
+          Picker(track, selection: Binding(get: { job.selectedTrack },
                  set: { if let id = $0 { job.chooseTrack(id) } })) {
-            Text("Выбери дорожку для распознавания").tag(UInt32?.none).disabled(true)
+            Text(tr("Выбери дорожку для распознавания", "Choose a track to transcribe"))
+              .tag(UInt32?.none).disabled(true)
             ForEach(job.mediaTracks) { stream in
-              Text(stream.label).tag(Optional(stream.id))
+              Text(stream.displayLabel).tag(Optional(stream.id))
             }
           }
           .labelsHidden().disabled(locked)
-          .help("Распознавание и прослушивание используют только выбранную дорожку")
+          .help(tr("Распознавание и прослушивание используют только выбранную дорожку",
+                   "Transcription and playback use the selected track only"))
         }
       }
       HStack(spacing: 14) {
         if job.isProject {
-          Label("Проект DickTator", systemImage: "waveform.path")
-          Text("Без повторного распознавания").foregroundStyle(p.secondary)
+          Label(tr("Проект DickTator", "DickTator project"), systemImage: "waveform.path")
+          Text(tr("Без повторного распознавания", "Open without transcribing again")).foregroundStyle(p.secondary)
         } else {
-          Text(job.isSubtitle ? "Язык текста" : "Язык речи").fontWeight(.medium)
-          StudioLanguage(language: $job.language).disabled(locked)
-          Toggle("Перевод", isOn: $job.translate).toggleStyle(.switch).controlSize(.small)
+          Text(job.isSubtitle ? tr("Язык текста", "Text language") : tr("Язык речи", "Speech language")).fontWeight(.medium)
+          StudioLanguage(language: $job.language, options: job.languageOptions).disabled(locked)
+          Toggle(tr("Перевод", "Translate"), isOn: $job.translate).toggleStyle(.switch).controlSize(.small)
             .disabled(locked)
         }
         Spacer()
@@ -285,31 +299,34 @@ struct StudioDesk: View {
   private var textInput: some View {
     VStack(alignment: .leading, spacing: 13) {
       HStack(spacing: 12) {
+        let swap = tr("Поменять языки местами", "Swap languages")
+        let target: Language = job.language == .russian ? .english : .russian
         Text(job.language.name).font(.system(size: 15, weight: .semibold))
         Button(action: job.swap) {
           Image(systemName: "arrow.left.arrow.right").fontWeight(.semibold).frame(width: 26)
         }
         .buttonStyle(PulseButton(compact: true)).disabled(locked)
-        .help("Поменять языки местами").accessibilityLabel("Поменять языки местами")
-        Text(job.language == .russian ? "Английский" : "Русский").font(.system(size: 15, weight: .semibold))
-        Toggle("Авто", isOn: $job.automaticLanguage)
+        .help(swap).accessibilityLabel(swap)
+        Text(target.name).font(.system(size: 15, weight: .semibold))
+        Toggle(tr("Авто", "Auto"), isOn: $job.automaticLanguage)
           .toggleStyle(.switch).controlSize(.small).disabled(locked)
-          .help("Определять направление перевода по введённому тексту")
-          .accessibilityLabel("Автоматический выбор языка текста")
+          .help(tr("Определять направление перевода по введённому тексту",
+                   "Detect the language of the original text"))
+          .accessibilityLabel(tr("Автоматический выбор языка текста", "Detect text language automatically"))
         Spacer()
         if !job.input.isEmpty {
-          Button("Очистить") { job.input = ""; job.clear() }
+          Button(tr("Очистить", "Clear")) { job.input = ""; job.clear() }
             .buttonStyle(.plain).foregroundStyle(p.secondary).disabled(locked)
         }
         action
       }
       ZStack(alignment: .topLeading) {
-        if job.input.isEmpty { Text("Введи текст…").padding(.leading, 5).foregroundStyle(p.secondary) }
+        if job.input.isEmpty { Text(tr("Введи текст…", "Enter text…")).padding(.leading, 5).foregroundStyle(p.secondary) }
         TextEditor(text: $job.input)
           .scrollContentBackground(.hidden)
           .disabled(locked)
           .focused($inputFocused)
-          .accessibilityLabel("Исходный текст")
+          .accessibilityLabel(tr("Исходный текст", "Source text"))
           .onChange(of: job.input) {
             if !job.running && job.snapshot.done { job.clear() }
           }
@@ -329,7 +346,7 @@ struct StudioDesk: View {
         if let value = job.snapshot.progress {
           Text("\(value)%").monospacedDigit().foregroundStyle(p.secondary)
         } else { ProgressView().controlSize(.small) }
-        Button("Отмена", action: job.stop).buttonStyle(PulseButton()).disabled(job.stopping)
+        Button(tr("Отмена", "Cancel"), action: job.stop).buttonStyle(PulseButton()).disabled(job.stopping)
       }
     } else {
       Button(job.actionTitle, action: job.start)
@@ -344,6 +361,17 @@ struct StudioDesk: View {
 struct StudioLanguage: View {
   @Binding var language: Language
   var large = false
+  var options = Language.allCases
+  private var subject: String {
+    options.contains(.automatic) ? tr("Язык речи", "Speech language") : tr("Язык текста", "Text language")
+  }
+
+  private func hint(_ option: Language) -> String {
+    if option == .automatic {
+      return tr("Определять русский и английский по речи", "Detect Russian and English speech automatically")
+    }
+    return subject + " · " + option.name
+  }
   @Namespace private var selection
   @Environment(\.colorScheme) private var theme
   @Environment(\.accessibilityReduceMotion) private var still
@@ -351,12 +379,13 @@ struct StudioLanguage: View {
   var body: some View {
     let p = PulsePalette(theme)
     HStack(spacing: 1) {
-      ForEach(Language.allCases, id: \.rawValue) { option in
+      ForEach(options, id: \.rawValue) { option in
         let selected = option == language
+        let width: CGFloat = option == .automatic ? (large ? 52 : 46) : (large ? 39 : 34)
         Button { language = option } label: {
-          Text(option.rawValue.uppercased())
+          Text(option.shortName)
             .font(.system(size: large ? 13 : 12, weight: .semibold, design: .rounded))
-            .frame(width: large ? 44 : 38, height: large ? 28 : 24)
+            .frame(width: width, height: large ? 28 : 24)
             .foregroundStyle(selected ? p.onAccent : p.secondary)
             .background {
               if selected {
@@ -365,14 +394,18 @@ struct StudioLanguage: View {
               }
             }
             .contentShape(Capsule())
-        }.buttonStyle(.plain).help(option.name).accessibilityLabel(option.name)
-          .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+        .buttonStyle(.plain)
+        .help(hint(option))
+        .accessibilityLabel(option == .automatic ? hint(option) : option.name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
       }
     }
     .padding(3)
     .background(p.ink.opacity(0.075), in: Capsule())
     .overlay { Capsule().strokeBorder(p.ink.opacity(0.06)).allowsHitTesting(false) }
     .animation(still ? nil : .snappy(duration: 0.19), value: language)
-    .accessibilityElement(children: .contain).accessibilityLabel("Язык речи")
+    .accessibilityElement(children: .contain).accessibilityLabel(subject)
+    .accessibilityValue(language.name)
   }
 }

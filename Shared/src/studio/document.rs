@@ -99,6 +99,7 @@ fn continuation(previous: &Cue, next: &Cue) -> bool {
             && crate::translation::literal_ranges(s).next().is_none()
     };
     previous.track == next.track
+        && previous.language == next.language
         && next
             .start
             .checked_sub(previous.end)
@@ -180,7 +181,7 @@ mod tests {
 
     #[test]
     fn subtitle_context_stops_at_speakers_gaps_and_literal_text() {
-        let first = Cue {
+        let mut first = Cue {
             original: "We agreed".into(),
             start: 0,
             end: 1000,
@@ -192,6 +193,11 @@ mod tests {
             end: 2000,
             ..Cue::default()
         };
+        assert!(continuation(&first, &next));
+        first.language = Some(crate::studio::SpokenLanguage::English);
+        next.language = Some(crate::studio::SpokenLanguage::Russian);
+        assert!(!continuation(&first, &next));
+        next.language = first.language;
         assert!(continuation(&first, &next));
         next.track = 1;
         assert!(!continuation(&first, &next));
@@ -274,6 +280,7 @@ mod tests {
                 translate: true,
                 input: None,
                 audio_track: None,
+                fallback_language: None,
                 initial_gain: vec![],
                 output: None,
                 text: text.into(),

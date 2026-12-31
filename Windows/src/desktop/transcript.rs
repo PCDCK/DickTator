@@ -6,7 +6,7 @@ use super::{
     project::timestamp,
     ui::ACTION,
 };
-use dicktator_core::studio::{Cue, Meter, Mode, Track};
+use dicktator_core::studio::{Cue, Meter, Mode, SpokenLanguage, Track};
 use std::{fmt::Write, ptr, sync::OnceLock};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows_core::{IUnknown, Interface};
@@ -60,6 +60,8 @@ impl Transcript {
                     tracks,
                     cue.track,
                     Some((cue.start, cue.end)),
+                    cue.language
+                        .filter(|_| meters.is_empty() || !mode.streams()),
                     &cue.original,
                     &cue.translated,
                 );
@@ -67,7 +69,7 @@ impl Transcript {
         }
         for (i, meter) in meters.iter().enumerate() {
             if !meter.draft.is_empty() {
-                out.line(tracks, i, None, &meter.draft, &meter.translated);
+                out.line(tracks, i, None, None, &meter.draft, &meter.translated);
             }
         }
         out
@@ -125,6 +127,7 @@ impl Transcript {
         tracks: &[Track],
         track: usize,
         interval: Option<(u64, u64)>,
+        language: Option<SpokenLanguage>,
         speech: &str,
         translation: &str,
     ) {
@@ -145,6 +148,17 @@ impl Transcript {
             });
         }
         self.push(Part::Time(track), &format!("{time}\t"));
+        if let Some(language) = language {
+            let badge = match language {
+                SpokenLanguage::Russian => "RU",
+                SpokenLanguage::English => "EN",
+            };
+            self.push(Part::Speaker(track), badge);
+            self.push(
+                Part::Speaker(track),
+                if tracks.len() > 1 { " · " } else { "  " },
+            );
+        }
         if tracks.len() > 1 {
             self.push(Part::Speaker(track), &format!("{}\n", tracks[track].name));
         }
@@ -422,8 +436,8 @@ mod tests {
     #[test]
     fn timestamp_indices_match_rich_edit_utf16_and_paragraphs() {
         let mut t = Transcript::default();
-        t.line(&[], 0, Some((555, 8900)), "🙂 да", "yes");
-        t.line(&[], 0, Some((8900, 10_000)), "ok", "ок");
+        t.line(&[], 0, Some((555, 8900)), None, "🙂 да", "yes");
+        t.line(&[], 0, Some((8900, 10_000)), None, "ok", "ок");
         assert_eq!(t.timestamp_at(0), Some(555));
         assert_eq!(t.timestamp_at(9), None);
         let offset = "00:00:00\t🙂 да\nyes\n".encode_utf16().count() as u32;
@@ -434,10 +448,44 @@ mod tests {
     }
 
     #[test]
+    fn auto_badges_do_not_change_timestamp_hit_targets() {
+        let tracks = [Track {
+            name: "Mic".into(),
+            language: "auto".into(),
+        }];
+        let mut cues = [
+            Cue {
+                language: Some(SpokenLanguage::Russian),
+                end: 500,
+                original: "Привет".into(),
+                ..Cue::default()
+            },
+            Cue {
+                language: Some(SpokenLanguage::English),
+                start: 1500,
+                end: 2500,
+                original: "Hello".into(),
+                ..Cue::default()
+            },
+        ];
+        let t = Transcript::from_cues(Mode::File, &tracks, &cues, &[]);
+        assert_eq!(t.plain, "00:00:00\tRU  Привет\n\n00:00:01\tEN  Hello");
+        assert_eq!(t.timestamp_at(9), None);
+        let offset = "00:00:00\tRU  Привет\n".encode_utf16().count() as u32;
+        assert_eq!(t.range(1, true), Some((offset, offset + 8)));
+        assert_eq!(t.timestamp_at(offset + 1), Some(1500));
+        let live = Transcript::from_cues(Mode::Live, &tracks, &cues, &[Meter::default()]);
+        assert!(!live.plain.contains("RU"));
+        cues[1].language = None;
+        let draft = Transcript::from_cues(Mode::Text, &tracks, &cues, &[]);
+        assert!(!draft.plain.contains("RU"));
+    }
+
+    #[test]
     fn time_links_match_tracks_and_text_only_times_stay_neutral() {
         let mut t = Transcript::default();
         for track in 0..3 {
-            t.line(&[], track, Some((1000, 2000)), "hello", "привет");
+            t.line(&[], track, Some((1000, 2000)), None, "hello", "привет");
         }
         let links = t.rtf([0; 6], true);
         for color in 3..=5 {
@@ -449,8 +497,8 @@ mod tests {
     #[test]
     fn playhead_matches_overlapping_rows_with_half_open_intervals_and_solo() {
         let mut t = Transcript::default();
-        t.line(&[], 0, Some((1200, 3200)), "пример\r\n🙂", "example");
-        t.line(&[], 1, Some((2400, 3900)), "test", "тест");
+        t.line(&[], 0, Some((1200, 3200)), None, "пример\r\n🙂", "example");
+        t.line(&[], 1, Some((2400, 3900)), None, "test", "тест");
         let at = |ms, solo| t.active(ms, solo).map(|m| m.track).collect::<Vec<_>>();
         assert!(at(1199, None).is_empty());
         assert_eq!(at(1200, None), [0]);
@@ -465,8 +513,8 @@ mod tests {
     #[test]
     fn reveal_and_edit_agree_on_the_row_in_both_native_controls() {
         let mut t = Transcript::default();
-        t.line(&[], 1, Some((0, 500)), "🙂\nтест", "line");
-        t.line(&[], 1, Some((501, 999)), "да", "yes");
+        t.line(&[], 1, Some((0, 500)), None, "🙂\nтест", "line");
+        t.line(&[], 1, Some((501, 999)), None, "да", "yes");
         let rich = "00:00:00\t🙂\nтест\nline\n".encode_utf16().count() as u32;
         let plain = "00:00:00\t🙂\r\nтест\r\nline\r\n\r\n"
             .encode_utf16()

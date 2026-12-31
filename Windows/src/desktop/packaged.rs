@@ -2,6 +2,7 @@
 //! Only address controls owned by the process we just launched. Never open
 //! a capture device, simulate global hotkeys or touch the clipboard.
 use super::{layout::*, ui::QUIT, wide};
+use crate::interface::tr;
 use std::{
     path::PathBuf,
     process::{Child, Command},
@@ -172,7 +173,10 @@ fn packaged_ui() {
     let shown = |id| unsafe { IsWindowVisible(GetDlgItem(ui.handle, id)) != 0 };
     wait("compact dictation", || shown(OPEN_STUDIO) && shown(115));
     assert!(!shown(RECORD) && !shown(INPUT) && !shown(OPEN_COMPACT));
-    assert_eq!(ui.text(OPEN_STUDIO), "Открыть студию");
+    assert_eq!(ui.text(OPEN_STUDIO), tr("Открыть студию", "Open Studio"));
+    assert!(shown(SPEECH_AUTO) && shown(SPEECH_LABEL));
+    assert_eq!(ui.text(SPEECH_AUTO), tr("Авто", "Auto"));
+    assert_eq!(ui.text(SPEECH_LABEL), tr("Речь", "Speech"));
     for id in [RESULT, INPUT, TYPED, QUERY, SEEK] {
         assert!(
             unsafe { GetDlgItem(ui.handle, id).is_null() },
@@ -208,32 +212,35 @@ fn packaged_ui() {
     assert_eq!(ui.text(TYPED), "Keep this temporary text");
     println!("Compact launch, close and minimize, notification commands and previous workspace OK");
     for (page, title) in [
-        (RECORD, "Запись"),
-        (LIVE, "Субтитры"),
-        (FILE, "Файлы"),
-        (DICTATION, "Диктовка"),
-        (TEXT, "Перевод"),
+        (RECORD, tr("Запись", "Recording")),
+        (LIVE, tr("Субтитры", "Captions")),
+        (FILE, tr("Файлы", "Files")),
+        (DICTATION, tr("Диктовка", "Dictation")),
+        (TEXT, tr("Перевод", "Translation")),
     ] {
         ui.click(page);
         wait(title, || ui.text(TITLE) == title);
+        if page == FILE {
+            assert!(shown(SOURCE_AUTO));
+        }
         if page == DICTATION {
-            assert!(ui.text(119).contains("памяти") && ui.text(120).contains("WAV"));
+            assert!(ui.text(119).contains(tr("памяти", "memory")) && ui.text(120).contains("WAV"));
         }
     }
     ui.enter_text("A short message.");
     wait("English source", || {
-        ui.text(SWAP).starts_with("С английского")
+        ui.text(SWAP).starts_with(tr("С английского", "English to"))
     });
     ui.click(SWAP);
     wait("manual override", || {
-        ui.text(SWAP).starts_with("С русского")
+        ui.text(SWAP).starts_with(tr("С русского", "Russian to"))
     });
     ui.click(AUTO_LANGUAGE);
     wait("automatic direction", || {
-        ui.text(SWAP).starts_with("С английского")
+        ui.text(SWAP).starts_with(tr("С английского", "English to"))
     });
     ui.translate("Сегодня хорошая погода.", "weather");
-    assert!(ui.text(SWAP).starts_with("С русского"));
+    assert!(ui.text(SWAP).starts_with(tr("С русского", "Russian to")));
     ui.click(SWAP);
     wait("reusing the translation", || {
         ui.text(TYPED).to_lowercase().contains("weather")
@@ -263,22 +270,29 @@ fn files(app: &std::path::Path) {
     let launch = |file: &std::path::Path| {
         let mut child = Instance(Command::new(app).arg(file).spawn().unwrap());
         let ui = Window::open(&mut child.0);
-        wait("a file selected at launch", || ui.text(TITLE) == "Файлы");
+        wait("a file selected at launch", || {
+            ui.text(TITLE) == tr("Файлы", "Files")
+        });
         (child, ui)
     };
     let (mut child, ui) = launch(&subtitles);
-    assert_eq!(ui.text(LANGUAGE), "Язык текста");
+    assert_eq!(ui.text(LANGUAGE), tr("Язык текста", "Text language"));
+    assert_eq!(
+        unsafe { IsWindowVisible(GetDlgItem(ui.handle, SOURCE_AUTO)) },
+        0
+    );
     assert!(ui.text(RESULT).is_empty());
     ui.click(SOURCE_EN);
-    if ui.text(PROCESS) == "Открыть" {
+    if ui.text(PROCESS) == tr("Открыть", "Open") {
         ui.click(TRANSLATE);
     }
     wait("subtitle translation enabled", || {
-        ui.text(PROCESS) == "Перевести"
+        ui.text(PROCESS) == tr("Перевести", "Translate")
     });
     ui.click(PROCESS);
     wait("English SRT translated to Russian", || {
-        ui.text(RESULT).to_lowercase().contains("погод") && ui.text(PROCESS) == "Перевести"
+        ui.text(RESULT).to_lowercase().contains("погод")
+            && ui.text(PROCESS) == tr("Перевести", "Translate")
     });
     assert_eq!(ui.text(MESSAGE), "");
     assert_eq!(fs::read_to_string(&subtitles).unwrap(), source);
@@ -344,14 +358,19 @@ fn files(app: &std::path::Path) {
     println!("Extracted app: no write on lock, wake before unlock, restored unsaved correction");
     reopen(&subtitles);
     wait("the current edit is protected", || {
-        ui.text(MESSAGE).contains("Заверши работу") && ui.text(TRANS) == "Manual correction"
+        ui.text(MESSAGE)
+            .contains(tr("Заверши работу", "Finish the current"))
+            && ui.text(TRANS) == "Manual correction"
     });
     ui.click(SAVE_COPY);
     wait("saving a project revision", || {
-        ui.text(MESSAGE).contains("Копия сохранена")
+        ui.text(MESSAGE)
+            .contains(tr("Копия сохранена", "Copy saved"))
     });
     let label = ui.text(MESSAGE);
-    let name = label.strip_prefix("Копия сохранена · ").unwrap();
+    let name = label
+        .strip_prefix(tr("Копия сохранена · ", "Copy saved · "))
+        .unwrap();
     assert!(name.starts_with("DickTator-") && name.ends_with(".dicktator"));
     let revision = root.join(name);
     let result = fs::read_to_string(&revision).unwrap();
@@ -418,8 +437,8 @@ fn files(app: &std::path::Path) {
     reopen(&subtitles);
     wait("subtitle selected without processing", || {
         (unsafe { IsWindowVisible(ui.handle) != 0 })
-            && ui.text(TITLE) == "Файлы"
-            && ui.text(LANGUAGE) == "Язык текста"
+            && ui.text(TITLE) == tr("Файлы", "Files")
+            && ui.text(LANGUAGE) == tr("Язык текста", "Text language")
             && ui.text(RESULT).is_empty()
     });
     reopen(&revision);

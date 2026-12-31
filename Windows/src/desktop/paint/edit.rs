@@ -34,11 +34,14 @@ fn prompt(hwnd: HWND, dc: HDC, id: i32) {
         let mut rect = content_rect(hwnd);
         rect.left += layout::get().v(3);
         let text = if id == TYPED {
-            w!("Введи текст…")
+            ui_wide!("Введи текст…", "Enter text…")
         } else if IsDlgButtonChecked(GetParent(hwnd), 111) == BST_CHECKED {
-            w!("Поставь курсор сюда")
+            ui_wide!("Поставь курсор сюда", "Place the cursor here")
         } else {
-            w!("Скопируй текст с баннера и вставь сюда")
+            ui_wide!(
+                "Скопируй текст с баннера и вставь сюда",
+                "Copy the text from the panel and paste it here"
+            )
         };
         DrawTextW(
             dc,

@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import ScreenCaptureKit
 import SwiftUI
 
@@ -17,7 +18,10 @@ private final class PendingAudioInput: StudioInput {
 
 /// Only this test process changes its appearance. Capture its own views, never the desktop.
 @main @MainActor struct OverlayCheck {
-  static let output = URL(fileURLWithPath: ".build/ui/pulse", isDirectory: true)
+  static let output: URL = {
+    let root = URL(fileURLWithPath: ".build/ui/pulse", isDirectory: true)
+    return InterfaceLanguage.current == .english ? root.appendingPathComponent("en", isDirectory: true) : root
+  }()
   static func wait(_ d: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(d)) }
 
   // NSView.cacheDisplay omits any layers below a live glass surface. The
@@ -138,7 +142,7 @@ private final class PendingAudioInput: StudioInput {
       ForEach([false, true], id: \.self) { primary in
         HStack(spacing: 0) {
           ForEach(0..<4) { state in
-            Text(primary ? "Готово" : "Настроить")
+            Text(primary ? tr("Готово", "Done") : tr("Настроить", "Set up"))
               .modifier(
                 PulseButtonFace(
                   primary: primary, compact: false,
@@ -177,6 +181,7 @@ private final class PendingAudioInput: StudioInput {
     let defaults = UserDefaults(suiteName: name)!
     defer { defaults.removePersistentDomain(forName: name) }
     let settings = SettingsStore(defaults)
+    precondition(settings.language == .automatic)
     let controller = MenuBarController(settings, status: status)
     var checks = 0
     controller.checkUpdates = { checks += 1 }
@@ -185,7 +190,7 @@ private final class PendingAudioInput: StudioInput {
     for phase in [PulseStatus.ready, .listening, .processing, .manual] {
       status.phase = phase
       controller.menuNeedsUpdate(menu)
-      guard let updates = menu.item(withTitle: "Проверить обновления…") else {
+      guard let updates = menu.item(withTitle: tr("Проверить обновления…", "Check for Updates…")) else {
         fatalError("Missing update action")
       }
       precondition(updates.isEnabled == !phase.busy)
@@ -193,7 +198,7 @@ private final class PendingAudioInput: StudioInput {
         menu.performActionForItem(at: menu.index(of: updates))
         precondition(checks == 1)
       }
-      let insertion = menu.item(withTitle: "Вставлять автоматически")!
+      let insertion = menu.item(withTitle: tr("Вставлять автоматически", "Insert Automatically"))!
       precondition(insertion.isEnabled == !phase.busy)
       precondition((insertion.state == .on) == settings.automaticInsertion)
       if phase == .ready {
@@ -202,7 +207,10 @@ private final class PendingAudioInput: StudioInput {
       }
       let choices = menu.items.filter { $0.submenu != nil }
       precondition(choices.count == 3 && choices.allSatisfy { $0.isEnabled == !phase.busy })
-      precondition(choices[0].submenu?.items.map(\.title) == ["Русский", "Английский"])
+      let speech = InterfaceLanguage.current == .russian
+        ? ["Авто", "Русский", "Английский"] : ["Auto", "Russian", "English"]
+      precondition(choices[0].title.hasPrefix(tr("Язык речи", "Speech Language")))
+      precondition(choices[0].submenu?.items.map(\.title) == speech)
       for (choice, value) in zip(
         choices, [settings.language.rawValue, settings.shortcut.rawValue, settings.device])
       {
@@ -210,16 +218,27 @@ private final class PendingAudioInput: StudioInput {
         precondition(selected.count == 1 && selected.first?.representedObject as? String == value)
       }
     }
+    status.phase = .ready
+    controller.menuNeedsUpdate(menu)
+    let studioTitle = InterfaceLanguage.current == .russian ? "Открыть студию" : "Open Studio"
+    for language in Language.explicit + [.automatic] {
+      let speechMenu = menu.items.compactMap(\.submenu).first!
+      speechMenu.performActionForItem(at: speechMenu.indexOfItem(withRepresentedObject: language.rawValue))
+      precondition(settings.language == language && SettingsStore(defaults).language == language)
+      controller.menuNeedsUpdate(menu)
+      precondition(menu.item(withTitle: studioTitle) != nil)
+      let selected = menu.items.compactMap(\.submenu).first?.items.first { $0.state == .on }
+      precondition(selected?.title == language.name)
+    }
     // The background activity may keep exactly the same title across a
     // microphone transition. Check the image AppKit actually receives.
-    status.phase = .ready
-    controller.activity = "Файлы · Распознаю…"
+    controller.activity = tr("Файлы · Распознаю…", "Files · Transcribing…")
     controller.refreshStatus()
     precondition(controller.statusImage === PulseArt.menu)
     status.phase = .listening
     controller.refreshStatus()
     precondition(controller.statusImage != nil && controller.statusImage !== PulseArt.menu)
-    controller.activity = "Перевод · Перевожу…"
+    controller.activity = tr("Перевод · Перевожу…", "Translate · Translating…")
     controller.refreshStatus()
     precondition(controller.statusImage !== PulseArt.menu)
     status.phase = .processing
@@ -234,24 +253,24 @@ private final class PendingAudioInput: StudioInput {
     precondition(controller.statusImage != nil && controller.statusImage !== red)
     controller.paused = false
     print("Menu microphone during file recognition and translation, recording and pause OK")
-    controller.activity = "Подключаю…"
+    controller.activity = tr("Подключаю…", "Connecting…")
     controller.menuNeedsUpdate(menu)
     var routed = [String]()
     controller.showSetup = { routed.append("dictation") }
     controller.showStudio = { routed.append("studio") }
-    for title in ["Открыть диктовку", "Открыть студию"] {
+    for title in [tr("Открыть диктовку", "Open Dictation"), tr("Открыть студию", "Open Studio")] {
       guard let item = menu.item(withTitle: title), item.isEnabled else { fatalError(title) }
       menu.performActionForItem(at: menu.index(of: item))
     }
     precondition(routed == ["dictation", "studio"])
-    precondition(menu.item(withTitle: "Пауза") == nil)
-    precondition(menu.item(withTitle: "Остановить запись") != nil)
+    precondition(menu.item(withTitle: tr("Пауза", "Pause")) == nil)
+    precondition(menu.item(withTitle: tr("Остановить запись", "Stop Recording")) != nil)
     controller.canPause = true
     controller.menuNeedsUpdate(menu)
-    precondition(menu.item(withTitle: "Пауза") != nil)
+    precondition(menu.item(withTitle: tr("Пауза", "Pause")) != nil)
     controller.paused = true
     controller.menuNeedsUpdate(menu)
-    precondition(menu.item(withTitle: "Продолжить") != nil)
+    precondition(menu.item(withTitle: tr("Продолжить", "Resume")) != nil)
     print("menu selections and availability OK")
   }
 
@@ -396,7 +415,7 @@ private final class PendingAudioInput: StudioInput {
     let job = StudioJob(.text, preferences: defaults, resources: temp)
     let setup = StudioJob(.record, preferences: defaults, resources: temp)
     setup.mix(index: 0, percent: 50, muted: true)
-    precondition(setup.activity == "Всё заглушено")
+    precondition(setup.activity == tr("Всё заглушено", "All tracks muted"))
     setup.setSource(.system, index: 1)
     setup.mix(index: 1, percent: 125, muted: false)
     precondition(setup.initialGain == [0, 125])
@@ -430,7 +449,7 @@ private final class PendingAudioInput: StudioInput {
     precondition(job.running && !job.capturing)
     finish()
     precondition(job.history.count == 1 && job.history[0].translated.lowercased().contains("weather"))
-    precondition(activities.first == "Подготовка…" && activities.last == "Готово")
+    precondition(activities.first == tr("Подготовка…", "Preparing…") && activities.last == tr("Готово", "Done"))
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     job.copy(translated: true, board: board)
@@ -593,7 +612,7 @@ private final class PendingAudioInput: StudioInput {
       while files.running && Date() < until { wait(0.05) }
       precondition(files.reviewable && files.expanded && files.error.isEmpty)
       precondition(files.snapshot.restored?.recovery == true && !files.history.isEmpty)
-      precondition(files.message.contains("восстановлена"))
+      precondition(files.message.contains(tr("восстановлена", "recovered")))
       print("Interrupted recording opened · \(files.snapshot.durationMs) ms · \(files.history.count) phrases")
       files.suspend()
     }
@@ -603,9 +622,9 @@ private final class PendingAudioInput: StudioInput {
     files.selectAudio(subs)
     files.translate = false
     files.language = .russian
-    precondition(files.isSubtitle && files.canProcessFile && files.actionTitle == "Открыть")
+    precondition(files.isSubtitle && files.canProcessFile && files.actionTitle == tr("Открыть", "Open"))
     files.translate = true
-    precondition(files.actionTitle == "Перевести" && !files.probing)
+    precondition(files.actionTitle == tr("Перевести", "Translate") && !files.probing)
     files.start()
     let end = Date().addingTimeInterval(30)
     while files.running && Date() < end { wait(0.05) }
@@ -633,9 +652,20 @@ private final class PendingAudioInput: StudioInput {
       while files.probing && Date() < until { wait(0.02) }
       precondition(files.mediaTracks.count == 2 && !files.canProcessFile)
       for (index, expected) in [(1, "hello"), (0, "привет")] {
-        files.chooseTrack(files.mediaTracks[index].id)
-        precondition(files.canProcessFile && files.history.isEmpty)
-        precondition(files.language == (index == 1 ? .english : .russian))
+        let expectedLanguage: Language = index == 1 ? .english : .russian
+        let stream = files.mediaTracks[index]
+        precondition(stream.language == expectedLanguage.rawValue)
+        let manual: Language = index == 1 ? .russian : .english
+        files.language = manual
+        files.chooseTrack(stream.id)
+        precondition(files.canProcessFile && files.history.isEmpty && files.language == manual)
+        let explicit = try files.parameters().0
+        precondition(explicit.tracks.first?.language == manual.rawValue && explicit.fallbackLanguage == nil)
+        files.language = .automatic
+        let automatic = try files.parameters().0
+        precondition(automatic.tracks.first?.language == "auto"
+                     && automatic.fallbackLanguage == expectedLanguage.rawValue)
+        files.language = expectedLanguage
         files.start()
         while files.running && Date() < until { wait(0.05) }
         precondition(files.reviewable && files.error.isEmpty, files.error)
@@ -695,6 +725,8 @@ private final class PendingAudioInput: StudioInput {
     status.phase = .ready
     precondition(!status.holdsInstallation)
     let check = workspace.jobs[.file]!
+    precondition(check.language == .automatic && check.languageOptions == Language.allCases)
+    precondition(workspace.jobs[.text]?.languageOptions == Language.explicit)
     check.saving = true
     check.stateChanged()
     precondition(status.holdsInstallation)
@@ -706,34 +738,38 @@ private final class PendingAudioInput: StudioInput {
     let small = StudioView.minimum
     try render(view, theme + "-studio", ideal.width, ideal.height)
     let job = workspace.jobs[.record]!
+    precondition(job.lanes.allSatisfy { $0.language == .automatic })
     let app = OutputProcess(id: 99, pid: 1234, name: "Player")
     job.processes = [app]
     job.lanes[1].source = .application(app)
-    job.tracks = [.init(name: "Микрофон", language: "ru"), .init(name: "Player", language: "en")]
+    job.tracks = [.init(name: tr("Микрофон", "Microphone"), language: "auto"),
+                  .init(name: "Player", language: "auto")]
     job.levels = (0..<80).map { i in
       let x = Double(i)
       let amplitude: Double = sin(x * 0.31) * sin(x * 0.81)
       return Int(8.0 + abs(amplitude * 90))
     }
     job.snapshot.durationMs = 83100
-    job.snapshot.meters = [.init(level: 57, active: true), .init(level: 83, active: true)]
+    job.snapshot.meters = [.init(level: 57, active: true, language: "ru"),
+                           .init(level: 83, active: true, language: "en")]
     job.snapshot.recent = [
       .init(track: 0, start: 72200, end: 75010, original: "Когда начнём запись?",
-            translated: "When do we start recording?"),
+            translated: "When do we start recording?", language: "ru"),
       .init(track: 1, start: 77000, end: 79010, original: "Let's start after the break.",
-            translated: "Давай начнём после перерыва."),
+            translated: "Давай начнём после перерыва.", language: "en"),
     ]
     job.snapshot.count = job.snapshot.recent.count
     job.running = true
     job.stateChanged()
-    precondition(status.streamStatus?.contains("Идёт запись") == true)
+    precondition(status.streamStatus?.contains(tr("Идёт запись", "Recording")) == true)
     try render(WelcomeView(status: status, settings: workspace.settings), theme + "-busy", WelcomeView.width)
     try render(view, theme + "-studio-record", ideal.width, ideal.height)
     try render(StudioCaptions(job: job), theme + "-captions", 770, 146)
     job.lanes.append(.init(microphone: false, source: .application(
       .init(id: 100, pid: 4321, name: "Long audio application name for testing layout")), language: .english))
     job.snapshot.meters.append(.init(level: 45, active: true))
-    job.error = "Источник больше недоступен. Включи в нём звук и обнови список."
+    job.error = tr("Источник больше недоступен. Включи в нём звук и обнови список.",
+                   "The source is unavailable. Play audio in the app and refresh the list.")
     try render(view, theme + "-studio-small", small.width, small.height)
     job.running = false
     job.stateChanged()
@@ -774,14 +810,16 @@ private final class PendingAudioInput: StudioInput {
     precondition(job.atPlayhead(job.history[1]) && !job.atPlayhead(overlapping))
     job.history = [
       .init(track: 0, start: 2000, end: 7100, original: "Проверим оба микрофона.",
-            translated: "Let's check both microphones."),
+            translated: "Let's check both microphones.", language: "ru"),
       .init(track: 1, start: 11_200, end: 16_000, original: "I can hear you clearly.",
-            translated: "Я тебя хорошо слышу."),
-      .init(track: 0, start: 20_800, end: 26_100, original: "Сначала запишем вступление.",
-            translated: "Let's record the introduction first."),
-      .init(track: 1, start: 30_000, end: 35_400, original: "I'll send you the script.",
-            translated: "Я пришлю тебе сценарий."),
+            translated: "Я тебя хорошо слышу.", language: "en"),
+      .init(track: 0, start: 20_800, end: 26_100, original: "Let's record the introduction first.",
+            translated: "Сначала запишем вступление.", language: "en"),
+      .init(track: 1, start: 30_000, end: 35_400, original: "Я пришлю тебе сценарий.",
+            translated: "I'll send you the script.", language: "ru"),
     ]
+    // Both speakers switched languages on their original tracks.
+    precondition(job.history.map(job.sourceLanguage(for:)) == [.russian, .english, .english, .russian])
     job.snapshot.count = job.history.count
     job.snapshot.durationMs = 37_000
     job.waveform = sampleWaveform()
@@ -801,13 +839,28 @@ private final class PendingAudioInput: StudioInput {
     precondition(!job.reviewable && job.positionMs == 0 && job.solo == -1)
     for page in [StudioPage.live, .file, .text, .dictation] {
       workspace.page = page
+      if page == .file {
+        check.selectAudio(URL(fileURLWithPath: "Interview.srt"))
+        precondition(check.languageOptions == Language.explicit && check.language != .automatic)
+        check.language = .english
+        try render(view, theme + "-studio-subtitles", small.width, small.height)
+        check.suspend()
+        precondition(check.language == .automatic)
+      }
       if page == .file, let media = ProcessInfo.processInfo.environment["DICKTATOR_TEST_MEDIA"] {
         let file = workspace.jobs[.file]!
         file.selectAudio(URL(fileURLWithPath: media))
         let deadline = Date().addingTimeInterval(5)
         while file.probing && Date() < deadline { wait(0.02) }
         precondition(file.mediaTracks.count == 2)
+        file.language = .english
+        file.chooseTrack(file.mediaTracks[0].id)
+        precondition(file.language == .english)
+        file.language = .automatic
         file.chooseTrack(file.mediaTracks[1].id)
+        let selected = try file.parameters().0
+        let fallback = file.mediaTracks[1].language ?? InterfaceLanguage.current.rawValue
+        precondition(file.language == .automatic && selected.fallbackLanguage == fallback)
         try render(view, theme + "-studio-streams", small.width, small.height)
         file.suspend()
       }
@@ -930,7 +983,7 @@ private final class PendingAudioInput: StudioInput {
     var target: Int?
     let binding = Binding<Int?>(get: { target }, set: { target = $0 })
     let content = VStack(spacing: 0) {
-      TextField("Поиск", text: .constant("")).frame(height: 36)
+      TextField(tr("Поиск", "Search"), text: .constant("")).frame(height: 36)
       StudioTimeline(job: job, target: binding, expanded: true)
     }.frame(width: 580, height: 86)
     let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 86),
@@ -1070,6 +1123,7 @@ private final class PendingAudioInput: StudioInput {
     precondition(PulseArt.menu.isTemplate && PulseArt.menu.size == NSSize(width: 18, height: 18))
     precondition(Set(PulseArt.menu.representations.map(\.pixelsWide)).isSuperset(of: [18, 36]))
     precondition(PulseArt.icon.representations.contains { $0.pixelsWide == 1024 })
+    print("Interface language", InterfaceLanguage.current.rawValue)
     checkDrafts()
     if composited {
       checkScrubber()
@@ -1087,7 +1141,7 @@ private final class PendingAudioInput: StudioInput {
       try contrast(name == "light" ? .light : .dark, name)
       func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
       let t = now()
-      overlay.begin("ru")
+      overlay.begin(Language.automatic.shortName)
       guard let panel = a.windows.compactMap({ $0 as? NSPanel }).first(where: { $0.isVisible }),
         let host = panel.contentView
       else { fatalError("Missing overlay") }
@@ -1099,11 +1153,17 @@ private final class PendingAudioInput: StudioInput {
         precondition(panel.isVisible && host.bounds.width > 0 && host.bounds.height >= 48)
         try capture(host, name + "-" + state)
       }
+      // Pixel alignment can add a point on odd-sized visible frames.
+      precondition((212...213).contains(host.bounds.width) && (50...51).contains(host.bounds.height))
       try check("compact")
-      overlay.begin("en")
       overlay.processing()
       try check("compact-processing")
-      overlay.begin("ru")
+      overlay.begin(Language.automatic.shortName)
+      overlay.draft("OK.", language: .english)
+      try check("detected-en")
+      overlay.draft("OK.", language: .russian)
+      try check("detected-ru")
+      overlay.begin(Language.russian.shortName)
       for n: Float in [0.63, 0.83, 0.97] { overlay.volume(n) }
       overlay.draft("Давай перенесём встречу на завтра и обсудим новую версию приложения.")
       try check("listening")
@@ -1152,11 +1212,12 @@ private final class PendingAudioInput: StudioInput {
       settings.shortcut = .commandShift
       try render(view, name + "-manual-settings", width)
       status.inputs = [Microphone(
-        uid: "long", name: "Внешний USB-микрофон с очень длинным названием для проверки", id: 0)]
+        uid: "long", name: tr("Внешний USB-микрофон с очень длинным названием для проверки",
+                              "External USB microphone with a long device name for layout testing"), id: 0)]
       settings.device = "long"
       try render(view, name + "-long-device", width)
       status.inputs = []
-      settings.language = .russian
+      settings.language = .automatic
       settings.automaticInsertion = true
       settings.device = ""
       settings.shortcut = .rightOption
@@ -1168,6 +1229,11 @@ private final class PendingAudioInput: StudioInput {
           .frame(width: 32, height: 24).background(Color(nsColor: .windowBackgroundColor)),
         name + "-template", 32, 24)
       status.phase = .listening
+      try render(
+        PulseMenuHeader(status: status, activity:
+          tr("Слушаю · Файлы · Распознаю…", "Listening · Files · Transcribing…"))
+          .background(Color(nsColor: .windowBackgroundColor)),
+        name + "-header-busy", 270, 54)
       precondition(status.phase.busy && !status.canFinish)
       let held = try render(view, name + "-held", width)
       let focused = try render(

@@ -13,6 +13,10 @@ private final class Fixture: DictationAudio, DictationDisplay {
   var unloads = 0
   var allowed = true
   var sessions = [(UUID, (Event) -> Void)]()
+  var speechLanguages: [Language] = []
+  var displayedLanguages: [String] = []
+  var draftLanguages: [Language?] = []
+  var displayedErrors: [PulseStatus] = []
   var stops = [(UUID, Bool)]()
   var status = [PulseStatus]()
   var manualText = [String]()
@@ -35,21 +39,26 @@ private final class Fixture: DictationAudio, DictationDisplay {
   }
   func unload() { unloads += 1 }
   func start(_ id: UUID, device: String, language: Language, event: @escaping (Event) -> Void) {
+    speechLanguages.append(language)
     sessions.append((id, event))
   }
   func stop(_ id: UUID, cancel: Bool) { stops.append((id, cancel)) }
   func shutdown() {}
-  func begin(_ code: String) { visible = true }
+  func begin(_ code: String) {
+    displayedLanguages.append(code)
+    visible = true
+  }
   func processing() {}
   func volume(_ value: Float) {}
-  func draft(_ text: String) {}
+  func draft(_ text: String, language: Language?) { draftLanguages.append(language) }
   func manual(
     _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void
   ) {
     manualText.append(text)
     lastDismiss = dismiss
   }
-  func microphoneError() {}
+  func microphoneError() { displayedErrors.append(.microphoneError) }
+  func modelError() { displayedErrors.append(.modelError) }
   func noSpeech() {}
   func hide(immediate: Bool) { visible = false }
   func release(_ controller: DictationController, after duration: TimeInterval = 1.0) {
@@ -60,6 +69,37 @@ private final class Fixture: DictationAudio, DictationDisplay {
 }
 
 final class DictationTests: XCTestCase {
+  func testAutomaticDictationKeepsThePreferenceWhenDraftLanguageChanges() throws {
+    let name = "DickTator.test." + UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let f = Fixture()
+    f.settings = SettingsStore(prefs)
+    f.settings.automaticInsertion = false
+    let c = f.makeController()
+    defer { c.shutdown() }
+    XCTAssertEqual(f.settings.language, .automatic)
+    XCTAssertTrue(c.handle(.start))
+    let send = try XCTUnwrap(f.sessions.first?.1)
+    send(.draft("Hello", language: .english))
+    send(.draft("Привет", language: .russian))
+    XCTAssertEqual(f.draftLanguages, [.english, .russian])
+    XCTAssertEqual(f.settings.language, .automatic)
+    XCTAssertTrue(c.handle(.cancel))
+    send(.draft("Late", language: .english))
+    XCTAssertEqual(f.draftLanguages.count, 2)
+    for language in [Language.russian, .english] {
+      f.settings.language = language
+      XCTAssertEqual(SettingsStore(prefs).language, language)
+      XCTAssertTrue(c.handle(.start))
+      XCTAssertTrue(c.handle(.cancel))
+    }
+    XCTAssertEqual(f.speechLanguages, [.automatic, .russian, .english])
+    XCTAssertEqual(f.displayedLanguages, [tr("Авто", "Auto"), "RU", "EN"])
+    f.settings.language = .automatic
+    XCTAssertEqual(SettingsStore(prefs).language, .automatic)
+  }
+
   func testManualModeNeverProbesFocusAndRemembersTheChoice() throws {
     let name = "DickTator.test." + UUID().uuidString
     let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -231,6 +271,7 @@ final class DictationTests: XCTestCase {
     let stale = try XCTUnwrap(f.sessions.first?.1)
     stale(.failed)
     XCTAssertEqual(f.status.last, .microphoneError)
+    XCTAssertEqual(f.displayedErrors, [.microphoneError])
     XCTAssertFalse(c.handle(.finish))
     f.seconds += 0.3
     XCTAssertTrue(c.handle(.start))
@@ -238,6 +279,35 @@ final class DictationTests: XCTestCase {
     XCTAssertEqual(f.sessions.count, 2)
     XCTAssertEqual(f.status.last, .listening)
     XCTAssertTrue(c.handle(.cancel))
+  }
+
+  func testDetectorErrorAllowsManualRetryWithoutReportingAMicrophoneFailure() throws {
+    let name = "DickTator.test." + UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let f = Fixture()
+    f.settings = SettingsStore(prefs)
+    f.settings.automaticInsertion = false
+    let c = f.makeController()
+    defer { c.shutdown() }
+    XCTAssertTrue(c.handle(.start))
+    let stale = try XCTUnwrap(f.sessions.first?.1)
+    stale(.modelError)
+    stale(.started)
+    stale(.failed)
+    XCTAssertEqual(f.status.last, .modelError)
+    XCTAssertEqual(f.displayedErrors, [.modelError])
+    XCTAssertEqual(f.stops.map(\.1), [true])
+    XCTAssertFalse(c.handle(.finish))
+    XCTAssertTrue(c.loaded)
+    f.settings.language = .english
+    f.release(c)
+    stale(.modelError)
+    XCTAssertEqual(f.speechLanguages, [.automatic, .english])
+    XCTAssertEqual(f.status.last, .processing)
+    f.sessions.last?.1(.final("Hello"))
+    XCTAssertEqual(f.manualText, ["Hello"])
+    XCTAssertEqual(f.focusChecks, 0)
   }
 
   func testModelFailureStillPreventsRecording() {

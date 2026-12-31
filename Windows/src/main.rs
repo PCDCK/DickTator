@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[macro_use]
+mod interface;
 #[cfg(windows)]
 mod desktop;
 mod recognition;

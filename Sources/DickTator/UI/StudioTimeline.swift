@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import SwiftUI
 
 extension PulsePalette {
@@ -116,18 +117,23 @@ struct StudioTimeline: View {
         return .handled
       }
       .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Позиция воспроизведения")
-      .accessibilityValue("\(StudioSnapshot.timestamp(time)) из \(StudioSnapshot.timestamp(duration))")
-      .accessibilityHint("Стрелки перемещают на секунду. Пробел включает или останавливает звук.")
+      .accessibilityLabel(tr("Позиция воспроизведения", "Playback position"))
+      .accessibilityValue(StudioSnapshot.timestamp(time) + tr(" из ", " of ")
+                          + StudioSnapshot.timestamp(duration))
+      .accessibilityHint(tr("Стрелки перемещают на секунду. Пробел включает или останавливает звук.",
+                            "Use the arrow keys to move one second. Press Space to play or pause."))
       .accessibilityAdjustableAction { adjust($0 == .increment ? 1000 : -1000) }
       .onDisappear { target = nil }
     }
   }
 
   private func label(_ index: Int) -> some View {
-    let title = job.tracks.indices.contains(index) ? job.tracks[index].name : "Дорожка \(index + 1)"
+    let title = job.tracks.indices.contains(index)
+      ? job.tracks[index].name : tr("Дорожка \(index + 1)", "Track \(index + 1)")
     let selected = job.solo == index
     let audible = selected || job.solo < 0
+    let action = selected ? tr("Включить все дорожки", "Play all tracks")
+                          : tr("Слушать только «\(title)»", "Play only “\(title)”")
     return Button { job.isolate(selected ? -1 : index) } label: {
       HStack(spacing: 6) {
         if selected {
@@ -135,7 +141,7 @@ struct StudioTimeline: View {
         } else {
           Circle().fill(audible ? p.track(index) : p.secondary).frame(width: 7, height: 7)
         }
-        Text(title == "Системный микрофон" ? "Микрофон" : title)
+        Text(title == tr("Системный микрофон", "System microphone") ? tr("Микрофон", "Microphone") : title)
           .font(.system(size: 12, weight: .medium))
           .lineLimit(1).truncationMode(.tail)
       }
@@ -145,8 +151,7 @@ struct StudioTimeline: View {
     }
     .buttonStyle(StudioPress())
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .help(selected ? "Включить все дорожки" : "Слушать только «\(title)»")
-    .accessibilityLabel(selected ? "Включить все дорожки" : "Слушать только «\(title)»")
+    .help(action).accessibilityLabel(action)
     .disabled(job.wavProgress != nil)
   }
 

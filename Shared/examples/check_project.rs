@@ -93,6 +93,7 @@ fn main() {
         tracks: vec![track("Микрофон", "ru"), track("Player", "en")],
         input: None,
         audio_track: None,
+        fallback_language: None,
         initial_gain: vec![],
         output: Some(out.clone()),
     };

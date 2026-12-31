@@ -1,4 +1,5 @@
 import CTinyASR
+import Core
 import Foundation
 
 enum StudioPage: String, CaseIterable {
@@ -7,11 +8,11 @@ enum StudioPage: String, CaseIterable {
   var streams: Bool { self == .record || self == .live }
   var title: String {
     switch self {
-    case .record: return "Запись"
-    case .live: return "Субтитры"
-    case .file: return "Файлы"
-    case .text: return "Перевод"
-    case .dictation: return "Диктовка"
+    case .record: return tr("Запись", "Record")
+    case .live: return tr("Субтитры", "Captions")
+    case .file: return tr("Файлы", "Files")
+    case .text: return tr("Перевод", "Translate")
+    case .dictation: return tr("Диктовка", "Dictation")
     }
   }
   var symbol: String {
@@ -27,7 +28,7 @@ enum StudioPage: String, CaseIterable {
 
 struct StudioError: LocalizedError {
   let errorDescription: String?
-  init(_ reason: String) { errorDescription = reason }
+  init(_ reason: String) { errorDescription = studioMessage(reason) }
 }
 
 struct StudioTrack: Codable, Equatable {
@@ -39,6 +40,20 @@ struct StudioMediaTrack: Decodable, Identifiable, Equatable, Sendable {
   let id: UInt32
   let label: String
   let language: String?
+
+  // Only the media probe generates these labels. Never apply substitutions
+  // to a recording's saved track names, device names or app titles.
+  var displayLabel: String {
+    guard InterfaceLanguage.current == .english, label.hasPrefix("Дорожка ") else { return label }
+    return label.components(separatedBy: " · ").map { part in
+      if part == "моно" { return "mono" }
+      if part == "стерео" { return "stereo" }
+      if part.hasPrefix("Дорожка ") { return "Track " + part.dropFirst("Дорожка ".count) }
+      if part.hasSuffix(" кан.") { return part.dropLast(" кан.".count) + " ch" }
+      if part.hasSuffix(" Гц") { return part.dropLast(" Гц".count) + " Hz" }
+      return part
+    }.joined(separator: " · ")
+  }
 }
 
 struct StudioConfig: Encodable {
@@ -50,6 +65,7 @@ struct StudioConfig: Encodable {
   var audioTrack: UInt32?
   var initialGain: [UInt16] = []
   var text = ""
+  var fallbackLanguage: String?
 }
 
 struct StudioSnapshot: Decodable, Equatable {
@@ -63,10 +79,12 @@ struct StudioSnapshot: Decodable, Equatable {
     var active = false
     var draft = ""
     var translated = ""
+    var language: String?
   }
   struct Cue: Decodable, Equatable {
     let track, start, end: Int
     let original, translated: String
+    var language: String?
   }
   var loading = false
   var paused = false
@@ -219,7 +237,8 @@ final class StudioSession: @unchecked Sendable {
     guard ms >= 0, let index = Int32(exactly: track),
       let reader = studio_player_new(handle, UInt64(ms), index, &error) else {
       let message = Self.take(error)
-      throw StudioError(message.isEmpty ? "Не удалось открыть запись." : message)
+      throw StudioError(message.isEmpty
+        ? tr("Не удалось открыть запись.", "Couldn’t open the recording.") : message)
     }
     return StudioPlayer(reader)
   }
@@ -266,7 +285,9 @@ final class StudioPlayer {
   func read(into samples: inout [Float]) throws -> Int {
     let count = samples.count
     let frames = studio_player_read(handle, &samples, count)
-    guard frames >= 0 else { throw StudioError("Не удалось прочитать запись.") }
+    guard frames >= 0 else {
+      throw StudioError(tr("Не удалось прочитать запись.", "Couldn’t read the recording."))
+    }
     return Int(frames)
   }
 }

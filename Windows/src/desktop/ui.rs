@@ -1,5 +1,6 @@
 //! Modeless system dialogs. The window procedures only paint or queue actions.
 //! Application state stays in the message loop, outside reentrant Win32 calls.
+use crate::interface::tr;
 mod studio;
 use super::{
     audio,
@@ -9,7 +10,7 @@ use super::{
     transcript::{self, Transcript},
     wide,
 };
-use crate::recognition::{LANGUAGES, suffix};
+use crate::recognition::{AUTO_INDEX, speech_index, speech_label, suffix};
 use std::{
     cell::{Cell, OnceCell},
     ptr::null_mut,
@@ -52,23 +53,41 @@ pub const DISMISS: i32 = 206;
 pub const SHOW: i32 = 301;
 pub const HIDE: i32 = 306;
 const EXIT_COMMAND: usize = 0x1d00;
+const DROP_BACKGROUND: usize = 0x51b4;
+
+// Keep just the decorative pixels for a quick trip to the tray. Stop motion
+// and drop timeline data immediately, including when Explorer is unavailable.
+fn on_hide(window: HWND) {
+    paint::suspend();
+    if super::concealed() || unsafe { SetTimer(window, DROP_BACKGROUND, 8_000, None) } == 0 {
+        paint::release();
+    }
+}
 pub const RUSSIAN: i32 = 302;
 pub const ENGLISH: i32 = 303;
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     unsafe {
         match msg {
+            WM_TIMER if w == DROP_BACKGROUND => {
+                KillTimer(hwnd, DROP_BACKGROUND);
+                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                    paint::release();
+                }
+                1
+            }
             WM_SHOWWINDOW if w != 0 => {
+                KillTimer(hwnd, DROP_BACKGROUND);
                 PostMessageW(hwnd, super::discovery::REQUEST, 0, 0);
                 0
             }
             WM_SHOWWINDOW => {
-                paint::release();
+                on_hide(hwnd);
                 0
             }
             WM_SIZE if w as u32 == SIZE_MINIMIZED => {
                 MINIMIZED.set(true);
-                paint::release();
+                on_hide(hwnd);
                 0
             }
             WM_NOTIFY if l != 0 && (*(l as *const NMHDR)).code == TTN_GETDISPINFOW => {
@@ -101,6 +120,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 // Taskbar fallback and system-wide "minimize all" can
                 // restore an iconic window without WM_SHOWWINDOW.
                 if MINIMIZED.replace(false) {
+                    KillTimer(hwnd, DROP_BACKGROUND);
                     PostMessageW(hwnd, super::discovery::REQUEST, 0, 0);
                 }
                 0
@@ -284,7 +304,7 @@ fn add_tooltip(window: HWND, tips: HWND, control: HWND) {
             && matches!(id, 108 | 110 | 111 | OPEN_COMPACT | OPEN_STUDIO | FOLDER |
                 PAUSE | REFRESH | INPUT..=SECOND_APP | REMOVE..=LAST_REMOVE | TRANSLATE | FLOAT |
                 GAIN..=LAST_MUTE | COPY_ORIGINAL | COPY_TRANSLATED | CLEAR_RESULT | CHOOSE | EXPAND |
-                AUTO_LANGUAGE | SWAP | REPLAY | AUDIO_STREAM | SOLO | FIRST_WAVE..=LAST_WAVE)
+                SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | AUTO_LANGUAGE | SWAP | REPLAY | AUDIO_STREAM | SOLO | FIRST_WAVE..=LAST_WAVE)
         {
             let tool = TTTOOLINFOW {
                 cbSize: size_of::<TTTOOLINFOW>() as _,
@@ -302,20 +322,48 @@ fn add_tooltip(window: HWND, tips: HWND, control: HWND) {
 fn describe(control: HWND, info: &mut NMTTDISPINFOW) {
     let id = unsafe { GetDlgCtrlID(control) };
     let hint = match id {
-        111 => "При выключенной вставке фразу можно скопировать с баннера за 30 секунд",
-        OPEN_COMPACT => "К компактной диктовке. Запись продолжится",
-        OPEN_STUDIO => "Запись, субтитры, файлы и перевод",
-        REFRESH => "Обновить микрофоны и приложения",
-        REMOVE if layout::get().screen.lanes[0] => "Отключить микрофон",
-        REMOVE => "Включить микрофон",
-        TRANSLATE => "Переводить между русским и английским на компьютере",
-        FLOAT => "Показать субтитры поверх других окон",
-        GAIN..=LAST_GAIN => "Громкость дорожки",
-        COPY_ORIGINAL => "Скопировать исходный текст",
-        COPY_TRANSLATED => "Скопировать перевод",
-        CHOOSE => "Выбери или перетащи аудио, видео, SRT, VTT или проект .dicktator",
-        AUTO_LANGUAGE => "Определять направление перевода по введённому тексту",
-        SWAP => "Поменять языки местами",
+        111 => tr(
+            "При выключенной вставке фразу можно скопировать с баннера за 30 секунд",
+            "When automatic insertion is off, you have 30 seconds to copy the text from the panel",
+        ),
+        OPEN_COMPACT => tr(
+            "К компактной диктовке. Запись продолжится",
+            "Return to dictation and keep recording",
+        ),
+        OPEN_STUDIO => tr(
+            "Запись, субтитры, файлы и перевод",
+            "Recording, live captions, files and translation",
+        ),
+        REFRESH => tr(
+            "Обновить микрофоны и приложения",
+            "Refresh microphones and apps",
+        ),
+        REMOVE if layout::get().screen.lanes[0] => tr("Отключить микрофон", "Turn off microphone"),
+        REMOVE => tr("Включить микрофон", "Turn on microphone"),
+        TRANSLATE => tr(
+            "Переводить между русским и английским на компьютере",
+            "Translate between Russian and English on this computer",
+        ),
+        FLOAT => tr(
+            "Показать субтитры поверх других окон",
+            "Show live captions above other windows",
+        ),
+        GAIN..=LAST_GAIN => tr("Громкость дорожки", "Track gain"),
+        COPY_ORIGINAL => tr("Скопировать исходный текст", "Copy original"),
+        COPY_TRANSLATED => tr("Скопировать перевод", "Copy translation"),
+        CHOOSE => tr(
+            "Выбери или перетащи аудио, видео, SRT, VTT или проект .dicktator",
+            "Choose or drop audio, video, SRT, VTT or a .dicktator project",
+        ),
+        SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO => tr(
+            "Определять русский и английский по речи, в том числе при смене языка",
+            "Detect Russian and English from speech, including language changes",
+        ),
+        AUTO_LANGUAGE => tr(
+            "Определять направление перевода по введённому тексту",
+            "Detect translation direction from the input text",
+        ),
+        SWAP => tr("Поменять языки местами", "Swap languages"),
         _ => {
             unsafe {
                 GetWindowTextW(control, info.szText.as_mut_ptr(), info.szText.len() as _);
@@ -482,7 +530,7 @@ impl Ui {
                     system_menu,
                     MF_STRING,
                     EXIT_COMMAND,
-                    w!("Завершить DickTator"),
+                    ui_wide!("Завершить DickTator", "Quit DickTator"),
                 );
             }
             DragAcceptFiles(main, 1);
@@ -498,28 +546,45 @@ impl Ui {
             // Keep the dialog templates ASCII. Windows resource compilers
             // disagree on the source code page when cross-compiling.
             for (id, text) in [
-                (103, "На устройстве"),
-                (104, "Подготовка модели…"),
-                (107, "Клавиша диктовки"),
-                (109, "Микрофон"),
-                (111, "Вставлять автоматически"),
-                (112, "Запускать при входе в Windows"),
-                (113, "Проверка диктовки"),
-                (116, "Доступ к микрофону"),
-                (OPEN_STUDIO, "Открыть студию"),
-                (OPEN_COMPACT, "Компактный вид"),
-                (118, "Очистить"),
-                (119, "Диктовка и субтитры держат звук только в памяти."),
-                (120, "«Запись» сохраняет WAV и текст в выбранную папку."),
-                (1, "Готово"),
-                (205, "Скопировать"),
-                (206, "Закрыть"),
-                (RECORD, "Запись"),
-                (LIVE, "Субтитры"),
-                (FILE, "Файлы"),
-                (TEXT, "Перевод"),
-                (DICTATION, "Диктовка"),
-                (TITLE, "Диктовка"),
+                (103, tr("На устройстве", "On device")),
+                (104, tr("Подготовка модели…", "Loading model…")),
+                (SPEECH_LABEL, tr("Речь", "Speech")),
+                (SPEECH_AUTO, speech_label(AUTO_INDEX)),
+                (107, tr("Клавиша диктовки", "Dictation key")),
+                (109, tr("Микрофон", "Microphone")),
+                (111, tr("Вставлять автоматически", "Insert automatically")),
+                (
+                    112,
+                    tr("Запускать при входе в Windows", "Launch at sign-in"),
+                ),
+                (113, tr("Проверка диктовки", "Test dictation")),
+                (116, tr("Доступ к микрофону", "Microphone access")),
+                (OPEN_STUDIO, tr("Открыть студию", "Open Studio")),
+                (OPEN_COMPACT, tr("Компактный вид", "Compact view")),
+                (118, tr("Очистить", "Clear")),
+                (
+                    119,
+                    tr(
+                        "Диктовка и субтитры держат звук только в памяти.",
+                        "Dictation and live captions keep audio in memory only.",
+                    ),
+                ),
+                (
+                    120,
+                    tr(
+                        "«Запись» сохраняет WAV и текст в выбранную папку.",
+                        "Recording saves WAV files and text in the selected folder.",
+                    ),
+                ),
+                (1, tr("Готово", "Done")),
+                (205, tr("Скопировать", "Copy")),
+                (206, tr("Закрыть", "Close")),
+                (RECORD, tr("Запись", "Recording")),
+                (LIVE, tr("Субтитры", "Captions")),
+                (FILE, tr("Файлы", "Files")),
+                (TEXT, tr("Перевод", "Translation")),
+                (DICTATION, tr("Диктовка", "Dictation")),
+                (TITLE, tr("Диктовка", "Dictation")),
             ] {
                 label(
                     if id == COPY || id == DISMISS {
@@ -641,7 +706,7 @@ impl Ui {
             0,
             audio::Device {
                 id: String::new(),
-                name: "По умолчанию в Windows".into(),
+                name: tr("По умолчанию в Windows", "Windows default").into(),
             },
         );
         let index = inputs
@@ -651,9 +716,9 @@ impl Ui {
                 inputs.push(audio::Device {
                     id: selected.into(),
                     name: if loading {
-                        "Проверяю микрофон…"
+                        tr("Проверяю микрофон…", "Checking microphone…")
                     } else {
-                        "Микрофон отключён"
+                        tr("Микрофон отключён", "Microphone disconnected")
                     }
                     .into(),
                 });
@@ -694,6 +759,7 @@ impl Ui {
     }
 
     pub fn settings(&self, prefs: &Settings) {
+        self.check(SPEECH_AUTO, prefs.language == AUTO_INDEX);
         self.check(RUSSIAN, prefs.language == 0);
         self.check(ENGLISH, prefs.language == 1);
         self.select(KEY, prefs.key);
@@ -710,15 +776,31 @@ impl Ui {
             self.main,
             114,
             &if streaming {
-                "Для диктовки останови запись или субтитры.".into()
+                tr(
+                    "Для диктовки останови запись или субтитры.",
+                    "Stop recording or live captions to dictate.",
+                )
+                .into()
             } else {
-                format!("Удерживай {key}   ·   Esc — отмена")
+                ui_format!(
+                    "Удерживай {key}   ·   Esc — отмена",
+                    "Hold {key}   ·   Esc to cancel"
+                )
             },
         );
     }
 
     pub fn busy(&self, busy: bool) {
-        for id in [RUSSIAN, ENGLISH, KEY, MIC, AUTO, STARTUP, PRIVACY] {
+        for id in [
+            SPEECH_AUTO,
+            RUSSIAN,
+            ENGLISH,
+            KEY,
+            MIC,
+            AUTO,
+            STARTUP,
+            PRIVACY,
+        ] {
             self.enable(id, !busy);
         }
         if busy {
@@ -884,7 +966,10 @@ impl Ui {
             return false;
         };
         let Some(added) = studio::install(main, group) else {
-            self.status("Не удалось открыть студию", paint::Indicator::Attention);
+            self.status(
+                tr("Не удалось открыть студию", "Unable to open Studio"),
+                paint::Indicator::Attention,
+            );
             return false;
         };
         let dpi = layout::dpi(main);
@@ -907,7 +992,10 @@ impl Ui {
                         QUERY,
                         EM_SETCUEBANNER,
                         1,
-                        w!("Найти в тексте и переводе") as isize,
+                        ui_wide!(
+                            "Найти в тексте и переводе",
+                            "Find in transcript and translation"
+                        ) as isize,
                     );
                 }
                 Import => {
@@ -978,13 +1066,13 @@ impl Ui {
                 panel,
                 503,
                 if paused {
-                    "Продолжить"
+                    tr("Продолжить", "Resume")
                 } else {
-                    "Пауза"
+                    tr("Пауза", "Pause")
                 },
             );
-            label(panel, 504, "Стоп");
-            label(panel, 505, "Закрыть");
+            label(panel, 504, tr("Стоп", "Stop"));
+            label(panel, 505, tr("Закрыть", "Close"));
             paint::panel::show(panel, true, !translated.is_empty());
         }
     }
@@ -1024,8 +1112,12 @@ impl Ui {
         self.heading(title, indicator);
         label(self.overlay, 204, suffix(detail, 225));
         paint::panel::reset();
-        label(self.overlay, 203, &LANGUAGES[lang].to_uppercase());
+        label(self.overlay, 203, speech_label(lang));
         paint::panel::show(self.overlay, false, copy);
+    }
+
+    pub fn speech_badge(&self, code: &str) {
+        label(self.overlay, 203, speech_label(speech_index(Some(code))));
     }
 
     pub fn hide_overlay(&self) {
@@ -1073,7 +1165,12 @@ impl Ui {
             if menu.is_null() {
                 return None;
             }
-            AppendMenuW(menu, MF_DISABLED, 0, w!("Уровень записи"));
+            AppendMenuW(
+                menu,
+                MF_DISABLED,
+                0,
+                ui_wide!("Уровень записи", "Recording level"),
+            );
             for value in VALUES {
                 let flags = if value == current {
                     MF_CHECKED
@@ -1108,30 +1205,50 @@ impl Ui {
                 menu,
                 MF_STRING,
                 OPEN_COMPACT as usize,
-                w!("Открыть диктовку"),
+                ui_wide!("Открыть диктовку", "Open dictation"),
             );
-            AppendMenuW(menu, MF_STRING, OPEN_STUDIO as usize, w!("Открыть студию"));
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                OPEN_STUDIO as usize,
+                ui_wide!("Открыть студию", "Open Studio"),
+            );
             if active {
                 if stream {
                     let title = if paused {
-                        w!("Продолжить")
+                        ui_wide!("Продолжить", "Resume")
                     } else {
-                        w!("Пауза")
+                        ui_wide!("Пауза", "Pause")
                     };
                     AppendMenuW(menu, MF_STRING, TRAY_PAUSE as usize, title);
                 }
-                AppendMenuW(menu, MF_STRING, TRAY_STOP as usize, w!("Остановить"));
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    TRAY_STOP as usize,
+                    ui_wide!("Остановить", "Stop"),
+                );
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-            for (i, (id, name)) in [(RUSSIAN, "Русский"), (ENGLISH, "Английский")]
-                .iter()
-                .enumerate()
-            {
+            for (i, id, name) in [
+                (
+                    AUTO_INDEX,
+                    SPEECH_AUTO,
+                    tr("Авто · RU и EN", "Auto · RU and EN"),
+                ),
+                (0, RUSSIAN, tr("Русский", "Russian")),
+                (1, ENGLISH, tr("Английский", "English")),
+            ] {
                 let flags = if lang == i { MF_CHECKED } else { MF_STRING };
-                AppendMenuW(menu, flags, *id as usize, wide(name).as_ptr());
+                AppendMenuW(menu, flags, id as usize, wide(name).as_ptr());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-            AppendMenuW(menu, MF_STRING, QUIT as usize, w!("Завершить DickTator"));
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                QUIT as usize,
+                ui_wide!("Завершить DickTator", "Quit DickTator"),
+            );
             let mut point = POINT::default();
             GetCursorPos(&mut point);
             SetForegroundWindow(self.main);
@@ -1168,14 +1285,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resources_and_russian_labels_are_available_without_a_microphone() {
+    fn resources_and_localized_labels_are_available_without_a_microphone() {
         let ui = Ui::create().expect("both dialog resources");
         let mut label = [0u16; 64];
         unsafe {
             let count = GetDlgItemTextW(ui.main, 103, label.as_mut_ptr(), label.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&label[..count as usize]),
-                "На устройстве"
+                tr("На устройстве", "On device")
             );
             assert!(!GetDlgItem(ui.overlay, COPY).is_null());
             assert!(!icon(32).is_null());

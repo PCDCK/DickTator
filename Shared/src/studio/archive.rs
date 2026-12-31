@@ -12,7 +12,15 @@ use std::{
 };
 
 pub const NAME: &str = "session.dicktator";
-const VERSION: u32 = 1;
+// Only sessions with per-utterance languages need the new schema. An old
+// client will refuse these instead of translating the entire track backwards.
+fn version(tracks: &[Track]) -> u32 {
+    if tracks.iter().any(|t| t.language == super::AUTO) {
+        2
+    } else {
+        1
+    }
+}
 const INVALID: &str = "Не удалось открыть проект. Проверь формат файла DickTator.";
 const LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -61,7 +69,7 @@ pub(super) fn encode(
     recovery: bool,
 ) -> Result<String> {
     let data = Document {
-        version: VERSION,
+        version: version(tracks),
         audio: mode == Mode::Record,
         recovery,
         duration_ms,
@@ -90,7 +98,7 @@ fn read(path: &Path) -> Result<Document<Vec<Track>, Vec<Cue>>> {
     }
     let mut doc: Document<Vec<Track>, Vec<Cue>> =
         serde_json::from_slice(&data).map_err(|_| INVALID)?;
-    if doc.version != VERSION {
+    if doc.version != version(&doc.tracks) {
         return Err("Версия проекта не поддерживается. Проверь обновления DickTator.");
     }
     if doc.tracks.is_empty()
@@ -102,6 +110,7 @@ fn read(path: &Path) -> Result<Document<Vec<Track>, Vec<Cue>>> {
         || doc.duration_ms > i64::MAX as u64
         || doc.cues.iter().any(|cue| {
             cue.track >= doc.tracks.len()
+                || (doc.tracks[cue.track].language == super::AUTO) != cue.language.is_some()
                 || cue.start > cue.end
                 || cue.end > doc.duration_ms + 60_000
                 || cue.original.contains('\0')
@@ -198,6 +207,7 @@ mod tests {
                 language: "en".into(),
             }],
             vec![Cue {
+                language: None,
                 track: 0,
                 start: 5,
                 end: 35,
@@ -256,6 +266,139 @@ mod tests {
         assert!(project.waveform().unwrap().is_empty());
         assert!(project.playback(0, None).is_err());
         assert!(!project.snapshot().error.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_tracks_need_per_cue_language_only_for_auto() {
+        use crate::studio::SpokenLanguage::{English, Russian};
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let file = dir.join(NAME);
+        let (mut tracks, mut cues) = example();
+        let legacy = encode(Mode::Live, 100, &tracks, &cues, false).unwrap();
+        // Manual-only sessions remain readable by earlier releases.
+        let old: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(old["version"], 1);
+        assert!(old["cues"][0].get("language").is_none());
+        tracks.push(Track {
+            name: "Call".into(),
+            language: "auto".into(),
+        });
+        cues.extend([
+            Cue {
+                track: 1,
+                start: 40,
+                end: 60,
+                language: Some(Russian),
+                original: "Спасибо".into(),
+                translated: "Thanks".into(),
+            },
+            Cue {
+                track: 1,
+                start: 60,
+                end: 90,
+                language: Some(English),
+                original: "Sure".into(),
+                translated: "Конечно".into(),
+            },
+        ]);
+        save(&dir, NAME, Mode::Live, 100, &tracks, &cues, false).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["version"], 2);
+        assert!(data["cues"][0].get("language").is_none());
+        assert_eq!(data["cues"][1]["language"], "ru");
+        assert_eq!(data["cues"][2]["language"], "en");
+        let studio = Studio::open_project(&file).unwrap();
+        assert_eq!(studio.cues(), cues);
+        let copy = studio
+            .revise(
+                &[crate::studio::Correction {
+                    index: 1,
+                    original: "Спасибо!".into(),
+                    translated: "Thanks!".into(),
+                }],
+                Some(&dir),
+            )
+            .unwrap();
+        let edited = Studio::open_project(&copy.join(NAME)).unwrap().cues();
+        assert_eq!(edited[1].language, Some(Russian));
+        assert_eq!(edited[2].language, Some(English));
+        assert_eq!((edited[1].start, edited[1].end), (40, 60));
+        assert_eq!(edited[1].translated, "Thanks!");
+        assert_eq!(Studio::open_project(&file).unwrap().cues(), cues);
+
+        for (path, value) in [
+            ("/version", serde_json::json!(1)),
+            ("/cues/0/language", serde_json::json!("ru")),
+            ("/cues/1/language", serde_json::Value::Null),
+            ("/cues/2/language", serde_json::json!("auto")),
+            ("/cues/1/language", serde_json::json!("fr")),
+            ("/cues/2/track", serde_json::json!(0)),
+            ("/tracks/1/language", serde_json::json!("en")),
+        ] {
+            let mut invalid = data.clone();
+            if let Some(slot) = invalid.pointer_mut(path) {
+                *slot = value;
+            } else {
+                assert_eq!(path, "/cues/0/language");
+                invalid["cues"][0]["language"] = value;
+            }
+            fs::write(&file, invalid.to_string()).unwrap();
+            assert!(Studio::open_project(&file).is_err(), "{path}");
+        }
+        let mut missing = data;
+        missing["cues"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("language");
+        fs::write(&file, missing.to_string()).unwrap();
+        assert!(Studio::open_project(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_auto_source_can_export_two_complete_languages() {
+        use crate::studio::SpokenLanguage::{English, Russian};
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let (mut tracks, mut cues) = example();
+        tracks[0].language = "auto".into();
+        cues[0].language = Some(English);
+        cues.push(Cue {
+            track: 0,
+            start: 41,
+            end: 82,
+            language: Some(Russian),
+            original: "Спасибо".into(),
+            translated: "Thanks".into(),
+        });
+        for count in 0..=2 {
+            let out = create_folder(&dir).unwrap();
+            export::save(&out, Mode::Live, &tracks, &cues[..count], 100).unwrap();
+            assert_eq!(
+                Studio::open_project(&out.join(NAME)).unwrap().cues(),
+                &cues[..count]
+            );
+            for ext in ["txt", "srt", "vtt"] {
+                for (name, keep, omit) in [
+                    ("en", ["Hi", "Thanks"], ["Привет", "Спасибо"]),
+                    ("ru", ["Привет", "Спасибо"], ["Hi", "Thanks"]),
+                ] {
+                    let file = out.join(format!("{name}.{ext}"));
+                    if count == 2 {
+                        let text = fs::read_to_string(file).unwrap();
+                        assert!(keep.iter().all(|word| text.contains(word)));
+                        assert!(omit.iter().all(|word| !text.contains(word)));
+                    } else {
+                        assert!(!file.exists());
+                    }
+                }
+            }
+        }
+        // Incomplete translations must not produce misleading "complete" files.
+        cues[0].translated.clear();
+        export::save(&dir, Mode::Live, &tracks, &cues, 100).unwrap();
+        assert!(!dir.join("ru.vtt").exists() && !dir.join("en.txt").exists());
+        assert!(dir.join("transcript.srt").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

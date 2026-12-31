@@ -21,6 +21,7 @@ pub use audio::stereo::StereoSpeech;
 pub use audio::{MediaTrack, audio_tracks};
 pub use export::AudioExport;
 pub use models::SpeechModel;
+pub(crate) use models::pinned;
 pub use playback::Playback;
 pub use revision::Correction;
 pub use subtitles::is_subtitle;
@@ -41,8 +42,37 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+pub const AUTO: &str = "auto";
+
+/// The language of an automatically identified cue. An enum leaves the
+/// 50,000-row editor free of per-row language strings and allocations.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum SpokenLanguage {
+    #[serde(rename = "ru")]
+    Russian,
+    #[serde(rename = "en")]
+    English,
+}
+
+impl SpokenLanguage {
+    fn from_code(language: &str) -> Result<Self> {
+        match language {
+            "ru" => Ok(Self::Russian),
+            "en" => Ok(Self::English),
+            _ => Err("Выбери язык речи"),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Russian => "ru",
+            Self::English => "en",
+        }
+    }
+}
+
 const STOPPED: &str = "Обработка отменена";
-const MODEL: &str = "Не удалось открыть модели распознавания";
+pub(crate) const MODEL: &str = "Не удалось открыть модели распознавания";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,7 +97,7 @@ pub struct Track {
 
 impl Track {
     fn validate(&self) -> Result<()> {
-        if !LANGUAGES.contains(&self.language.as_str()) {
+        if self.language != AUTO && !LANGUAGES.contains(&self.language.as_str()) {
             return Err("Выбери язык речи");
         }
         if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
@@ -81,6 +111,10 @@ impl Track {
 pub struct Config {
     pub mode: Mode,
     pub tracks: Vec<Track>,
+    /// A weak hint for the first ambiguous utterance only. Never persisted
+    /// as the language of a recording or used to choose the display locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_language: Option<SpokenLanguage>,
     /// One value per active input, in track order. Zero starts muted.
     #[serde(default)]
     pub initial_gain: Vec<u16>,
@@ -101,8 +135,13 @@ impl Config {
         {
             return Err("Выбери источник звука");
         }
+        let speech = self.mode.streams()
+            || self.mode == Mode::File && !self.input.as_deref().is_some_and(is_subtitle);
         for track in &self.tracks {
             track.validate()?;
+            if track.language == AUTO && !speech {
+                return Err("Выбери русский или английский язык");
+            }
         }
         if !self.initial_gain.is_empty()
             && (!self.mode.streams()
@@ -141,10 +180,23 @@ pub struct Assets {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Cue {
     pub track: usize,
+    /// Only auto tracks include a language per cue. Manual projects keep
+    /// their original JSON layout and use the explicit track language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<SpokenLanguage>,
     pub start: u64,
     pub end: u64,
     pub original: String,
     pub translated: String,
+}
+
+impl Cue {
+    pub fn source_language<'a>(&self, track: &'a Track) -> &'a str {
+        match self.language {
+            Some(detected) => detected.code(),
+            None => &track.language,
+        }
+    }
 }
 
 // The original row number is the identity, even for identical overlapping
@@ -207,6 +259,8 @@ fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Meter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<SpokenLanguage>,
     pub level: u8,
     pub active: bool,
     pub draft: String,
@@ -696,9 +750,44 @@ mod tests {
     }
 
     #[test]
+    fn only_speech_sources_accept_acoustic_detection() {
+        let mut config = Config {
+            mode: Mode::Text,
+            tracks: vec![Track {
+                name: "Input".into(),
+                language: AUTO.into(),
+            }],
+            fallback_language: Some(SpokenLanguage::Russian),
+            initial_gain: vec![],
+            translate: true,
+            input: None,
+            output: None,
+            audio_track: None,
+            text: "Good morning!".into(),
+        };
+        assert!(config.validate().is_err());
+        config.mode = Mode::Live;
+        assert!(config.validate().is_ok());
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        config.mode = Mode::File;
+        for file in ["test.srt", "test.VTT", "test.wav", "test.mkv"] {
+            let path = dir.join(file);
+            std::fs::write(&path, "").unwrap();
+            let speech = !is_subtitle(&path);
+            config.input = Some(path);
+            config.tracks[0].language = AUTO.into();
+            assert_eq!(config.validate().is_ok(), speech, "{file}");
+            config.tracks[0].language = "en".into();
+            assert!(config.validate().is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn search_keeps_original_timeline_and_accepts_both_languages() {
         let cues = [
             Cue {
+                language: None,
                 track: 0,
                 start: 500,
                 end: 1_900,
@@ -706,6 +795,7 @@ mod tests {
                 translated: "How are you?".into(),
             },
             Cue {
+                language: None,
                 track: 1,
                 start: 8_000,
                 end: 11_000,
@@ -740,6 +830,7 @@ mod tests {
                 input: None,
                 output: Some(dir.clone()),
                 audio_track: None,
+                fallback_language: None,
                 initial_gain: vec![],
             },
             Assets {
@@ -787,6 +878,7 @@ mod tests {
             input: None,
             output: Some(dir.clone()),
             audio_track: None,
+            fallback_language: None,
             initial_gain: vec![0],
         };
         assert!(config.validate().is_err());

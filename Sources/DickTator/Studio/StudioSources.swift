@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import CoreAudio
 import Foundation
 
@@ -37,8 +38,8 @@ struct OutputProcess: Equatable, Identifiable {
       var bytes = UInt32(MemoryLayout.size(ofValue: bundle))
       let status = AudioObjectGetPropertyData(id, &selector, 0, nil, &bytes, &bundle)
       let fallback = status == noErr ? bundle?.takeRetainedValue() as String? : nil
-      let name = app?.localizedName ?? fallback ?? "Процесс"
-      return Self(id: id, pid: pid, name: name.isEmpty ? "Процесс" : name)
+      let name = app?.localizedName ?? fallback ?? ""
+      return Self(id: id, pid: pid, name: name.isEmpty ? tr("Процесс", "Process") : name)
     }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
   }
 
@@ -72,9 +73,13 @@ enum StudioSource: Equatable {
   }
 
   static func validateSelection(_ sources: [Self]) throws {
-    guard !sources.isEmpty else { throw StudioError("Выбери микрофон или звук приложения.") }
+    guard !sources.isEmpty else {
+      throw StudioError(tr("Выбери микрофон или звук приложения.",
+                           "Choose a microphone or an app’s audio."))
+    }
     if sources.contains(.system) && sources.filter({ !$0.mic }).count > 1 {
-      throw StudioError("Весь системный звук уже включает приложения. Выбери один вариант.")
+      throw StudioError(tr("Весь системный звук уже включает приложения. Выбери один вариант.",
+                           "System audio already includes all apps. Choose one source."))
     }
     for (i, source) in sources.enumerated() {
       let duplicate = sources.prefix(i).contains { previous in
@@ -84,7 +89,8 @@ enum StudioSource: Equatable {
         return source == previous
       }
       guard !duplicate else {
-        throw StudioError("Один источник можно добавить только один раз.")
+        throw StudioError(tr("Один источник можно добавить только один раз.",
+                             "You can only add each source once."))
       }
     }
   }
@@ -95,7 +101,8 @@ enum StudioSource: Equatable {
     try validateSelection(sources)
     for source in sources {
       if case .application(let process) = source, !process.exists {
-        throw StudioError("Источник больше недоступен. Включи в нём звук и обнови список.")
+        throw StudioError(tr("Источник больше недоступен. Включи в нём звук и обнови список.",
+                             "This source is no longer available. Play audio in the app and refresh the list."))
       }
     }
   }

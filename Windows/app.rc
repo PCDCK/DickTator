@@ -35,7 +35,8 @@ END
 #define PRESS(id) PUSHBUTTON "", id, 0, 0, 1, 1
 #define OPTION(id) CONTROL "", id, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 1, 1
 #define CHOICE(id) COMBOBOX id, 0, 0, 1, 180, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP
-#define LANG_RU(id) CONTROL "RU", id, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 0, 0, 1, 1
+#define LANG_AUTO(id) CONTROL "Auto", id, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 0, 0, 1, 1
+#define LANG_RU(id) CONTROL "RU", id, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 0, 0, 1, 1
 #define LANG_EN(id) CONTROL "EN", id, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE, 0, 0, 1, 1
 #define METER(id) CONTROL "", id, "Static", SS_OWNERDRAW, 0, 0, 1, 1
 
@@ -58,6 +59,8 @@ BEGIN
 
     LABEL(410)
     LABEL(104)
+    LABEL(308)
+    LANG_AUTO(307)
     LANG_RU(302)
     LANG_EN(303)
     LABEL(107)

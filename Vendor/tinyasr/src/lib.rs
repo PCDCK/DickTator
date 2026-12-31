@@ -1,5 +1,7 @@
 //! Whole on-device speech recognition with no dependencies: microphone audio in, words with times out.
 //!
+//! DickTator exposes the existing VAD and executor for per-track language detection.
+//!
 //! Two ways to recognize:
 //!
 //! - [`Session`]: live audio. A streaming pass (Zipformer2 transducer) gives text as you speak; the open
@@ -154,6 +156,16 @@ pub struct Models {
 }
 
 impl Models {
+    /// The same read-only VAD as the recognizer. Keep a separate VadState for every stream.
+    pub fn voice_activity(&self) -> &Vad {
+        &self.vad
+    }
+
+    /// Identify a speech window on the recognition executor, without starting another thread pool.
+    pub fn language_probabilities(&self, model: &lid::Model, voice: &[f32]) -> Vec<f32> {
+        self.with_threads(|| model.predict(voice, lid::Mode::Fast))
+    }
+
     pub fn load(f: Files) -> Result<Models, &'static str> {
         Ok(Models {
             asr: crate::model::Model::from_bytes(f.asr)?,

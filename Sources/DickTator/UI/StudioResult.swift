@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import SwiftUI
 
 private extension StudioJob {
@@ -64,7 +65,7 @@ struct StudioResult: View {
 
   private var header: some View {
     HStack(spacing: 11) {
-      Text(isText ? "Перевод" : "Расшифровка")
+      Text(isText ? tr("Перевод", "Translation") : tr("Расшифровка", "Transcript"))
         .font(.system(size: 15, weight: .semibold))
       if job.running && job.snapshot.loading { ProgressView().controlSize(.small) }
       Spacer(minLength: 0)
@@ -75,35 +76,39 @@ struct StudioResult: View {
       if !job.running {
         if job.snapshot.folder != nil {
           Button(action: job.openResult) {
-            Label("Открыть папку", systemImage: "folder")
+            Label(tr("Открыть папку", "Open folder"), systemImage: "folder")
           }.buttonStyle(PulseButton(compact: true))
         } else if job.hasResult {
           Button(action: job.export) {
-            Label(job.saving && job.wavProgress == nil ? "Сохраняю…" : "Сохранить",
+            Label(job.saving && job.wavProgress == nil ? tr("Сохраняю…", "Saving…") : tr("Сохранить", "Save"),
                   systemImage: "square.and.arrow.down")
           }.buttonStyle(PulseButton(compact: true)).disabled(job.saving)
-            .help(isText ? "Экспорт оригинала и перевода в TXT" : "Экспорт TXT, SRT и WebVTT")
+            .help(isText ? tr("Экспорт оригинала и перевода в TXT", "Export the original and translation as TXT")
+                         : tr("Экспорт TXT, SRT и WebVTT", "Export TXT, SRT and WebVTT"))
         }
         if !isText && job.snapshot.done && (job.hasResult || job.reviewable) {
           if job.expanded {
+            let collapse = tr("Свернуть расшифровку", "Collapse transcript")
             Button(action: job.collapse) {
               Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 26, height: 28)
             }
             .buttonStyle(StudioPress()).keyboardShortcut(.cancelAction)
-            .help("Свернуть расшифровку · Esc").accessibilityLabel("Свернуть расшифровку")
+            .help(collapse + " · Esc").accessibilityLabel(collapse)
           } else {
+            let expand = tr("Развернуть и найти фразу", "Expand transcript and find a phrase")
             Button(action: job.expand) {
               Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 26, height: 28)
             }
             .buttonStyle(StudioPress()).keyboardShortcut("f", modifiers: .command)
-            .help("Развернуть и найти фразу · ⌘F").accessibilityLabel("Развернуть и найти фразу")
+            .help(expand + " · ⌘F").accessibilityLabel(expand)
           }
         }
         if job.snapshot.done {
           Button(action: job.clear) {
             Image(systemName: "xmark").frame(width: 26, height: 28)
           }.buttonStyle(StudioPress()).disabled(job.saving)
-            .help("Очистить результат в окне").accessibilityLabel("Очистить результат")
+            .help(tr("Очистить результат в окне", "Clear the result in this window"))
+            .accessibilityLabel(tr("Очистить результат", "Clear result"))
         }
       }
     }
@@ -112,31 +117,39 @@ struct StudioResult: View {
 
   private func copy(_ translation: Bool) -> some View {
     let done = job.copied == translation
-    let hint = translation ? "Скопировать перевод" : "Скопировать текст"
+    let hint = translation ? tr("Скопировать перевод", "Copy translation") : tr("Скопировать текст", "Copy text")
+    let label: String
+    if done { label = tr("Готово", "Copied") }
+    else if isText { label = tr("Скопировать", "Copy") }
+    else { label = translation ? tr("Перевод", "Translation") : tr("Текст", "Text") }
     return Button { job.copy(translated: translation) } label: {
-      Label(done ? "Готово" : (isText ? "Скопировать" : (translation ? "Перевод" : "Текст")),
-            systemImage: done ? "checkmark" : "doc.on.doc")
+      Label(label, systemImage: done ? "checkmark" : "doc.on.doc")
         .font(.system(size: 12, weight: .medium)).foregroundStyle(done ? p.mint : p.accent)
         .frame(minHeight: 28)
     }
     .buttonStyle(StudioPress())
     .help(hint)
-    .accessibilityLabel(hint).accessibilityValue(done ? "Скопировано" : "")
+    .accessibilityLabel(hint).accessibilityValue(done ? tr("Скопировано", "Copied") : "")
   }
 
   private var placeholder: some View {
     let hint: String = {
       if opening { return job.activity }
-      if job.matches != nil { return "Совпадений нет" }
-      if job.snapshot.done { return "Нет распознанных фраз" }
+      if job.matches != nil { return tr("Совпадений нет", "No matches") }
+      if job.snapshot.done { return tr("Нет распознанных фраз", "No speech recognized") }
       if let hint = job.preparationHint { return hint }
       if job.stopping { return job.activity }
-      if job.snapshot.paused { return "На паузе" }
-      if job.mutedInputs { return "Все дорожки заглушены" }
-      if job.snapshot.loading { return "Загружаю локальные модели…" }
-      if job.running { return job.page.streams ? "Ожидаю речь…" : job.activity }
-      if isText { return job.language == .russian ? "Перевод на английский" : "Перевод на русский" }
-      return job.translate ? "Текст и перевод появятся здесь" : "Здесь появится текст"
+      if job.snapshot.paused { return tr("На паузе", "Paused") }
+      if job.mutedInputs { return tr("Все дорожки заглушены", "All tracks muted") }
+      if job.snapshot.loading { return tr("Загружаю локальные модели…", "Loading local models…") }
+      if job.running { return job.page.streams ? tr("Ожидаю речь…", "Waiting for speech…") : job.activity }
+      if isText {
+        return job.language == .russian ? tr("Перевод на английский", "English translation")
+                                       : tr("Перевод на русский", "Russian translation")
+      }
+      return job.translate
+        ? tr("Текст и перевод появятся здесь", "Your transcript and translation will appear here")
+        : tr("Здесь появится текст", "Your transcript will appear here")
     }()
     return ViewThatFits(in: .vertical) {
       VStack(spacing: 13) {
@@ -167,6 +180,8 @@ struct StudioResult: View {
           let cue = visible[matches?[index] ?? index]
           StudioPhrase(job: job, row: index, track: cue.track, name: name(cue.track),
                        time: cue.start, text: cue.original, translation: cue.translated,
+                       detected: cue.language == nil || (job.running && job.page.streams)
+                         ? nil : job.sourceLanguage(for: cue),
                        reviewable: job.reviewable, expanded: job.expanded, saving: job.saving,
                        current: job.atPlayhead(cue), located: index == job.locatedRow)
         }
@@ -242,6 +257,7 @@ private struct StudioPhrase: View {
   let time: Int?
   let text: String
   let translation: String
+  var detected: Language?
   var reviewable = false
   var expanded = false
   var saving = false
@@ -270,8 +286,8 @@ private struct StudioPhrase: View {
         Button { job.editVisible(at: row) } label: {
           Image(systemName: "pencil").frame(width: 28, height: 26).foregroundStyle(p.secondary)
         }.buttonStyle(StudioPress()).disabled(saving)
-          .help("Исправить фразу и перевод")
-          .accessibilityLabel("Исправить фразу " + StudioSnapshot.timestamp(time))
+          .help(tr("Исправить фразу и перевод", "Edit the phrase and its translation"))
+          .accessibilityLabel(tr("Исправить фразу ", "Edit phrase at ") + StudioSnapshot.timestamp(time))
       }
     }
     .background {
@@ -290,11 +306,20 @@ private struct StudioPhrase: View {
 
   @ViewBuilder private var timestamp: some View {
     if let time {
-      StudioTimecode(job: job, time: time, track: track, reviewable: reviewable, current: current)
+      VStack(spacing: 2) {
+        StudioTimecode(job: job, time: time, track: track, reviewable: reviewable, current: current)
+        if let detected, detected != .automatic {
+          Text(detected.shortName)
+            .font(.system(size: 11, weight: .semibold, design: .rounded)).foregroundStyle(p.secondary)
+            .accessibilityLabel(tr("Определённый язык речи", "Detected speech language"))
+            .accessibilityValue(detected.name)
+            .help(detected.name)
+        }
+      }
     } else {
       Image(systemName: "ellipsis").foregroundStyle(color)
         .frame(width: 68, height: 19)
-        .accessibilityLabel("Предварительный текст")
+        .accessibilityLabel(tr("Предварительный текст", "Draft text"))
     }
   }
 }
@@ -320,8 +345,8 @@ struct StudioTimecode: View {
         }
         .buttonStyle(StudioPress())
         .accessibilityAddTraits(current ? .isSelected : [])
-        .help("Слушать с этого момента")
-        .accessibilityLabel("Слушать с " + stamp)
+        .help(tr("Слушать с этого момента", "Play from here"))
+        .accessibilityLabel(tr("Слушать с ", "Play from ") + stamp)
       } else {
         Text(stamp).foregroundStyle(p.secondary).frame(width: 68, height: 19)
       }
@@ -340,13 +365,14 @@ private struct StudioSearch: View {
     let p = PulsePalette(scheme)
     HStack(spacing: 13) {
       HStack(spacing: 8) {
+        let focus = tr("Перейти к поиску", "Focus search")
         Button { searching = true } label: {
           Image(systemName: "magnifyingglass").foregroundStyle(p.secondary)
             .frame(width: 22, height: 26).contentShape(Rectangle())
         }
         .buttonStyle(StudioPress()).keyboardShortcut("f", modifiers: .command)
-        .accessibilityLabel("Перейти к поиску").help("Перейти к поиску · ⌘F")
-        let hint = "Найти в тексте и переводе"
+        .accessibilityLabel(focus).help(focus + " · ⌘F")
+        let hint = tr("Найти в тексте и переводе", "Search text and translation")
         TextField("", text: $job.query)
           .textFieldStyle(.plain).focused($searching).disableAutocorrection(true)
           .padding(.leading, 2)
@@ -358,6 +384,7 @@ private struct StudioSearch: View {
           }
           .accessibilityLabel(hint)
         // Reserving the clear button keeps a long pasted query in view.
+        let clear = tr("Очистить поиск", "Clear search")
         Button {
           job.query = ""
           searching = true
@@ -365,12 +392,14 @@ private struct StudioSearch: View {
           Image(systemName: "xmark.circle.fill").foregroundStyle(p.secondary)
             .frame(width: 22, height: 26).contentShape(Rectangle())
         }
-        .buttonStyle(StudioPress()).accessibilityLabel("Очистить поиск").help("Очистить поиск")
+        .buttonStyle(StudioPress()).accessibilityLabel(clear).help(clear)
         .opacity(job.query.isEmpty ? 0 : 1).disabled(job.query.isEmpty)
         .accessibilityHidden(job.query.isEmpty)
-        Text(job.noMatchOnTrack ? "Нет фраз на дорожке" : "\(job.matches?.count ?? job.history.count) / \(job.history.count)")
+        let counts = "\(job.matches?.count ?? job.history.count) / \(job.history.count)"
+        Text(job.noMatchOnTrack ? tr("Нет фраз на дорожке", "No matches on track") : counts)
           .foregroundStyle(p.secondary).monospacedDigit()
-          .help("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.")
+          .help(tr("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.",
+                   "Phrases shown out of the full transcript. Copy and export include all phrases."))
       }
       .padding(.leading, 7).padding(.trailing, 11).frame(height: 31)
       .background(p.ink.opacity(0.055), in: Capsule())
@@ -381,18 +410,19 @@ private struct StudioSearch: View {
         Button {
           if let row = job.locate() { reveal(row) }
         } label: {
-          Label("К фразе", systemImage: "scope").foregroundStyle(p.accent)
+          Label(tr("К фразе", "Locate"), systemImage: "scope").foregroundStyle(p.accent)
         }.buttonStyle(StudioPress()).keyboardShortcut("j", modifiers: .command)
           .disabled(job.searchPending || job.matches?.isEmpty == true)
-          .help("Показать ближайшую фразу на выбранной дорожке с учётом поиска · ⌘J")
+          .help(tr("Показать ближайшую фразу на выбранной дорожке с учётом поиска · ⌘J",
+                   "Find the nearest matching phrase on the selected track · ⌘J"))
       }
       Button {
         job.editVisible(at: job.locatedRow ?? 0)
       } label: {
-        Label("Правка", systemImage: "pencil").foregroundStyle(p.accent)
+        Label(tr("Правка", "Edit"), systemImage: "pencil").foregroundStyle(p.accent)
       }.buttonStyle(StudioPress()).keyboardShortcut("e", modifiers: .command)
         .disabled(job.saving || job.searchPending || (job.matches?.isEmpty ?? job.history.isEmpty))
-        .help("Исправить текст и перевод · ⌘E")
+        .help(tr("Исправить текст и перевод · ⌘E", "Edit text and translation · ⌘E"))
     }
     .font(.system(size: 13))
     .padding(.horizontal, 16).frame(height: 39)
@@ -427,18 +457,21 @@ struct StudioReview: View {
             .foregroundStyle(p.onAccent)
             .background(p.accent, in: Circle())
         }.buttonStyle(StudioPress())
-          .accessibilityLabel(job.playing ? "Пауза воспроизведения" : "Слушать запись")
-          .help(job.playing ? "Пауза" : "Воспроизвести")
+          .accessibilityLabel(job.playing
+            ? tr("Пауза воспроизведения", "Pause playback") : tr("Слушать запись", "Play recording"))
+          .help(job.playing ? tr("Пауза", "Pause") : tr("Воспроизвести", "Play"))
         if wide {
+          let back = tr("Назад на 5 секунд", "Back 5 seconds")
+          let forward = tr("Вперёд на 5 секунд", "Forward 5 seconds")
           Button { job.seek(max(0, job.positionMs - 5000)) } label: {
             Image(systemName: "gobackward.5").font(.system(size: 15)).frame(width: 24, height: 28)
-          }.buttonStyle(StudioPress()).help("Назад на 5 секунд").accessibilityLabel("Назад на 5 секунд")
+          }.buttonStyle(StudioPress()).help(back).accessibilityLabel(back)
           Button {
             let end = min(job.positionMs + 5000, duration)
             job.seek(end, play: job.playing && end < duration)
           } label: {
             Image(systemName: "goforward.5").font(.system(size: 15)).frame(width: 24, height: 28)
-          }.buttonStyle(StudioPress()).help("Вперёд на 5 секунд").accessibilityLabel("Вперёд на 5 секунд")
+          }.buttonStyle(StudioPress()).help(forward).accessibilityLabel(forward)
         }
         Text(StudioSnapshot.timestamp(current)).foregroundStyle(p.ink)
         if wide {
@@ -456,15 +489,17 @@ struct StudioReview: View {
               target = nil
             }
           }
-          .tint(p.accent).accessibilityLabel("Позиция воспроизведения")
+          .tint(p.accent).accessibilityLabel(tr("Позиция воспроизведения", "Playback position"))
           .accessibilityValue(StudioSnapshot.timestamp(current))
         }
         Text(StudioSnapshot.timestamp(duration)).foregroundStyle(p.secondary)
         if wide { Spacer(minLength: 0) }
         if job.tracks.count > 1 {
-          let name = job.tracks.indices.contains(job.solo) ? job.tracks[job.solo].name : "Все дорожки"
+          let all = tr("Все дорожки", "All tracks")
+          let name = job.tracks.indices.contains(job.solo) ? job.tracks[job.solo].name : all
+          let label = tr("Слушать · ", "Listen to · ") + name
           Menu {
-            Button("Все дорожки") { job.isolate(-1) }
+            Button(all) { job.isolate(-1) }
             Divider()
             ForEach(Array(job.tracks.enumerated()), id: \.offset) { i, track in
               Button(track.name) { job.isolate(i) }
@@ -480,13 +515,16 @@ struct StudioReview: View {
           }
           .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).frame(maxWidth: 164)
           .disabled(job.wavProgress != nil)
-          .accessibilityLabel("Слушать · " + name).help("Слушать · " + name)
+          .accessibilityLabel(label).help(label)
         }
         if job.editing == nil {
-          Button(job.wavProgress.map { "Стоп \($0)%" } ?? "В WAV") { job.exportAudio() }
+          let label = job.wavProgress.map { tr("Стоп \($0)%", "Stop \($0)%") } ?? tr("В WAV", "Export WAV")
+          Button(label, action: job.exportAudio)
             .buttonStyle(PulseButton(compact: true))
             .disabled(job.saving && job.wavProgress == nil)
-            .help(job.wavProgress == nil ? "Сохранить выбранный звук целиком в WAV" : "Остановить экспорт WAV")
+            .help(job.wavProgress == nil
+                  ? tr("Сохранить выбранный звук целиком в WAV", "Export selected audio as WAV")
+                  : tr("Остановить экспорт WAV", "Stop WAV export"))
         }
       }
       .font(.system(size: 12, weight: .medium)).monospacedDigit()
@@ -507,8 +545,8 @@ struct StudioCaptions: View {
   private var paused: Bool { job.snapshot.paused }
 
   private var lines: (source: String, translation: String, waiting: Bool) {
-    if paused { return ("Пауза", "", false) }
-    if job.mutedInputs { return ("Все дорожки заглушены", "", false) }
+    if paused { return (tr("Пауза", "Paused"), "", false) }
+    if job.mutedInputs { return (tr("Все дорожки заглушены", "All tracks muted"), "", false) }
     var source = "", target = ""
     for meter in job.snapshot.meters where !meter.draft.isEmpty {
       if !source.isEmpty { source += "  ·  " }
@@ -522,7 +560,7 @@ struct StudioCaptions: View {
     if let cue = job.snapshot.recent.last, job.snapshot.durationMs - cue.end < 6500 {
       return (cue.original, cue.translated, false)
     }
-    return (job.snapshot.loading ? "Подготовка…" : "Ожидаю речь…", "", true)
+    return (job.snapshot.loading ? tr("Подготовка…", "Preparing…") : tr("Ожидаю речь…", "Waiting for speech…"), "", true)
   }
 
   var body: some View {
@@ -540,7 +578,9 @@ private struct StudioCaptionPanel: View {
   let translated: String
 
   var body: some View {
-    let action = paused ? "Продолжить" : "Пауза"
+    let action = paused ? tr("Продолжить", "Resume") : tr("Пауза", "Pause")
+    let stop = tr("Остановить", "Stop")
+    let hide = tr("Скрыть субтитры", "Hide captions")
     HStack(spacing: 15) {
       VStack(spacing: 9) {
         // The signal is useful while waiting for speech. Once the words
@@ -562,14 +602,14 @@ private struct StudioCaptionPanel: View {
             .foregroundStyle(PulsePalette.plum)
             .background(PulsePalette.pink, in: Circle())
         }
-        .accessibilityLabel("Остановить").help("Остановить")
+        .accessibilityLabel(stop).help(stop)
       }
       StudioCaptionText(source: source, translated: translated).equatable()
       Button { job.floating = false } label: {
         Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
           .frame(width: 32, height: 32)
       }
-      .accessibilityLabel("Скрыть субтитры").help("Скрыть субтитры")
+      .accessibilityLabel(hide).help(hide)
       .frame(maxHeight: .infinity, alignment: .top)
     }
     .buttonStyle(StudioPress()).foregroundStyle(.white)

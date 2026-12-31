@@ -133,6 +133,7 @@ mod tests {
         };
         let cues = (0..15)
             .map(|i| Cue {
+                language: None,
                 track: 0,
                 start: 10 * i,
                 end: 10 * i + 5,

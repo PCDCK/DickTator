@@ -198,6 +198,7 @@ mod tests {
             language: lang.into(),
         });
         let cues = [Cue {
+            language: None,
             track: 0,
             start: 20,
             end: 420,

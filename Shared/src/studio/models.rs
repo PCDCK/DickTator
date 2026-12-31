@@ -15,11 +15,12 @@ pub enum SpeechModel {
     Embedded {
         asr: &'static [u8],
         vad: &'static [u8],
+        lid: &'static [u8],
     },
     Files(PathBuf),
 }
 
-fn pinned(name: &str) -> Result<&'static str> {
+pub(crate) fn pinned(name: &str) -> Result<&'static str> {
     include_str!("../../../Resources/Models.lock")
         .lines()
         .skip(1)
@@ -35,6 +36,14 @@ fn pinned(name: &str) -> Result<&'static str> {
 }
 
 impl SpeechModel {
+    pub(super) fn detector(&self) -> crate::language::DetectorModel {
+        use crate::language::DetectorModel;
+        match self {
+            Self::Embedded { lid, .. } => DetectorModel::Embedded(lid),
+            Self::Files(root) => DetectorModel::Files(root.clone()),
+        }
+    }
+
     fn threads() -> usize {
         thread::available_parallelism().map_or(1, |n| n.get().min(4))
     }
@@ -48,7 +57,7 @@ impl SpeechModel {
         // bytes from the retaining check, never a later, unchecked read.
         let verify = |retain| -> Result<(Bytes, Bytes)> {
             match &self {
-                Self::Embedded { asr, vad } => {
+                Self::Embedded { asr, vad, .. } => {
                     for (name, data) in [(ASR, *asr), (VAD, *vad)] {
                         if pinned(name)? != format!("{:x}", Sha256::digest(data)) {
                             return Err(MODEL);
@@ -118,7 +127,8 @@ mod tests {
         assert!(
             SpeechModel::Embedded {
                 asr: b"bad",
-                vad: b"bad"
+                vad: b"bad",
+                lid: b"bad"
             }
             .load()
             .is_err()

@@ -28,6 +28,128 @@ final class StudioLifecycleTests: XCTestCase {
     XCTAssertTrue(LaunchFiles.parse([]).isEmpty)
   }
 
+  func testLocalizedMediaLabelsPreserveIDsAndUserContent() {
+    for (raw, english) in [
+      ("Дорожка 1 · RU · OPUS · моно · 48000 Гц", "Track 1 · RU · OPUS · mono · 48000 Hz"),
+      ("Дорожка 3 · EN · AAC · стерео", "Track 3 · EN · AAC · stereo"),
+      ("Дорожка 4 · PCM · 6 кан. · 44100 Гц", "Track 4 · PCM · 6 ch · 44100 Hz"),
+    ] {
+      let stream = StudioMediaTrack(id: 17, label: raw, language: "en")
+      XCTAssertEqual(stream.displayLabel, tr(raw, english))
+      XCTAssertEqual(stream.label, raw)
+      XCTAssertEqual(stream.id, 17)
+      XCTAssertEqual(stream.language, "en")
+    }
+    let input = Microphone(uid: "1", name: "Микрофон · стерео", id: 7)
+    let lane = StudioLane(microphone: true, source: .microphone(input.uid), language: .automatic)
+    XCTAssertEqual(lane.title([input]), input.name)
+    XCTAssertEqual(StudioError("Не удалось открыть файл").localizedDescription,
+                   tr("Не удалось открыть файл", "Unable to open the file"))
+    XCTAssertEqual(StudioError("custom").localizedDescription, "custom")
+    XCTAssertEqual(StudioCaptureIssue.reason(StudioCaptureIssue.changed),
+                   "Источник звука изменился. Обнови список и запусти запись заново.")
+  }
+
+  func testAutomaticSpeechDefaultsRespectExplicitTrackSettings() throws {
+    try withPreferences { prefs in
+      for page in [StudioPage.record, .live] {
+        let job = StudioJob(page, preferences: prefs)
+        XCTAssertTrue(job.supportsAutomaticLanguage)
+        XCTAssertEqual(job.languageOptions, [.automatic, .russian, .english])
+        XCTAssertEqual(job.lanes.map(\.language), [.automatic, .automatic])
+        job.setSource(.system, index: 1)
+        let (config, _) = try job.parameters()
+        XCTAssertEqual(config.tracks.map(\.language), ["auto", "auto"])
+        XCTAssertEqual(config.tracks.first?.name, tr("Системный микрофон", "System microphone"))
+        XCTAssertEqual(config.fallbackLanguage, InterfaceLanguage.current.rawValue)
+        job.lanes[0].language = .english
+        XCTAssertEqual(try job.parameters().0.fallbackLanguage, InterfaceLanguage.current.rawValue)
+      }
+      prefs.set("ru", forKey: "studio.mic")
+      prefs.set("en", forKey: "studio.app")
+      for page in [StudioPage.record, .live] {
+        let job = StudioJob(page, preferences: prefs)
+        XCTAssertEqual(job.lanes.map(\.language), [.russian, .english])
+        XCTAssertNil(try job.parameters().0.fallbackLanguage)
+      }
+    }
+  }
+
+  func testSubtitleDirectionIsIndependentOfSpeechAndText() throws {
+    try withPreferences { prefs in
+      let folder = FileManager.default.temporaryDirectory
+      let url = folder.appendingPathComponent(UUID().uuidString + ".srt")
+      defer { try? FileManager.default.removeItem(at: url) }
+      try "1\n00:00:00,100 --> 00:00:00,900\nHello\n\n".write(to: url, atomically: true, encoding: .utf8)
+      let files = StudioJob(.file, preferences: prefs, resources: folder)
+      XCTAssertEqual(files.language, .automatic)
+      XCTAssertTrue(files.supportsAutomaticLanguage)
+      files.selectAudio(url)
+      XCTAssertEqual(files.languageOptions, [.russian, .english])
+      files.language = .english
+      files.language = .automatic
+      files.translate = false
+      XCTAssertEqual(try files.parameters().0.tracks.first?.language, "en")
+      XCTAssertNil(try files.parameters().0.fallbackLanguage)
+      files.start()
+      let deadline = Date().addingTimeInterval(5)
+      while files.running && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertEqual(files.history.first?.original, "Hello")
+      XCTAssertEqual(prefs.string(forKey: "studio.file.subtitleLanguage"), "en")
+      XCTAssertNil(prefs.string(forKey: "studio.file.language"))
+      prefs.set("ru", forKey: "studio.file.language")
+      let reopened = StudioJob(.file, preferences: prefs)
+      XCTAssertEqual(reopened.language, .russian)
+      reopened.language = .automatic
+      reopened.selectAudio(url.deletingPathExtension().appendingPathExtension("VTT"))
+      XCTAssertEqual(reopened.language, .english)
+      reopened.suspend()
+      reopened.resume()
+      XCTAssertEqual(reopened.language, .automatic)
+      prefs.removeObject(forKey: "studio.file.subtitleLanguage")
+      prefs.set("en", forKey: "studio.file.language")
+      let upgraded = StudioJob(.file, preferences: prefs)
+      XCTAssertEqual(upgraded.language, .english)
+      upgraded.language = .automatic
+      upgraded.selectAudio(url)
+      XCTAssertEqual(upgraded.language, .english)
+      prefs.set("auto", forKey: "studio.text.language")
+      let text = StudioJob(.text, preferences: prefs)
+      text.automaticLanguage = false
+      text.input = "Текст"
+      text.language = .automatic
+      XCTAssertEqual(text.languageOptions, [.russian, .english])
+      XCTAssertEqual(try text.parameters().0.tracks.first?.language, "ru")
+      XCTAssertNil(try text.parameters().0.fallbackLanguage)
+    }
+  }
+
+  func testDetectedLanguageFollowsThePhraseAndNeverOverridesManualTracks() throws {
+    try withPreferences { prefs in
+      let json = """
+      [{"track":0,"start":1,"end":2,"original":"Hi","translated":"Привет","language":"en"},
+       {"track":0,"start":3,"end":4,"original":"Да","translated":"Yes","language":"ru"},
+       {"track":1,"start":4,"end":5,"original":"Old","translated":""}]
+      """
+      let cues = try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
+      let job = StudioJob(.file, preferences: prefs)
+      job.tracks = [.init(name: "A", language: "auto"), .init(name: "B", language: "en")]
+      XCTAssertEqual(cues.map { job.sourceLanguage(for: $0) }, [.english, .russian, .english])
+      XCTAssertNil(cues.last?.language)
+      XCTAssertEqual(job.language, .automatic)
+      job.tracks = [.init(name: "A", language: "ru")]
+      XCTAssertEqual(job.sourceLanguage(for: cues[0]), .russian)
+      let meter = #"{"level":1,"active":true,"draft":"","translated":"","language":"ru"}"#
+      let decoded = try JSONDecoder().decode(StudioSnapshot.Meter.self, from: Data(meter.utf8))
+      XCTAssertEqual(decoded.language, "ru")
+      job.snapshot.done = true
+      job.snapshot.error = "Обработка отменена"
+      XCTAssertEqual(job.activity, tr("Отменено", "Canceled"))
+    }
+  }
+
   func testCaptureRevalidatesIdentityAfterCheckingSelection() throws {
     let stale = StudioSource.application(OutputProcess(id: 0, pid: 0, name: "Player"))
     let renamed = StudioSource.application(OutputProcess(id: 0, pid: 0, name: "Player 2"))
@@ -66,7 +188,13 @@ final class StudioLifecycleTests: XCTestCase {
       }
       XCTAssertFalse(job.running)
       XCTAssertEqual(requests, 1)
-      XCTAssertTrue(job.error.contains("микрофон"))
+      XCTAssertTrue(job.needsMicrophonePermission)
+      XCTAssertEqual(job.feedback, tr("Нет доступа к микрофону. Можно выбрать только звук приложения.",
+                                      "Microphone access denied. You can still record app audio."))
+      job.error = StudioCaptureIssue.noTap.rawValue
+      XCTAssertFalse(job.needsMicrophonePermission)
+      job.error = ""
+      XCTAssertNil(job.feedback)
     }
   }
 
@@ -93,7 +221,7 @@ final class StudioLifecycleTests: XCTestCase {
       job.snapshot.durationMs = 100
       job.snapshot.meters = [.init(level: 37, active: true)]
       job.stateChanged()
-      XCTAssertEqual(status.streamStatus, "Идёт запись")
+      XCTAssertEqual(status.streamStatus, tr("Идёт запись", "Recording"))
       studio.updateInputs([])
       XCTAssertEqual(job.mics, devices)
       XCTAssertTrue(status.inputs.isEmpty)
@@ -101,7 +229,7 @@ final class StudioLifecycleTests: XCTestCase {
       XCTAssertEqual(job.meter(job.lanes[1])?.level, 37)
       job.snapshot.paused = true
       job.stateChanged()
-      XCTAssertEqual(status.streamStatus, "Запись на паузе")
+      XCTAssertEqual(status.streamStatus, tr("Запись на паузе", "Recording paused"))
       XCTAssertNil(job.meter(job.lanes[1]))
       job.running = false
       job.stateChanged()
@@ -111,7 +239,7 @@ final class StudioLifecycleTests: XCTestCase {
       captions.running = true
       captions.snapshot.durationMs = 100
       captions.stateChanged()
-      XCTAssertEqual(status.streamStatus, "Субтитры · Слушаю")
+      XCTAssertEqual(status.streamStatus, tr("Субтитры · Слушаю", "Captions · Listening"))
     }
   }
 

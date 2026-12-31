@@ -187,9 +187,9 @@ private struct StudioTransportFace: View {
   let activity: String
   let paused, running, preparing, capturing, stopping, saving: Bool
   private var action: String {
-    if preparing { return "Отмена" }
-    if running { return "Стоп" }
-    return job.page == .record ? "Записать" : "Начать"
+    if preparing { return tr("Отмена", "Cancel") }
+    if running { return tr("Стоп", "Stop") }
+    return job.page == .record ? tr("Записать", "Record") : tr("Начать", "Start")
   }
   var body: some View {
     let button = RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -209,6 +209,7 @@ private struct StudioTransportFace: View {
       StudioLiveSignal(job: job)
         .frame(height: 64)
       if running {
+        let title = paused ? tr("Продолжить", "Resume") : tr("Пауза", "Pause")
         Button(action: job.pause) {
           StudioTransportIcon(name: paused ? "play.fill" : "pause.fill")
             .font(.system(size: 15, weight: .semibold))
@@ -218,8 +219,7 @@ private struct StudioTransportFace: View {
         }
         .buttonStyle(StudioPress())
         .disabled(!capturing)
-        .help(paused ? "Продолжить" : "Пауза")
-        .accessibilityLabel(paused ? "Продолжить" : "Пауза")
+        .help(title).accessibilityLabel(title)
       }
       Button(action: running ? job.stop : job.start) {
         HStack(spacing: 7) {
@@ -259,7 +259,7 @@ struct StudioMixer: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 12) {
-        Text("Источники").font(.system(size: 16, weight: .semibold)).foregroundStyle(p.ink)
+        Text(tr("Источники", "Sources")).font(.system(size: 16, weight: .semibold)).foregroundStyle(p.ink)
         Spacer()
         if !job.running {
           Button(action: job.refresh) {
@@ -267,20 +267,21 @@ struct StudioMixer: View {
               .font(.system(size: 14, weight: .medium))
               .frame(width: 28, height: 26)
           }
-          .help("Обновить список. Включи звук в нужном приложении.")
-          .accessibilityLabel("Обновить источники звука")
+          .help(tr("Обновить список. Включи звук в нужном приложении.",
+                   "Refresh the list. Play audio in the app you want to capture."))
+          .accessibilityLabel(tr("Обновить источники звука", "Refresh audio sources"))
           if job.lanes.count < 3 && job.mayChooseApp && job.lanes.last?.source != nil {
             Button {
               guard !locked, job.lanes.count < 3, job.mayChooseApp else { return }
-              job.lanes.append(.init(microphone: false, source: nil, language: .english))
+              job.lanes.append(.init(microphone: false, source: nil, language: .automatic))
               job.refresh()
             } label: {
-              Label("Приложение", systemImage: "plus")
+              Label(tr("Приложение", "App"), systemImage: "plus")
                 .font(.system(size: 13, weight: .medium))
                 .frame(height: 26)
             }
-            .accessibilityLabel("Добавить приложение")
-            .help("Добавить ещё одну дорожку приложения")
+            .accessibilityLabel(tr("Добавить приложение", "Add an app"))
+            .help(tr("Добавить ещё одну дорожку приложения", "Add another app as a separate track"))
           }
         }
       }
@@ -303,15 +304,18 @@ struct StudioMixer: View {
       .padding(.vertical, 3).modifier(StudioCard())
 
       HStack(spacing: 24) {
-        Toggle("Перевод", isOn: $job.translate)
-          .disabled(locked).help("Переводить русский на английский, английский на русский")
-        Toggle("Поверх окон", isOn: $job.floating)
-          .help("Показывать субтитры в плавающем окне")
+        Toggle(tr("Перевод", "Translate"), isOn: $job.translate)
+          .disabled(locked)
+          .help(tr("Переводить русский на английский, английский на русский",
+                   "Translate Russian to English and English to Russian"))
+        Toggle(tr("Поверх окон", "Always on top"), isOn: $job.floating)
+          .help(tr("Показывать субтитры в плавающем окне", "Show captions in a floating window"))
         Spacer(minLength: 4)
         if !OutputProcess.supported {
-          Text("Для звука приложений нужна macOS 14.2+").foregroundStyle(p.warning).font(.caption)
+          Text(tr("Для звука приложений нужна macOS 14.2+", "App audio requires macOS 14.2+"))
+            .foregroundStyle(p.warning).font(.caption)
         } else if job.lanes.contains(where: { $0.source == .system }) {
-          Text("Весь системный звук").foregroundStyle(p.warning).font(.caption)
+          Text(tr("Весь системный звук", "All system audio")).foregroundStyle(p.warning).font(.caption)
         }
       }
       .toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium))
@@ -352,12 +356,6 @@ private struct StudioSourceRow: View {
           .font(.system(size: 14, weight: .medium)).foregroundStyle(p.ink)
           .help(title)
         StudioMeter(job: job, lane: lane, tint: tint)
-        Text(lane.language.rawValue.uppercased())
-          .font(.system(size: 12, weight: .semibold, design: .rounded))
-          .foregroundStyle(p.secondary)
-          .frame(width: 40, height: 24)
-          .background(p.ink.opacity(0.065), in: Capsule())
-          .accessibilityLabel(lane.language.name)
         gain
       } else {
         chooser
@@ -381,23 +379,23 @@ private struct StudioSourceRow: View {
   private var chooser: some View {
     Menu {
       if lane.microphone {
-        choice("Выключить микрофон", nil)
+        choice(tr("Выключить микрофон", "Turn off microphone"), nil)
         Divider()
-        choice("Системный микрофон", .microphone(""))
+        choice(tr("Системный микрофон", "System microphone"), .microphone(""))
         ForEach(mics, id: \.uid) { mic in
           choice(mic.name, .microphone(mic.uid))
         }
       } else {
-        choice("Отключить", nil)
+        choice(tr("Отключить", "Disconnect"), nil)
         Divider()
-        if processes.isEmpty { Text("Включи звук в приложении") }
+        if processes.isEmpty { Text(tr("Включи звук в приложении", "Play audio in an app")) }
         ForEach(processes) { app in
           choice(app.title, .application(app))
             .disabled(lanes.contains { $0.id != lane.id && $0.source == .application(app) })
         }
-        Button("Обновить список", action: job.refresh)
+        Button(tr("Обновить список", "Refresh list"), action: job.refresh)
         Divider()
-        choice("Весь звук Mac", .system)
+        choice(tr("Весь звук Mac", "All Mac audio"), .system)
       }
     } label: {
       HStack(spacing: 7) {
@@ -412,14 +410,18 @@ private struct StudioSourceRow: View {
     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
     .disabled(!lane.microphone && !OutputProcess.supported)
     .help(title)
-    .accessibilityLabel(lane.microphone ? "Микрофон" : "Звук приложения")
+    .accessibilityLabel(lane.microphone ? tr("Микрофон", "Microphone") : tr("Звук приложения", "App audio"))
     .accessibilityValue(title)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var disconnect: some View {
-    let hint = lane.microphone ? (connected ? "Выключить микрофон" : "Включить микрофон")
-      : (index > 1 ? "Убрать дорожку" : "Отключить источник")
+    let hint: String
+    if lane.microphone {
+      hint = connected ? tr("Выключить микрофон", "Turn off microphone") : tr("Включить микрофон", "Turn on microphone")
+    } else {
+      hint = index > 1 ? tr("Убрать дорожку", "Remove track") : tr("Отключить источник", "Disconnect source")
+    }
     return Button {
       guard !job.running, !job.saving, job.lanes.indices.contains(index),
             job.lanes[index].id == lane.id else { return }
@@ -435,7 +437,7 @@ private struct StudioSourceRow: View {
   }
 
   private var gain: some View {
-    let toggle = lane.muted ? "Вернуть звук дорожки" : "Заглушить дорожку"
+    let toggle = lane.muted ? tr("Вернуть звук дорожки", "Unmute track") : tr("Заглушить дорожку", "Mute track")
     return HStack(spacing: 9) {
       Menu {
         ForEach([25, 50, 75, 100, 125, 150, 200], id: \.self) { percent in
@@ -454,9 +456,10 @@ private struct StudioSourceRow: View {
         .background(p.ink.opacity(0.055), in: Capsule())
       }
       .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-      .accessibilityLabel("Уровень записи · " + title)
+      .accessibilityLabel(tr("Уровень записи · ", "Recording level · ") + title)
       .accessibilityValue("\(lane.percent)%")
-      .help("Уровень для записи и распознавания. Громкость устройства не изменится.")
+      .help(tr("Уровень для записи и распознавания. Громкость устройства не изменится.",
+               "Adjust the recording and transcription level without changing device volume."))
       Button {
         job.mix(index: index, percent: lane.percent, muted: !lane.muted)
       } label: {
@@ -468,7 +471,7 @@ private struct StudioSourceRow: View {
       }
       .buttonStyle(StudioPress())
       .accessibilityLabel(toggle + " · " + title)
-      .help(toggle + ". Источник останется подключён.")
+      .help(toggle + tr(". Источник останется подключён.", ". The source stays connected."))
     }.disabled(running && !capturing)
   }
 
@@ -495,7 +498,8 @@ private struct StudioMeter: View {
   }()
 
   var body: some View {
-    let level = lane.muted ? 0 : min(100, max(0, job.meter(lane)?.level ?? 0))
+    let meter = job.meter(lane)
+    let level = lane.muted ? 0 : min(100, max(0, meter?.level ?? 0))
     let unlit = PulsePalette(scheme).border
     Canvas { context, size in
       context.fill(Self.segments, with: .color(unlit))
@@ -506,8 +510,33 @@ private struct StudioMeter: View {
       }
     }
     .frame(width: 109, height: 14)
-    .accessibilityElement(children: .ignore).accessibilityLabel("Уровень сигнала")
+    .accessibilityElement(children: .ignore).accessibilityLabel(tr("Уровень сигнала", "Signal level"))
     .accessibilityValue("\(level)%")
-    .help(lane.muted ? "Дорожка заглушена" : "Уровень сигнала · \(level)%")
+    .help(lane.muted ? tr("Дорожка заглушена", "Track muted")
+          : tr("Уровень сигнала · \(level)%", "Signal level · \(level)%"))
+
+    let detected = lane.language == .automatic ? meter?.language.flatMap(Language.init(rawValue:)) : nil
+    StudioSpeechTag(language: detected ?? lane.language, detected: detected != nil, tint: tint)
+  }
+}
+
+/// Keep the menu and gain controls independent of changes to the detected language.
+private struct StudioSpeechTag: View {
+  let language: Language
+  let detected: Bool
+  let tint: Color
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    let p = PulsePalette(scheme)
+    let label = detected ? tr("Определённый язык речи", "Detected speech language")
+                         : tr("Язык речи", "Speech language")
+    Text(language.shortName)
+      .font(.system(size: 12, weight: .semibold, design: .rounded))
+      .foregroundStyle(detected ? tint : p.secondary)
+      .frame(width: 46, height: 24)
+      .background(detected ? tint.opacity(0.1) : p.ink.opacity(0.065), in: Capsule())
+      .accessibilityLabel(label).accessibilityValue(language.name)
+      .help(label + " · " + language.name)
   }
 }

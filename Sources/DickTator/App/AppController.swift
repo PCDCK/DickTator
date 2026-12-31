@@ -124,24 +124,26 @@ enum LaunchFiles {
   // An accessory app doesn't get the standard Edit menu from a storyboard.
   private func configureEditing() {
     let main = NSMenu()
-    let edit = NSMenu(title: "Правка")
+    let edit = NSMenu(title: tr("Правка", "Edit"))
     for (title, selector, key) in [
-      ("Отменить", Selector(("undo:")), "z"), ("Вернуть", Selector(("redo:")), "Z"),
-      ("Вырезать", #selector(NSText.cut(_:)), "x"), ("Копировать", #selector(NSText.copy(_:)), "c"),
-      ("Вставить", #selector(NSText.paste(_:)), "v"),
-      ("Выбрать всё", #selector(NSText.selectAll(_:)), "a"),
+      (tr("Отменить", "Undo"), Selector(("undo:")), "z"),
+      (tr("Вернуть", "Redo"), Selector(("redo:")), "Z"),
+      (tr("Вырезать", "Cut"), #selector(NSText.cut(_:)), "x"),
+      (tr("Копировать", "Copy"), #selector(NSText.copy(_:)), "c"),
+      (tr("Вставить", "Paste"), #selector(NSText.paste(_:)), "v"),
+      (tr("Выбрать всё", "Select All"), #selector(NSText.selectAll(_:)), "a"),
     ] {
       edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
     }
     let application = NSMenu()
-    application.addItem(withTitle: "Скрыть окно", action: #selector(NSWindow.performClose(_:)),
-                        keyEquivalent: "w")
-    application.addItem(withTitle: "Свернуть в строку меню",
+    application.addItem(withTitle: tr("Скрыть окно", "Hide Window"),
+                        action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    application.addItem(withTitle: tr("Свернуть в строку меню", "Minimize to Menu Bar"),
                         action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-    application.addItem(withTitle: "Завершить DickTator", action: #selector(NSApp.terminate(_:)),
-                        keyEquivalent: "q")
+    application.addItem(withTitle: tr("Завершить DickTator", "Quit DickTator"),
+                        action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
     main.addItem(withTitle: "DickTator", action: nil, keyEquivalent: "").submenu = application
-    main.addItem(withTitle: "Правка", action: nil, keyEquivalent: "").submenu = edit
+    main.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
     NSApp.mainMenu = main
   }
 

@@ -16,22 +16,25 @@ struct StudioLane: Identifiable, Equatable {
   func title(_ inputs: [Microphone]) -> String {
     switch source {
     case .microphone(let uid):
-      if uid.isEmpty { return "Системный микрофон" }
-      return inputs.first(where: { $0.uid == uid })?.name ?? "Микрофон недоступен"
+      if uid.isEmpty { return tr("Системный микрофон", "System microphone") }
+      return inputs.first(where: { $0.uid == uid })?.name ?? tr("Микрофон недоступен", "Microphone unavailable")
     case .application(let app): return app.title
-    case .system: return "Весь звук Mac"
-    case nil: return microphone ? "Микрофон выключен" : "Выбрать приложение"
+    case .system: return tr("Весь звук Mac", "All Mac audio")
+    case nil:
+      return microphone ? tr("Микрофон выключен", "Microphone off") : tr("Выбрать приложение", "Choose app")
     }
   }
 }
 
 @MainActor final class StudioJob: ObservableObject {
+  private static let subtitleKey = "studio.file.subtitleLanguage"
   let page: StudioPage
   let preferences: UserDefaults
   @Published var lanes: [StudioLane]
   @Published var mics = [Microphone]()
   @Published var processes = [OutputProcess]()
-  @Published var language: Language
+  @Published private var speechLanguage: Language
+  @Published private var textLanguage: Language
   @Published var translate: Bool
   @Published var floating: Bool {
     didSet {
@@ -87,10 +90,31 @@ struct StudioLane: Identifiable, Equatable {
   var mayPlay: () -> Bool = { true }
   var isProject: Bool { page == .file && file?.pathExtension.lowercased() == "dicktator" }
   var isSubtitle: Bool { page == .file && ["srt", "vtt"].contains(file?.pathExtension.lowercased() ?? "") }
+  var supportsAutomaticLanguage: Bool {
+    page.streams || (page == .file && !isSubtitle && !isProject)
+  }
+  var languageOptions: [Language] { supportsAutomaticLanguage ? Language.allCases : Language.explicit }
+  // A subtitle's translation direction must not overwrite the speech setting
+  // when a user alternates between subtitles and media in the same window.
+  var language: Language {
+    get { supportsAutomaticLanguage ? speechLanguage : textLanguage }
+    set {
+      if supportsAutomaticLanguage {
+        if speechLanguage != newValue { speechLanguage = newValue }
+      } else if newValue != .automatic && textLanguage != newValue {
+        textLanguage = newValue
+      }
+    }
+  }
+  func sourceLanguage(for cue: StudioSnapshot.Cue) -> Language {
+    if tracks.indices.contains(cue.track), let source = Language(rawValue: tracks[cue.track].language),
+       source != .automatic { return source }
+    return cue.language.flatMap(Language.init(rawValue:)) ?? .automatic
+  }
   var canProcessFile: Bool { file != nil && !probing && (isProject || isSubtitle || selectedTrack != nil) }
   var actionTitle: String {
-    if page == .text || (isSubtitle && translate) { return "Перевести" }
-    return isProject || isSubtitle ? "Открыть" : "Распознать"
+    if page == .text || (isSubtitle && translate) { return tr("Перевести", "Translate") }
+    return isProject || isSubtitle ? tr("Открыть", "Open") : tr("Распознать", "Transcribe")
   }
   var fileLabel: String? {
     guard let file else { return nil }
@@ -113,8 +137,17 @@ struct StudioLane: Identifiable, Equatable {
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
+  var needsMicrophonePermission: Bool {
+    switch StudioCaptureIssue(rawValue: error) {
+    case .noInput, .blocked, .denied: return true
+    default: return false
+    }
+  }
   var feedback: String? {
-    [playbackError, error, message, confirmation].first { !$0.isEmpty }
+    if !playbackError.isEmpty { return playbackError }
+    if !error.isEmpty { return StudioCaptureIssue(rawValue: error)?.message ?? error }
+    if !message.isEmpty { return message }
+    return confirmation.isEmpty ? nil : confirmation
   }
   var confirmed: Bool {
     playbackError.isEmpty && error.isEmpty && message.isEmpty && !confirmation.isEmpty
@@ -129,39 +162,47 @@ struct StudioLane: Identifiable, Equatable {
   }
   var preparationHint: String? {
     guard preparingAudio else { return nil }
-    if consent != nil { return "Разреши доступ к микрофону в окне macOS." }
-    if lanes.contains(where: { $0.source?.mic == false }) {
-      return "Подключаю звук. Если macOS запросит доступ, подтверди его в системном окне."
+    if consent != nil {
+      return tr("Разреши доступ к микрофону в окне macOS.", "Allow microphone access in the macOS dialog.")
     }
-    return "Подключаю микрофон…"
+    if lanes.contains(where: { $0.source?.mic == false }) {
+      return tr("Подключаю звук. Если macOS запросит доступ, подтверди его в системном окне.",
+                "Connecting audio. If macOS asks for access, allow it in the system dialog.")
+    }
+    return tr("Подключаю микрофон…", "Connecting microphone…")
   }
   var activity: String {
-    if consent != nil { return "Жду разрешения…" }
-    if stopping || snapshot.finishing { return "Завершаю…" }
-    if running && snapshot.paused { return "Пауза" }
+    if consent != nil { return tr("Жду разрешения…", "Waiting for permission…") }
+    if stopping || snapshot.finishing { return tr("Завершаю…", "Finishing…") }
+    if running && snapshot.paused { return tr("Пауза", "Paused") }
     if running && session == nil && snapshot.durationMs == 0 {
-      return page.streams ? "Подключаю…" : "Подготовка…"
+      return page.streams ? tr("Подключаю…", "Connecting…") : tr("Подготовка…", "Preparing…")
     }
     if page.streams && !snapshot.done {
-      if lanes.allSatisfy({ $0.source == nil }) { return "Нет источников" }
+      if lanes.allSatisfy({ $0.source == nil }) { return tr("Нет источников", "No sources") }
       if lanes.allSatisfy({ $0.source == nil || $0.muted }) {
-        return running && page == .record ? "Запись без звука" : "Всё заглушено"
+        return running && page == .record
+          ? tr("Запись без звука", "Recording muted") : tr("Всё заглушено", "All tracks muted")
       }
     }
-    if running && page.streams { return page == .record ? "Идёт запись" : "Слушаю" }
-    if running && isSubtitle && translate { return "Перевожу…" }
-    if running && (isProject || isSubtitle) { return "Открываю…" }
-    if running { return page == .text ? "Перевожу…" : "Распознаю…" }
-    if snapshot.done {
-      if !error.isEmpty { return "Обработка прервана" }
-      if snapshot.error == "Обработка отменена" { return "Отменено" }
-      return page == .record ? "Запись завершена" : "Готово"
+    if running && page.streams {
+      return page == .record ? tr("Идёт запись", "Recording") : tr("Слушаю", "Listening")
     }
-    return page == .record ? "Готов к записи" : "Готов к работе"
+    if running && (page == .text || (isSubtitle && translate)) { return tr("Перевожу…", "Translating…") }
+    if running && (isProject || isSubtitle) { return tr("Открываю…", "Opening…") }
+    if running { return tr("Распознаю…", "Transcribing…") }
+    if snapshot.done {
+      if !error.isEmpty { return tr("Обработка прервана", "Processing interrupted") }
+      if snapshot.error == "Обработка отменена" { return tr("Отменено", "Canceled") }
+      return page == .record ? tr("Запись завершена", "Recording complete") : tr("Готово", "Done")
+    }
+    return page == .record ? tr("Готов к записи", "Ready to record") : tr("Готов к работе", "Ready")
   }
   var activityLabel: String {
     guard page == .record else { return page.title + " · " + activity }
-    if running && snapshot.paused && !stopping && !snapshot.finishing { return "Запись на паузе" }
+    if running && snapshot.paused && !stopping && !snapshot.finishing {
+      return tr("Запись на паузе", "Recording paused")
+    }
     return activity
   }
 
@@ -209,9 +250,15 @@ struct StudioLane: Identifiable, Equatable {
     self.makeCapture = makeCapture
     self.preferences = preferences
     self.resources = resources
-    language = Language(rawValue: preferences.string(forKey: "studio.\(page.rawValue).language") ?? "") ?? .russian
-    let microphone = Language(rawValue: preferences.string(forKey: "studio.mic") ?? "") ?? .russian
-    let application = Language(rawValue: preferences.string(forKey: "studio.app") ?? "") ?? .english
+    func saved(_ key: String) -> Language? {
+      preferences.string(forKey: key).flatMap(Language.init(rawValue:))
+    }
+    let previous = saved("studio.\(page.rawValue).language") ?? .automatic
+    speechLanguage = previous
+    let direction = page == .file ? saved(Self.subtitleKey) ?? previous : previous
+    textLanguage = direction == .automatic ? .russian : direction
+    let microphone = page.streams ? saved("studio.mic") ?? .automatic : .automatic
+    let application = page.streams ? saved("studio.app") ?? .automatic : .automatic
     lanes = [
       StudioLane(microphone: true, source: .microphone(""), language: microphone),
       StudioLane(microphone: false, source: nil, language: application),
@@ -301,7 +348,8 @@ struct StudioLane: Identifiable, Equatable {
 
   func chooseAudio() {
     let panel = NSOpenPanel()
-    panel.title = "Выбери медиа, субтитры или проект DickTator"
+    panel.title = tr("Выбери медиа, субтитры или проект DickTator",
+                     "Choose Media, Subtitles, or a DickTator Project")
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
     panel.allowedContentTypes = Self.extensions.compactMap { UTType(filenameExtension: $0) }
@@ -316,7 +364,8 @@ struct StudioLane: Identifiable, Equatable {
   func selectAudio(_ url: URL) {
     guard !hasSuspendedEdits, !running, !saving, editing == nil else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
-      error = "Выбери медиафайл, субтитры SRT или WebVTT либо проект DickTator."
+      error = tr("Выбери медиафайл, субтитры SRT или WebVTT либо проект DickTator.",
+                 "Choose a media file, SRT or WebVTT subtitles, or a DickTator project.")
       return
     }
     clear()
@@ -352,12 +401,11 @@ struct StudioLane: Identifiable, Equatable {
 
   func chooseTrack(_ id: UInt32) {
     guard !running, !saving, editing == nil, id != selectedTrack,
-          let stream = mediaTracks.first(where: { $0.id == id }) else { return }
+          mediaTracks.contains(where: { $0.id == id }) else { return }
+    // Container tags are shown in the picker. They may be wrong, and must
+    // never replace either automatic recognition or an explicit choice.
     clear()
     selectedTrack = id
-    if let hint = stream.language, let value = Language(rawValue: hint) {
-      language = value
-    }
   }
 
   private func chooseFolder(_ prompt: String, completion: @escaping (URL) -> Void) {
@@ -372,16 +420,17 @@ struct StudioLane: Identifiable, Equatable {
     }
   }
   func setOutputFolder() {
-    chooseFolder("Выбрать папку") { [weak self] url in
+    chooseFolder(tr("Выбрать папку", "Choose Folder")) { [weak self] url in
       guard let self, !self.running else { return }
       self.output = url
       self.preferences.set(url, forKey: "studio.folder")
     }
   }
 
-  private func parameters() throws -> (StudioConfig, [StudioSource]) {
+  func parameters() throws -> (StudioConfig, [StudioSource]) {
     var sources: [StudioSource] = []
     var tracks: [StudioTrack] = []
+    let stream = mediaTracks.first { $0.id == selectedTrack }
     if page.streams {
       let selected = lanes.filter { $0.source != nil }
       sources = selected.compactMap(\.source)
@@ -390,43 +439,59 @@ struct StudioLane: Identifiable, Equatable {
         StudioTrack(name: $0.title(mics), language: $0.language.rawValue)
       }
     } else {
-      if page == .file && !canProcessFile { throw StudioError("Выбери файл и укажи дорожку, если их несколько.") }
-      if page == .text && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        throw StudioError("Введи текст для перевода.")
+      if page == .file && !canProcessFile {
+        throw StudioError(tr("Выбери файл и укажи дорожку, если их несколько.",
+                             "Choose a file and select a track if it has more than one."))
       }
-      let stream = mediaTracks.first { $0.id == selectedTrack }
-      let label = mediaTracks.count > 1 ? stream?.label : nil
-      let name = isSubtitle ? "Субтитры" : (page == .file ? "Файл" : "Текст")
+      if page == .text && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw StudioError(tr("Введи текст для перевода.", "Enter text to translate."))
+      }
+      let label = mediaTracks.count > 1 ? stream?.displayLabel : nil
+      let name = isSubtitle ? tr("Субтитры", "Subtitles")
+        : (page == .file ? tr("Файл", "File") : tr("Текст", "Text"))
       tracks = [StudioTrack(name: label ?? name, language: language.rawValue)]
     }
+    // Container tags are hints for very short, ambiguous speech only.
+    let automatic = tracks.contains { $0.language == Language.automatic.rawValue }
     let config = StudioConfig(
       mode: page.rawValue, tracks: tracks, translate: translate || page == .text,
       input: file?.path, output: page == .record ? output.path : nil,
       audioTrack: page == .file ? selectedTrack : nil,
       initialGain: initialGain,
-      text: page == .text ? input : "")
+      text: page == .text ? input : "",
+      fallbackLanguage: automatic ? (stream?.language ?? InterfaceLanguage.current.rawValue) : nil)
     return (config, sources)
   }
 
   func start() {
     guard !hasSuspendedEdits, !running, !saving, editing == nil else { return }
     guard canStart() else {
-      error = "Сначала останови активную запись или диктовку."
+      error = tr("Сначала останови активную запись или диктовку.", "Stop recording or dictating first.")
       return
     }
     error = ""
     do {
       let (config, sources) = try parameters()
-      guard let resources else { throw StudioError("Не удалось найти ресурсы приложения.") }
+      guard let resources else {
+        throw StudioError(tr("Не удалось найти ресурсы приложения.", "Couldn’t find the app’s resources."))
+      }
       cancelRefresh()
       if sources.contains(where: \.mic) && !PermissionManager.microphone {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
-          throw StudioError("Открой доступ к микрофону в системных настройках или отключи его в списке.")
+          throw StudioCaptureIssue.blocked
         }
         requestMicrophone(for: sources) { await AVCaptureDevice.requestAccess(for: .audio) }
         return
       }
-      preferences.set(language.rawValue, forKey: "studio.\(page.rawValue).language")
+      if !isProject {
+        // Older versions shared one language between audio and subtitles.
+        // Preserve that direction before replacing it with a speech choice.
+        if page == .file && !isSubtitle && preferences.object(forKey: Self.subtitleKey) == nil {
+          preferences.set(textLanguage.rawValue, forKey: Self.subtitleKey)
+        }
+        let key = isSubtitle ? Self.subtitleKey : "studio.\(page.rawValue).language"
+        preferences.set(language.rawValue, forKey: key)
+      }
       preferences.set(translate, forKey: "studio.\(page.rawValue).translate")
       if page.streams {
         preferences.set(lanes[0].language.rawValue, forKey: "studio.mic")
@@ -443,7 +508,7 @@ struct StudioLane: Identifiable, Equatable {
         guard let self, self.capture === capture else { return }
         switch result {
         case .failure(let error):
-          if !self.stopping { self.error = error.localizedDescription }
+          if !self.stopping { self.error = StudioCaptureIssue.reason(error) }
           self.finished()
         case .success(let session):
           self.session = session
@@ -453,7 +518,7 @@ struct StudioLane: Identifiable, Equatable {
         }
       }
     } catch {
-      self.error = error.localizedDescription
+      self.error = StudioCaptureIssue.reason(error)
     }
   }
 
@@ -472,8 +537,8 @@ struct StudioLane: Identifiable, Equatable {
         try await Task.detached(priority: .userInitiated) { try StudioSource.validate(sources) }.value
         guard self?.consent == token else { return }
         let granted = await authorize()
-        issue = granted ? nil : "Нет доступа к микрофону. Можно выбрать только звук приложения."
-      } catch { issue = error.localizedDescription }
+        issue = granted ? nil : StudioCaptureIssue.denied.rawValue
+      } catch { issue = StudioCaptureIssue.reason(error) }
       guard let self, self.consent == token else { return }
       self.consent = nil
       self.running = false
@@ -532,20 +597,22 @@ struct StudioLane: Identifiable, Equatable {
       if state.finishing && !stopping { stop() }
       guard state.done else { return }
       if let restored = state.restored { tracks = restored.tracks }
-      error = state.error == "Обработка отменена" ? "" : state.error
+      error = state.error == "Обработка отменена" ? "" : studioMessage(state.error)
       if state.restored?.recovery == true && error.isEmpty {
-        message = "Запись восстановлена. Последние фразы могут отсутствовать."
+        message = tr("Запись восстановлена. Последние фразы могут отсутствовать.",
+                     "Recording recovered. The last few phrases may be missing.")
       } else if state.count == 0 && error.isEmpty && state.error.isEmpty {
         message = state.meters.contains(where: \.active) || page == .file
-          ? "Речь не распознана. Проверь язык и уровень звука."
-          : "Нет звука. Проверь источник и разрешения."
+          ? tr("Речь не распознана. Проверь язык и уровень звука.",
+               "No speech detected. Check the language and audio level.")
+          : tr("Нет звука. Проверь источник и разрешения.", "No audio. Check the source and permissions.")
       } else if page.streams && state.meters.contains(where: { !$0.active }) && error.isEmpty {
         let quiet = zip(tracks, state.meters).filter { !$0.1.active }.map { $0.0.name }
-        message = "Без звука · " + quiet.joined(separator: ", ")
+        message = tr("Без звука", "No audio") + " · " + quiet.joined(separator: ", ")
       }
       finished(readHistory: state.count > 0)
     } catch {
-      self.error = "Не удалось получить результат."
+      self.error = tr("Не удалось получить результат.", "Couldn’t load the result.")
       session.stop()
       finished()
     }
@@ -597,7 +664,7 @@ struct StudioLane: Identifiable, Equatable {
           if !self.suppressResults {
             switch result {
             case .success(let cues): self.history = cues
-            case .failure: self.error = "Не удалось получить результат."
+            case .failure: self.error = tr("Не удалось получить результат.", "Couldn’t load the result.")
             }
           }
           self.complete()
@@ -779,14 +846,14 @@ struct StudioLane: Identifiable, Equatable {
       $0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }) {
       edit(at: bad.index)
-      error = "Введи текст оригинала."
+      error = tr("Введи текст оригинала.", "Enter the original text.")
       return
     }
     dismissFeedback()
     do {
       let job = try session.suggest(Array(corrections.values),
                                     models: resources.appendingPathComponent("Translations"))
-      translationProgress = "Остановить"
+      translationProgress = tr("Остановить", "Stop")
       translationTask = Task { [weak self] in
         while !Task.isCancelled && self != nil {
           do {
@@ -795,10 +862,10 @@ struct StudioLane: Identifiable, Equatable {
               self?.accept(status)
               return
             }
-            let label = "Стоп · \(status.completed) / \(status.total)"
+            let label = tr("Стоп", "Stop") + " · \(status.completed) / \(status.total)"
             if self?.translationProgress != label { self?.translationProgress = label }
           } catch {
-            self?.error = "Не удалось получить перевод."
+            self?.error = tr("Не удалось получить перевод.", "Couldn’t load the translation.")
             self?.cancelTranslation()
             return
           }
@@ -811,7 +878,7 @@ struct StudioLane: Identifiable, Equatable {
   private func accept(_ status: StudioSuggestions.Status) {
     cancelTranslation()
     guard editing != nil else { return }
-    guard status.error.isEmpty else { error = status.error; return }
+    guard status.error.isEmpty else { error = studioMessage(status.error); return }
     var next = corrections
     for item in status.suggestions where history.indices.contains(item.index) {
       let cue = history[item.index]
@@ -821,7 +888,8 @@ struct StudioLane: Identifiable, Equatable {
       next[item.index] = edit.original == cue.original && edit.translated == cue.translated ? nil : edit
     }
     corrections = next
-    confirmation = "Заполнено переводов · \(status.suggestions.count) из \(status.total)"
+    confirmation = tr("Заполнено переводов · \(status.suggestions.count) из \(status.total)",
+                      "Translations added · \(status.suggestions.count) of \(status.total)")
   }
 
   func endEditing() {
@@ -838,7 +906,7 @@ struct StudioLane: Identifiable, Equatable {
     guard let session, editing != nil, !saving, translationProgress == nil, !corrections.isEmpty else { return }
     if recordingProject { persistCorrections(to: nil) }
     else {
-      chooseFolder("Сохранить копию") { [weak self] url in
+      chooseFolder(tr("Сохранить копию", "Save a Copy")) { [weak self] url in
         guard let self, self.session === session else { return }
         self.persistCorrections(to: url)
       }
@@ -850,7 +918,7 @@ struct StudioLane: Identifiable, Equatable {
     let edits = Array(corrections.values)
     if let empty = edits.first(where: { $0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
       edit(at: empty.index)
-      error = "Введи текст оригинала."
+      error = tr("Введи текст оригинала.", "Enter the original text.")
       return
     }
     pausePlayback()
@@ -881,7 +949,7 @@ struct StudioLane: Identifiable, Equatable {
             self.query = ""
             self.copied = nil
             self.error = ""
-            self.confirmation = "Копия сохранена · " + (snapshot.revision ?? "DickTator")
+            self.confirmation = tr("Копия сохранена", "Copy saved") + " · " + (snapshot.revision ?? "DickTator")
           case .failure(let error): self.error = error.localizedDescription
           }
         }
@@ -911,7 +979,7 @@ struct StudioLane: Identifiable, Equatable {
       } catch {
         guard !Task.isCancelled else { return }
         self?.searchTask = nil
-        self?.error = "Не удалось найти фразы в расшифровке."
+        self?.error = tr("Не удалось найти фразы в расшифровке.", "Couldn’t search the transcript.")
       }
     }
   }
@@ -951,7 +1019,7 @@ struct StudioLane: Identifiable, Equatable {
     playbackError = ""
     guard resume, let session else { return }
     guard mayPlay() else {
-      playbackError = "Сначала останови запись или диктовку."
+      playbackError = tr("Сначала останови запись или диктовку.", "Stop recording or dictating first.")
       return
     }
     if positionMs == snapshot.durationMs { positionMs = 0 }
@@ -981,7 +1049,7 @@ struct StudioLane: Identifiable, Equatable {
 
   func showWavFolder() {
     if let wavFolder, !NSWorkspace.shared.open(wavFolder) {
-      error = "Не удалось открыть папку WAV."
+      error = tr("Не удалось открыть папку WAV.", "Couldn’t open the WAV folder.")
     }
   }
 
@@ -989,7 +1057,7 @@ struct StudioLane: Identifiable, Equatable {
     guard let content = session?.text(translated: translated), !content.isEmpty else { return }
     board.clearContents()
     guard board.setString(content, forType: .string) else {
-      error = "Не удалось скопировать текст."
+      error = tr("Не удалось скопировать текст.", "Couldn’t copy the text.")
       return
     }
     copied = translated
@@ -1020,7 +1088,7 @@ struct StudioLane: Identifiable, Equatable {
   func openResult() {
     if let path = snapshot.folder {
       if !NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) {
-        error = "Не удалось открыть папку."
+        error = tr("Не удалось открыть папку.", "Couldn’t open the folder.")
       }
     }
   }
@@ -1028,7 +1096,7 @@ struct StudioLane: Identifiable, Equatable {
     if let wav { wav.cancel(); return }
     guard let session, !saving, editing == nil, reviewable else { return }
     let track = solo
-    chooseFolder("Сохранить WAV") { [weak self] url in
+    chooseFolder(tr("Сохранить WAV", "Save WAV")) { [weak self] url in
       guard let self, self.session === session, self.solo == track else { return }
       self.exportAudio(to: url)
     }
@@ -1061,7 +1129,7 @@ struct StudioLane: Identifiable, Equatable {
         else {
           switch result {
           case .success(let url):
-            self.confirmation = "WAV сохранён · " + url.lastPathComponent
+            self.confirmation = tr("WAV сохранён", "WAV saved") + " · " + url.lastPathComponent
             self.wavFolder = url
           case .failure(let error): self.error = error.localizedDescription
           }
@@ -1073,7 +1141,7 @@ struct StudioLane: Identifiable, Equatable {
 
   func export() {
     guard let session, !running, !saving else { return }
-    chooseFolder("Сохранить сюда") { [weak self] url in
+    chooseFolder(tr("Сохранить сюда", "Save Here")) { [weak self] url in
       guard let self, self.session === session, !self.running, !self.saving else { return }
       self.saving = true
       self.stateChanged()

@@ -1,3 +1,4 @@
+import Core
 import SwiftUI
 
 /// The original session remains playable until the user saves a separate version.
@@ -15,12 +16,14 @@ struct StudioEditor: View {
   private enum Field { case original, translation }
 
   var body: some View {
-    let code = track.language.uppercased()
+    let source = job.sourceLanguage(for: cue)
+    let target: Language = source == .russian ? .english : .russian
+    let showLanguage = Language.explicit.contains(source)
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 12) {
-        Text("Правка фраз").font(.system(size: 15, weight: .semibold))
+        Text(tr("Правка фраз", "Edit phrases")).font(.system(size: 15, weight: .semibold))
         if !job.corrections.isEmpty {
-          Text("Изменено · \(job.corrections.count)")
+          Text(tr("Изменено · \(job.corrections.count)", "Edited · \(job.corrections.count)"))
             .foregroundStyle(p.accent).font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 9).frame(height: 24)
             .background(p.accent.opacity(0.09), in: Capsule())
@@ -41,35 +44,38 @@ struct StudioEditor: View {
           Spacer(minLength: 1)
           if job.corrections[index] != nil {
             Button(action: job.resetPhrase) {
-              Label("Сбросить правки", systemImage: "arrow.uturn.backward")
+              Label(tr("Сбросить правки", "Reset edits"), systemImage: "arrow.uturn.backward")
                 .foregroundStyle(p.secondary)
             }
             .buttonStyle(StudioPress()).disabled(job.translationProgress != nil)
-            .help("Вернуть исходный текст и перевод этой фразы")
+            .help(tr("Вернуть исходный текст и перевод этой фразы", "Restore this phrase and its translation"))
           }
         }.frame(height: 24)
-        field("Оригинал · " + code, key: \.original)
-        field("Перевод · " + (code == "RU" ? "EN" : "RU"), key: \.translated)
+        field(tr("Оригинал", "Original") + (showLanguage ? " · " + source.shortName : ""), key: \.original)
+        field(tr("Перевод", "Translation") + (showLanguage ? " · " + target.shortName : ""), key: \.translated)
       }
       .padding(.horizontal, 17).padding(.top, 8)
       HStack(spacing: 12) {
         Text(job.recordingProject
-             ? "Копия появится рядом с записью. Оригинал и WAV сохранятся."
-             : "В копию войдут текст и субтитры без звука.")
+             ? tr("Копия появится рядом с записью. Оригинал и WAV сохранятся.",
+                  "The copy is saved next to the recording. Originals stay intact.")
+             : tr("В копию войдут текст и субтитры без звука.", "The copy includes text and subtitles only."))
           .font(.system(size: 12)).foregroundStyle(p.secondary)
           .fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 0)
-        Button("Отмена") {
+        Button(tr("Отмена", "Cancel")) {
           if job.translationProgress != nil { job.translateGaps() }
           else if job.corrections.isEmpty { job.endEditing() }
           else { discarding = true }
         }
         .buttonStyle(PulseButton()).keyboardShortcut(.cancelAction)
-        .help(job.translationProgress == nil ? "Выйти из редактора" : "Остановить перевод")
-        Button(job.saving ? "Сохраняю…" : "Сохранить копию", action: job.saveCorrections)
+        .help(job.translationProgress == nil
+              ? tr("Выйти из редактора", "Exit editor") : tr("Остановить перевод", "Stop translating"))
+        Button(job.saving ? tr("Сохраняю…", "Saving…") : tr("Сохранить копию", "Save a copy"),
+               action: job.saveCorrections)
           .buttonStyle(PulseButton(primary: true)).keyboardShortcut("s", modifiers: .command)
           .disabled(job.translationProgress != nil || job.corrections.isEmpty)
-          .help("Сохранить копию · ⌘S")
+          .help(tr("Сохранить копию · ⌘S", "Save a copy · ⌘S"))
       }
       .frame(height: 63).padding(.horizontal, 17)
     }
@@ -85,14 +91,14 @@ struct StudioEditor: View {
       if !Task.isCancelled { focus = lastField }
     }
     .onChange(of: focus) { if let focus { lastField = focus } }
-    .alert("Отменить все правки?", isPresented: $discarding) {
-      Button("Продолжить правку", role: .cancel) {}
-      Button("Отменить правки", role: .destructive, action: job.endEditing)
+    .alert(tr("Отменить все правки?", "Discard all edits?"), isPresented: $discarding) {
+      Button(tr("Продолжить правку", "Keep editing"), role: .cancel) {}
+      Button(tr("Отменить правки", "Discard edits"), role: .destructive, action: job.endEditing)
     }
   }
 
   private func arrow(_ destination: Int, previous: Bool) -> some View {
-    let action = previous ? "Предыдущая фраза" : "Следующая фраза"
+    let action = previous ? tr("Предыдущая фраза", "Previous phrase") : tr("Следующая фраза", "Next phrase")
     return Button { job.edit(at: destination) } label: {
       Image(systemName: previous ? "chevron.left" : "chevron.right")
         .frame(width: 28, height: 28)
@@ -116,10 +122,13 @@ struct StudioEditor: View {
         Text(title).foregroundStyle(field == .original ? p.ink : p.mint)
         if field == .translation {
           Spacer()
-          Button(job.translationProgress ?? "Перевести пустые поля", action: job.translateGaps)
+          let fill = tr("Перевести пустые поля", "Fill missing translations")
+          Button(job.translationProgress ?? fill, action: job.translateGaps)
             .buttonStyle(StudioPress()).foregroundStyle(p.accent).monospacedDigit()
-            .help(job.translationProgress != nil ? "Остановить перевод без изменений"
-                  : "Перевести все фразы без перевода. Заполненные поля сохранятся.")
+            .help(job.translationProgress != nil
+                  ? tr("Остановить перевод без изменений", "Stop translating without applying changes")
+                  : tr("Перевести все фразы без перевода. Заполненные поля сохранятся.",
+                       "Fill empty translations. Keep existing translations."))
         }
       }
       Group {

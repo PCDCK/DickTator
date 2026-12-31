@@ -308,12 +308,20 @@ impl Sheet {
         if g.screen.page != DICTATION {
             result(&mut b, g, p);
         }
-        for id in [302, FIRST_LANG, FIRST_LANG + 2, FIRST_LANG + 4, SOURCE_RU] {
-            if let Some((x, y, w, h)) = g.position(id) {
+        for (id, auto) in [
+            (302, SPEECH_AUTO),
+            (FIRST_LANG, AUTO_LANE),
+            (FIRST_LANG + 2, AUTO_LANE + 1),
+            (FIRST_LANG + 4, LAST_AUTO_LANE),
+            (SOURCE_RU, SOURCE_AUTO),
+        ] {
+            if let Some((x, y, _, h)) = g.position(auto).or_else(|| g.position(id))
+                && let Some((last, _, width, _)) = g.position(id + 1)
+            {
                 let f = [
                     x as f32 - 2.,
                     y as f32 - 2.,
-                    (2 * w + 6) as f32,
+                    (last + width - x + 4) as f32,
                     (h + 4) as f32,
                 ];
                 b.panel(f, 19., &ink(p.ink, if p.dark { 30 } else { 17 }));

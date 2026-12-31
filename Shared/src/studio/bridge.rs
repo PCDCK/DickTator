@@ -9,6 +9,14 @@ use std::{
     ptr, slice,
 };
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_english_message(message: *const c_char) -> *mut c_char {
+    // SAFETY: the caller provides a UTF-8 C string for the duration of the call.
+    unsafe { utf8(message) }
+        .and_then(crate::messages::english_message)
+        .map_or(ptr::null_mut(), owned)
+}
+
 fn owned(text: impl Into<Vec<u8>>) -> *mut c_char {
     CString::new(text).map_or(ptr::null_mut(), CString::into_raw)
 }

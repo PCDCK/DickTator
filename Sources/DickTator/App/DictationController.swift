@@ -16,12 +16,13 @@ extension AudioCaptureService: DictationAudio {}
 protocol DictationDisplay: AnyObject {
   func begin(_ code: String)
   func volume(_ value: Float)
-  func draft(_ text: String)
+  func draft(_ text: String, language: Language?)
   func processing()
   func manual(
     _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void)
   func noSpeech()
   func microphoneError()
+  func modelError()
   func hide(immediate: Bool)
 }
 
@@ -104,7 +105,7 @@ final class DictationController {
         [weak self] event in
         self?.receive(event, token)
       }
-      overlay.begin(settings.language.rawValue)
+      overlay.begin(settings.language.shortName)
       update(.listening)
       clearTarget()
       // Manual mode never inspects the foreground field or changes its content.
@@ -141,15 +142,21 @@ final class DictationController {
     guard token == state.id else { return }
     switch event {
     case .started: state.started(token)
-    case .draft(let preview): if state.recording { overlay.draft(preview) }
+    case .draft(let preview, let language):
+      if state.recording { overlay.draft(preview, language: language) }
     case .volume(let value): if state.recording { overlay.volume(value) }
-    case .failed:
+    case .failed, .modelError:
       guard state.recording || state.phase == .processing else { return }
       audio.stop(token, cancel: true)
       clearTarget()
       state.fail()
-      update(.microphoneError)
-      overlay.microphoneError()
+      if case .modelError = event {
+        update(.modelError)
+        overlay.modelError()
+      } else {
+        update(.microphoneError)
+        overlay.microphoneError()
+      }
       expire(in: 3)
     case .final(let value):
       let text = InsertionPolicy.safeText(value)

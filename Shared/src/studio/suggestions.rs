@@ -98,11 +98,8 @@ fn translate(
     let mut context = std::vec::IntoIter::default();
     for (i, &(index, ref cue)) in phrases.iter().enumerate() {
         progress.check()?;
-        let lang = tracks
-            .get(cue.track)
-            .ok_or("Проверь язык дорожки.")?
-            .language
-            .as_str();
+        let track = tracks.get(cue.track).ok_or("Проверь язык дорожки.")?;
+        let lang = cue.source_language(track);
         let translator = match models.entry(lang) {
             Entry::Vacant(slot) => slot.insert(Translator::load(root, lang)?),
             Entry::Occupied(slot) => slot.into_mut(),
@@ -196,6 +193,7 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(i, text)| Cue {
+            language: None,
             track: i % 2,
             original: text.into(),
             translated: if i == 3 {
