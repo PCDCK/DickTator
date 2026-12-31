@@ -65,6 +65,10 @@ impl<'a, R: Recognize<'a>> Part<'a, R> {
         let mut cues = Phrases::new(self.index, translator);
         if let Some(start) = offset {
             cues.language = Some(language);
+            cues.alternate = self
+                .translations
+                .iter()
+                .find(|t| t.language != language.code());
             cues.offset_ms = super::ms(start);
         }
         self.current = Some((language, R::begin(self.models, language.code(), cues)?));

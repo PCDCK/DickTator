@@ -678,7 +678,7 @@ impl Fonts {
                 | SOURCE_RU..=SOURCE_EN => 1,
                 _ => 0,
             };
-            if matches!(id, 115 | TYPED | ORIGINAL | TRANS) {
+            if matches!(id, 115 | TYPED | ORIGINAL | TRANS | QUERY) {
                 edit::install(child, id);
             }
             if button(id) || combo(id) || controls::label(id) || id == SEEK {

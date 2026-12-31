@@ -1,10 +1,18 @@
-//! A native multiline edit keeps keyboard, IME, accessibility and undo.
+//! Native edits keep keyboard, IME, accessibility and undo.
 //! Only an empty prompt and the visibility of the standard scrollbar change.
 use super::*;
+
+fn query_hint() -> windows_sys::core::PCWSTR {
+    ui_wide!("Найти в тексте и переводе", "Search text and translation")
+}
 
 pub fn install(hwnd: HWND, id: i32) {
     unsafe {
         SetWindowSubclass(hwnd, Some(edit), 2, id as usize);
+        if id == QUERY {
+            // Keep the native cue available to accessibility clients in every theme.
+            SendMessageW(hwnd, EM_SETCUEBANNER, 1, query_hint() as isize);
+        }
     }
 }
 
@@ -17,7 +25,7 @@ fn content_rect(hwnd: HWND) -> RECT {
 }
 
 fn prompt(hwnd: HWND, dc: HDC, id: i32) {
-    if dc.is_null() || !matches!(id, 115 | TYPED) {
+    if dc.is_null() || !matches!(id, 115 | TYPED | QUERY) {
         return;
     }
     unsafe {
@@ -31,9 +39,15 @@ fn prompt(hwnd: HWND, dc: HDC, id: i32) {
         }
         SetBkMode(dc, TRANSPARENT as _);
         SetTextColor(dc, colors().dim);
-        let mut rect = content_rect(hwnd);
-        rect.left += layout::get().v(3);
-        let text = if id == TYPED {
+        let mut flags = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let mut rect = RECT::default();
+        let text = if id == QUERY {
+            GetClientRect(hwnd, &mut rect);
+            Canvas(dc).fill(rect, colors().field);
+            rect.left = (SendMessageW(hwnd, EM_GETMARGINS, 0, 0) & 0xffff) as i32;
+            flags |= DT_VCENTER;
+            query_hint()
+        } else if id == TYPED {
             ui_wide!("Введи текст…", "Enter text…")
         } else if IsDlgButtonChecked(GetParent(hwnd), 111) == BST_CHECKED {
             ui_wide!("Поставь курсор сюда", "Place the cursor here")
@@ -43,13 +57,11 @@ fn prompt(hwnd: HWND, dc: HDC, id: i32) {
                 "Copy the text from the panel and paste it here"
             )
         };
-        DrawTextW(
-            dc,
-            text,
-            -1,
-            &mut rect,
-            DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        if id != QUERY {
+            rect = content_rect(hwnd);
+        }
+        rect.left += layout::get().v(3);
+        DrawTextW(dc, text, -1, &mut rect, flags);
         RestoreDC(dc, saved);
     }
 }
@@ -92,6 +104,25 @@ unsafe extern "system" fn edit(
     data: usize,
 ) -> LRESULT {
     unsafe {
+        // The native cue uses system gray even on a dark background. Replace
+        // just its empty paint pass. BeginPaint/EndPaint protect the caret.
+        if data as i32 == QUERY {
+            if matches!(msg, WM_PAINT | WM_PRINTCLIENT)
+                && colors().dark
+                && GetWindowTextLengthW(hwnd) == 0
+            {
+                if msg == WM_PAINT {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
+                    prompt(hwnd, dc, QUERY);
+                    EndPaint(hwnd, &ps);
+                } else {
+                    prompt(hwnd, w as HDC, QUERY);
+                }
+                return 0;
+            }
+            return DefSubclassProc(hwnd, msg, w, l);
+        }
         let answer = DefSubclassProc(hwnd, msg, w, l);
         if data as i32 != 115 && matches!(msg, WM_SIZE | WM_SETTEXT | WM_SETFONT) {
             scroll(hwnd);

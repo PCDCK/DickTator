@@ -2,14 +2,15 @@
 use super::{MODEL, Result};
 use crate::{
     Files, Models,
-    weights::{Bytes, Weights, verified_file},
+    weights::{Bytes, EmbeddedCheck, Weights, verified_file},
 };
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, thread};
 
 const ASR: &str = "en-ru-uk.tzf";
 const VAD: &str = "silero_vad.onnx";
 static SPEECH: Weights<Models> = Weights::new();
+static ASR_BYTES: EmbeddedCheck = EmbeddedCheck::new();
+static VAD_BYTES: EmbeddedCheck = EmbeddedCheck::new();
 
 pub enum SpeechModel {
     Embedded {
@@ -58,10 +59,10 @@ impl SpeechModel {
         let verify = |retain| -> Result<(Bytes, Bytes)> {
             match &self {
                 Self::Embedded { asr, vad, .. } => {
-                    for (name, data) in [(ASR, *asr), (VAD, *vad)] {
-                        if pinned(name)? != format!("{:x}", Sha256::digest(data)) {
-                            return Err(MODEL);
-                        }
+                    if !ASR_BYTES.accepts(asr, pinned(ASR)?)
+                        || !VAD_BYTES.accepts(vad, pinned(VAD)?)
+                    {
+                        return Err(MODEL);
                     }
                     Ok((Bytes::Borrowed(asr), Bytes::Borrowed(vad)))
                 }

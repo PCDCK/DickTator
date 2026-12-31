@@ -128,6 +128,8 @@ impl Search {
 pub struct Project {
     pub mode: Mode,
     pub source: [Option<Source>; 3],
+    // Retain the endpoint ID while the lane is off. Empty selects the system default.
+    disabled_mic: String,
     pub languages: [usize; 3],
     // Captions have no acoustic evidence. Keep this separate across imports.
     subtitle_language: usize,
@@ -193,6 +195,7 @@ impl Project {
         Self {
             mode,
             source: [Some(Source::Mic(String::new())), None, None],
+            disabled_mic: String::new(),
             languages,
             subtitle_language: usize::from(
                 mode == Mode::File && settings::read("StudioSubtitle").as_deref() == Some("en"),
@@ -447,15 +450,73 @@ impl Project {
         }
         true
     }
+    pub fn can_stop(&self) -> bool {
+        self.running && !self.stopping && !self.state.finishing
+    }
     pub fn capturing(&self) -> bool {
-        self.running
-            && !self.stopping
+        self.can_stop()
             && self.mode.streams()
             && self.session.as_ref().is_some_and(|s| s.studio.is_some())
     }
-    pub fn choose_source(&mut self, lane: usize, source: Option<Source>) {
-        if self.running || self.source[lane] == source {
+    pub fn toggle_microphone(&mut self) {
+        if self.busy() {
             return;
+        }
+        let source = self.source[0]
+            .is_none()
+            .then(|| Source::Mic(std::mem::take(&mut self.disabled_mic)));
+        self.choose_source(0, source);
+    }
+
+    pub fn allows_app(&self, lane: usize, app: &super::loopback::Application) -> bool {
+        let other = match lane {
+            1 => 2,
+            2 if self.three => 1,
+            _ => return false,
+        };
+        match &self.source[other] {
+            Some(Source::Speakers) => false,
+            Some(Source::Application(selected)) => selected != app,
+            _ => true,
+        }
+    }
+
+    pub fn swap_apps(&mut self) {
+        if self.busy()
+            || !self.three
+            || !self.source[1..]
+                .iter()
+                .all(|s| matches!(s, Some(Source::Application(_))))
+        {
+            return;
+        }
+        self.source.swap(1, 2);
+        self.gain.swap(1, 2);
+        self.muted.swap(1, 2);
+        self.languages.swap(1, 2);
+        self.notice.clear();
+    }
+
+    pub fn choose_source(&mut self, lane: usize, source: Option<Source>) {
+        if self.busy() || self.source[lane] == source {
+            return;
+        }
+        // Validate again when consuming a queued selection. The other source
+        // may have changed since the picker opened.
+        match &source {
+            Some(Source::Application(app)) if !self.allows_app(lane, app) => return,
+            Some(Source::Speakers) if lane != 1 => return,
+            Some(Source::Speakers) => {
+                self.choose_source(2, None);
+                self.three = false;
+            }
+            Some(Source::Mic(_)) if lane != 0 => return,
+            None if lane == 0 => {
+                if let Some(Source::Mic(id)) = self.source[0].take() {
+                    self.disabled_mic = id;
+                }
+            }
+            _ => {}
         }
         self.source[lane] = source;
         self.gain[lane] = 100;
@@ -1090,6 +1151,47 @@ mod tests {
         assert_eq!(job.initial_gain(), [100, 125]);
         assert!(Project::new(Mode::File).initial_gain().is_empty());
     }
+
+    #[test]
+    fn microphone_power_restores_the_endpoint_without_changing_other_lanes() {
+        let mut job = Project::new(Mode::Record);
+        let usb = Some(Source::Mic("USB endpoint".into()));
+        job.choose_source(0, usb.clone());
+        job.choose_source(1, Some(Source::Speakers));
+        job.mix(1, 120, false);
+        job.toggle_microphone();
+        assert_eq!(job.source[0], None);
+        assert_eq!(job.initial_gain(), [120]);
+        job.toggle_microphone();
+        assert_eq!(job.source[0], usb);
+        assert_eq!(job.initial_gain(), [100, 120]);
+
+        // Off in the picker and the power button share one per-project choice.
+        job.choose_source(0, None);
+        job.clear();
+        job.toggle_microphone();
+        assert_eq!(job.source[0], usb);
+        job.choose_source(0, Some(Source::Mic(String::new())));
+        job.toggle_microphone();
+        job.toggle_microphone();
+        assert_eq!(job.source[0], Some(Source::Mic(String::new())));
+    }
+
+    #[test]
+    fn tray_stop_is_only_available_for_stoppable_work() {
+        let mut job = Project::new(Mode::File);
+        let (_tx, rx) = mpsc::channel();
+        job.save = Some(rx);
+        assert!(job.busy());
+        assert!(!job.can_stop());
+        job.save = None;
+        job.running = true;
+        assert!(job.can_stop());
+        job.stop();
+        assert!(job.busy());
+        assert!(!job.can_stop());
+    }
+
     #[test]
     fn single_stream_keeps_manual_language_and_only_complete_imports_offer_playback() {
         let mut job = Project::new(Mode::File);

@@ -548,7 +548,7 @@ impl App {
             return;
         }
         let title = if outcome == Outcome::Verify {
-            tr("Проверь вставку", "Check the inserted text")
+            tr("Проверь вставку", "Check pasted text")
         } else {
             tr("Текст готов", "Text ready")
         };
@@ -844,7 +844,7 @@ impl App {
                 WM_RBUTTONUP => self.action(
                     self.ui.menu(
                         self.prefs.language,
-                        self.studio.busy(),
+                        self.studio.can_stop(),
                         self.studio.paused(),
                         self.studio.can_pause(),
                     ),

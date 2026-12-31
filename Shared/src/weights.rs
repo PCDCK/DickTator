@@ -8,12 +8,39 @@ use std::{
     fs::File,
     io::Read,
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
 
 const WARM: Duration = Duration::from_secs(90);
+
+/// An immutable, process-lifetime image. Cache only the identity of the
+/// exact slice that passed verification, including its length and digest.
+/// Never use this for files, mmap views or addresses borrowed from an FFI caller.
+pub(crate) struct EmbeddedCheck(OnceLock<(&'static [u8], &'static str)>);
+
+impl EmbeddedCheck {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn accepts(&self, data: &'static [u8], expected: &'static str) -> bool {
+        if let Some(&(verified, digest)) = self.0.get()
+            && expected == digest
+            && std::ptr::eq(data, verified)
+        {
+            return true;
+        }
+        if format!("{:x}", Sha256::digest(data)) != expected {
+            return false;
+        }
+        // A different valid slice may have won a concurrent initialization.
+        // This caller has still verified its own bytes independently.
+        let _ = self.0.set((data, expected));
+        true
+    }
+}
 
 /// Verify even a warm request against the caller's model directory. Retain
 /// the exact verified bytes only on a cold load. Streaming the check avoids
@@ -137,6 +164,24 @@ impl<T: Send + Sync + 'static> Weights<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn embedded_verification_is_bound_to_the_slice_and_model() {
+        static IMAGE: &[u8] = b"embedded speech data";
+        let check = EmbeddedCheck::new();
+        let digest: &'static str =
+            Box::leak(format!("{:x}", Sha256::digest(IMAGE)).into_boxed_str());
+        let copy = Vec::from(IMAGE).leak();
+        assert!(!check.accepts(b"unverified", digest));
+        assert!(check.0.get().is_none());
+        assert!(check.accepts(IMAGE, digest));
+        assert!(check.accepts(IMAGE, digest));
+        assert!(!check.accepts(&IMAGE[..IMAGE.len() - 1], digest));
+        assert!(!check.accepts(IMAGE, "other model"));
+        assert!(!check.accepts(b"embedded speech datA", digest));
+        assert!(!std::ptr::eq(IMAGE, copy));
+        assert!(check.accepts(copy, digest));
+    }
 
     #[test]
     fn warm_and_cold_reads_check_the_same_contents() {

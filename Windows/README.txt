@@ -8,14 +8,23 @@ Translations и Licenses. Интернет, установщик и права �
 Для записи, субтитров, файлов и перевода нажми «Открыть студию».
 Кнопка «Компактный вид» возвращает к диктовке.
 
+Меню открываются на русском или английском по настройкам Windows.
+«Речь · Авто» распознаёт оба языка, даже если собеседники меняются.
+Говорите по очереди. Два голоса на одном микрофоне могут смешаться.
+На коротких репликах и без паузы проверь первые слова после смены языка.
+Нажми RU или EN, чтобы зафиксировать язык речи. Язык меню не изменится.
+
 Запись и субтитры
 1. Выбери микрофон или отключи его. Чтобы записать приложение, запусти в нём
    звук, нажми «Обновить» и выбери нужный процесс. Можно добавить ещё один.
+   «Поменять местами» меняет порядок приложений вместе с их настройками.
+   Кнопка питания возвращает выбранный микрофон, пока открыт этот сеанс.
    Для изоляции процесса и его дочерних процессов нужна сборка Windows 20348
    или новее. Выбор «Весь звук Windows» захватывает устройство вывода по
    умолчанию целиком. Этот вариант нужно выбрать явно.
-2. Для каждого источника укажи язык речи, RU или EN. Включи перевод, если
-   нужен второй язык. До старта проверь разрешения и согласие участников.
+2. Оставь «Авто» или выбери RU либо EN для каждого источника отдельно.
+   Включи перевод, чтобы получить русские и английские реплики на обоих
+   языках. До старта проверь разрешения и согласие участников.
 3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
    Нажми «Записать». Для каждой дорожки доступны уровень 25–200% и кнопка
    «Заглушить». Уровень и заглушение можно задать ещё до старта.
@@ -25,7 +34,9 @@ Translations и Licenses. Интернет, установщик и права �
 4. В отдельной папке сеанса появятся WAV для каждого источника, tracks.txt
    со списком дорожек и, если распознана речь, TXT, SRT и VTT. Дорожки длиннее
    часа разбиваются на части. При переводе двуязычного разговора ru.* и
-   en.* содержат все реплики на одном языке. Проверь свободное место.
+   en.* содержат все реплики на одном языке даже для одной дорожки, если
+   все реплики переведены. Проект с «Авто» можно открыть в версии
+   0.5 Preview 2 или новее. Проверь свободное место.
    Час с монофоническим микрофоном и двумя стереоприложениями при 48 кГц
    занимает около 1,73 ГБ. Со стереомикрофоном потребуется около 2,07 ГБ.
    Для стереовхода оба канала сохраняются в одном WAV. Распознавание
@@ -68,7 +79,8 @@ Translations и Licenses. Интернет, установщик и права �
   с несколькими дорожками укажи нужную. Проверь язык речи и нажми
   «Распознать». Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, MKV,
   WebM, OGG, AIFF и CAF результат зависит от кодека.
-• В «Файлах» можно открыть или перевести готовые субтитры SRT и WebVTT
+• Для субтитров задай исходный язык вручную. В «Файлах» можно открыть
+  или перевести готовые субтитры SRT и WebVTT
   в UTF-8 и SRT в UTF-16 с BOM. До 8 МиБ и 50 000 реплик. Точность до
   миллисекунды. Оформление и расположение строк в копию не переносятся.
   При переводе частей одного предложения учитывается продолжение в соседних
@@ -104,33 +116,41 @@ DickTator for Windows x64 · 0.5.0-preview.2
 Extract the entire ZIP and keep Translations and Licenses beside DickTator.exe.
 This unsigned preview runs locally without an installer or administrator rights.
 
-Dictation opens first. Hold your selected key while speaking.
-Choose Открыть студию for recording, captions, files and translation.
-Choose Компактный вид to return to dictation.
+The interface follows your Windows language preferences (English or Russian).
+Dictation opens first. Hold the selected key while speaking. Speech set to Auto
+allows Russian and English in the same session. Give each person time to finish.
+Overlapping voices, abrupt switches and very short replies may cause errors.
+Choose RU or EN to lock the speech language without changing the menus.
+Choose Open Studio for recording, captions, files and translation.
+Choose Compact view to return to dictation.
 
-• Запись (Record). Select the microphone or switch it off. Play sound in an
-  application, refresh and select its process. Each input has its own RU/EN
-  spoken language and an optional translation to the other language. Up to two
-  application process trees can be recorded on build 20348 or later. Explicit
-  whole-system capture uses the default playback endpoint. Check consent and
-  disk space before starting. The default location is Music\DickTator.
-• Записать starts a recording. Pause removes the interval. Стоп finishes it.
+• Recording. Select the microphone or switch it off. Play sound in an
+  application, refresh and select its process. Each input can follow
+  language changes independently or use a fixed language. Enable Translate
+  for translation in both directions. On build 20348 or later, record up to
+  two application process trees. Swap apps changes their order and keeps
+  their settings. Turning the mic back on restores the selected device.
+  Whole-system capture uses the default playback endpoint. Check consent
+  and disk space before starting. The default location is Music\DickTator.
+• Record starts a recording. Pause removes the interval. Stop finishes it.
   Set gain (25–200%) and mute per source before or during capture. Both affect
   only recording and recognition.
   Muted tracks stay connected and keep their timing with silence.
   Each session has a new folder with separate hourly WAV tracks, tracks.txt,
   and TXT, SRT and WebVTT files if speech was detected. For translated
   two-language sessions, ru.* and en.* also present the full conversation
-  in each language. At 48 kHz, one hour with a mono microphone and two stereo
+  in each language, even with one bilingual track. Projects using Auto
+  require 0.5 Preview 2 or later. At 48 kHz, one hour with a mono microphone and two stereo
   apps needs about 1.73 GB, or 2.07 GB with a stereo microphone.
   Stereo microphone channels share one WAV. Speech on either side is used
   for recognition. Copy the entire session folder to move a project.
-• Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
+• Captions. Live captions do not save audio. Always on top shows a
   floating caption panel. Save text before starting over or quitting.
-• Файлы (Files). Drop or select a media file, choose an audio stream if
-  several are available, set its language and press Распознать (Transcribe).
+• Files. Drop or select a media file, choose an audio stream if
+  several are available, set its language and press Transcribe.
   WAV, MP3, FLAC and Opus are supported. M4A, MP4, MKV, WebM, Ogg, AIFF and
-  CAF support depends on the codec. Open UTF-8 SRT or WebVTT files, or
+  CAF support depends on the codec. Select the subtitle language manually.
+  Open UTF-8 SRT or WebVTT files, or
   UTF-16 SRT files with a BOM. The limits are 8 MiB and 50,000 cues.
   Copies preserve millisecond timing and discard styles and layout.
   Translation can use the rest of a sentence across consecutive cues on
@@ -146,25 +166,25 @@ Choose Компактный вид to return to dictation.
   Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Active
   timecodes use their track colors. Drag along the waveform, press the arrow
-  keys or skip five seconds with −5 с and +5 с. Click a track name to listen
-  to it alone or click it again for the full mix. В WAV exports the selected
+  keys or skip five seconds with −5 s and +5 s. Click a track name to listen
+  to it alone or click it again for the full mix. To WAV exports the selected
   track or mix to 48 kHz stereo.
   Pick a range or use Ctrl+Page Up / Page Down for pages of 200 cues.
   Search, copy buttons and export include every page.
-• In the expanded transcript, click К фразе or press Ctrl+J to show the
+• In the expanded transcript, click Locate or press Ctrl+J to show the
   closest cue for the current search and track without moving playback.
   Press Ctrl+E to edit it.
-• Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.
-  Перевести пустые поля translates only empty fields. Clear a translation
-  to repeat it. Ctrl+S saves a copy with the same timing. A new project next
-  to the recording reuses its WAV files. The folder with the same stem holds
-  a text-only copy and subtitles.
-• Перевод (Translate). Enter text and click Перевести. Авто selects a direction
+• Edit opens the editor. Ctrl+[ and Ctrl+] move between phrases.
+  Choose Fill missing translations to translate empty fields. Clear a
+  translation to generate it again. Ctrl+S saves a copy with the same timing.
+  A new project next to the recording reuses its WAV files. The folder with
+  the same stem holds a text-only copy and subtitles.
+• Translation. Enter text and click Translate. Auto selects a direction
   from Cyrillic or Latin letters. Check short or mixed text. Swapping before
   translation overrides Auto. Swapping after translation uses the result as
   the next input. Copy or save the output.
   Clipboard history or sync can retain copied text. Check important details.
-• Диктовка (Dictation). Stop other capture sessions first. Choose F8, F9 or
+• Dictation. Stop other capture sessions first. Choose F8, F9 or
   F10, hold to speak and release to insert. Esc cancels. Turn off automatic
   insertion for manual copying. If the target is uncertain, copy the result
   within 30 seconds. Check the editor first to avoid inserting twice.

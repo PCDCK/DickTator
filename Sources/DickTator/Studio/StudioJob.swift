@@ -13,6 +13,12 @@ struct StudioLane: Identifiable, Equatable {
   var percent: UInt16 = 100
   var muted = false
 
+  func allowsApp(_ app: OutputProcess, in lanes: [Self]) -> Bool {
+    !microphone && !lanes.contains {
+      $0.id != id && ($0.source == .system || StudioSource.sameSelection($0.source, .application(app)))
+    }
+  }
+
   func title(_ inputs: [Microphone]) -> String {
     switch source {
     case .microphone(let uid):
@@ -30,6 +36,7 @@ struct StudioLane: Identifiable, Equatable {
   private static let subtitleKey = "studio.file.subtitleLanguage"
   let page: StudioPage
   let preferences: UserDefaults
+  private var lastMicrophoneUID = ""
   @Published var lanes: [StudioLane]
   @Published var mics = [Microphone]()
   @Published var processes = [OutputProcess]()
@@ -136,6 +143,11 @@ struct StudioLane: Identifiable, Equatable {
       cue.start <= positionMs && positionMs < cue.end && reviewable
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
+  var canSwapApps: Bool {
+    guard page.streams, !running, !saving, lanes.count == 3,
+          case .application = lanes[1].source, case .application = lanes[2].source else { return false }
+    return !StudioSource.sameSelection(lanes[1].source, lanes[2].source)
+  }
   var hasResult: Bool { snapshot.count > 0 }
   var needsMicrophonePermission: Bool {
     switch StudioCaptureIssue(rawValue: error) {
@@ -307,15 +319,42 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func meter(_ lane: StudioLane) -> StudioSnapshot.Meter? {
-    guard running, !snapshot.paused, let row = lanes.firstIndex(where: { $0.id == lane.id }),
+    guard running, let row = lanes.firstIndex(where: { $0.id == lane.id }),
           lanes[row].source != nil else { return nil }
     let index = trackIndex(before: row)
     guard snapshot.meters.indices.contains(index) else { return nil }
-    return snapshot.meters[index]
+    var meter = snapshot.meters[index]
+    if snapshot.paused { meter.level = 0 }
+    return meter
+  }
+
+  func toggleMicrophone(index: Int) {
+    guard page.streams, lanes.indices.contains(index), lanes[index].microphone else { return }
+    setSource(lanes[index].source == nil ? .microphone(lastMicrophoneUID) : nil, index: index)
+  }
+
+  func swapApps() {
+    guard canSwapApps else { return }
+    lanes.swapAt(1, 2)
+    error = ""
   }
 
   func setSource(_ source: StudioSource?, index: Int) {
     guard !running, !saving, lanes.indices.contains(index), lanes[index].source != source else { return }
+    if let source, source.mic != lanes[index].microphone { return }
+    if case .application(let app) = source {
+      // The other lane may have changed since this menu opened.
+      guard lanes[index].allowsApp(app, in: lanes) else { return }
+      if StudioSource.sameSelection(source, lanes[index].source) {
+        lanes[index].source = source
+        return
+      }
+    }
+    // Keep the UID even if the device disappears while the input is off.
+    // Only an explicit selection of the system default has an empty UID.
+    if source == nil, case .microphone(let uid) = lanes[index].source {
+      lastMicrophoneUID = uid
+    }
     lanes[index].source = source
     lanes[index].percent = 100
     lanes[index].muted = false

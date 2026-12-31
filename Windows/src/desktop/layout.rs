@@ -440,7 +440,7 @@ impl Geometry {
             } else {
                 group
             });
-        let add = !t.running && !t.three && t.lanes[1];
+        let app_action = !t.running && t.lanes[1] && (!t.three || t.lanes[2]);
         let offset = if t.file_streams {
             274
         } else if t.page == FILE {
@@ -543,8 +543,8 @@ impl Geometry {
             ),
             PAUSE if stream && t.running => (r - 180, 109, 41, 41),
             SOURCES if stream => (x, 190, 166, 29),
-            REFRESH if stream && !t.running => (r - if add { 181 } else { 40 }, 190, 40, 29),
-            ADD if stream && add => (r - 133, 190, 133, 29),
+            REFRESH if stream && !t.running => (r - if app_action { 181 } else { 40 }, 190, 40, 29),
+            ADD if stream && app_action => (r - 133, 190, 133, 29),
             INPUT..=SECOND_APP if lane && t.running => (x + 49, row, w - 344, 235),
             INPUT..=SECOND_APP if lane => (x + 49, row, w - 375, 235),
             METER..=LAST_METER if lane && t.running => (r - 285, row + 3, 112, 23),

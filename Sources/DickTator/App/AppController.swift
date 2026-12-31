@@ -60,11 +60,11 @@ enum LaunchFiles {
     menu.checkUpdates = { [weak self] in self?.updates.show() }
     studio.changed = { [weak self] in
       guard let self else { return }
-      let recording = self.studio.recording
-      self.menu.activity = self.studio.current?.activityLabel
-      self.menu.recording = recording != nil
-      self.menu.canPause = recording?.capturing == true
-      self.menu.paused = recording?.snapshot.paused == true
+      let current = self.studio.current
+      self.menu.activity = current?.activityLabel
+      self.menu.activityPage = current?.page
+      self.menu.canPause = current?.capturing == true
+      self.menu.paused = current?.snapshot.paused == true
       self.menu.refreshStatus()
     }
     settings.shortcutChanged = { [weak self] in

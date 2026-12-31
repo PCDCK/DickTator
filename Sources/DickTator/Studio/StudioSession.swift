@@ -8,10 +8,10 @@ enum StudioPage: String, CaseIterable {
   var streams: Bool { self == .record || self == .live }
   var title: String {
     switch self {
-    case .record: return tr("Запись", "Record")
+    case .record: return tr("Запись", "Recording")
     case .live: return tr("Субтитры", "Captions")
     case .file: return tr("Файлы", "Files")
-    case .text: return tr("Перевод", "Translate")
+    case .text: return tr("Перевод", "Translation")
     case .dictation: return tr("Диктовка", "Dictation")
     }
   }

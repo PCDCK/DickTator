@@ -94,7 +94,58 @@ impl Clip {
 }
 
 #[derive(Default)]
+struct Changes {
+    ordered_ms: Vec<usize>,
+    wrong_ms: Vec<usize>,
+    early: usize,
+    repeated: usize,
+    missing: usize,
+    flush: usize,
+}
+
+impl Changes {
+    fn add(&mut self, tags: &[(&str, usize, bool)], first: usize, split: usize, missed: usize) {
+        self.wrong_ms.push(missed / 16);
+        match tags {
+            &[(a, t, _), (b, u, flush)] if a == LANGUAGES[first] && b == LANGUAGES[1 - first] => {
+                if u <= split {
+                    self.early += 1;
+                } else if t > split {
+                    self.missing += 1;
+                } else {
+                    self.ordered_ms.push((u - split) / 16);
+                    self.flush += usize::from(flush);
+                }
+            }
+            many if many.len() > 2 => self.repeated += 1,
+            _ => self.missing += 1,
+        }
+    }
+
+    fn report(&mut self) -> Option<serde_json::Value> {
+        if self.wrong_ms.is_empty() {
+            return None;
+        }
+        self.ordered_ms.sort_unstable();
+        self.wrong_ms.sort_unstable();
+        Some(json!({
+            "ordered": self.ordered_ms.len(), "flush_only": self.flush,
+            "early": self.early, "repeated": self.repeated, "missing_or_out_of_order": self.missing,
+            "second_p50_ms": percentile(&self.ordered_ms, 50), "second_p95_ms": percentile(&self.ordered_ms, 95),
+            "wrong_p50_ms": percentile(&self.wrong_ms, 50), "wrong_p95_ms": percentile(&self.wrong_ms, 95)
+        }))
+    }
+}
+
+fn percentile(sorted: &[usize], q: usize) -> Option<usize> {
+    sorted
+        .get((sorted.len() * q).div_ceil(100).saturating_sub(1))
+        .copied()
+}
+
+#[derive(Default)]
 struct Stats {
+    changes: Changes,
     runs: usize,
     first_right: usize,
     unknown: usize,
@@ -133,17 +184,26 @@ impl Stats {
             sent = end;
             Ok(())
         };
-        let mut decision = None;
+        // Times describe the amount of input needed to see each label.
+        // Keep a decision made only at flush distinct from a live switch.
+        let mut tags = Vec::with_capacity(spans.len());
+        let mut observe = |language: Option<&'static str>, at, flush| {
+            if let Some(lang) = language
+                && tags.last().map(|&(s, _, _)| s) != Some(lang)
+            {
+                tags.push((lang, at, flush));
+            }
+        };
         for (i, frame) in pcm.chunks(FRAME).enumerate() {
             detector.push(frame, &mut record)?;
-            if let Some(lang) = detector.active_language() {
-                decision.get_or_insert((lang, ((i + 1) * FRAME).min(pcm.len())));
-            }
+            observe(
+                detector.active_language(),
+                ((i + 1) * FRAME).min(pcm.len()),
+                false,
+            );
         }
         detector.finish(record)?;
-        if let Some(lang) = detector.active_language() {
-            decision.get_or_insert((lang, pcm.len()));
-        }
+        observe(detector.active_language(), pcm.len(), true);
         if sent != pcm.len() {
             return Err("Missing final samples".into());
         }
@@ -154,7 +214,11 @@ impl Stats {
         self.wrong += missed.iter().sum::<usize>();
         self.exact += usize::from(missed == [0, 0]);
         self.majority += usize::from(spans.iter().zip(missed).all(|(s, n)| 2 * n < s.len()));
-        if let Some((language, at)) = decision {
+        if let [_, second] = spans {
+            self.changes
+                .add(&tags, first, second.start, missed.iter().sum());
+        }
+        if let Some(&(language, at, _)) = tags.first() {
             self.first_right += usize::from(language == LANGUAGES[first]);
             self.delays.push(at.saturating_sub(spans[0].start) / 16);
         } else {
@@ -165,19 +229,15 @@ impl Stats {
 
     fn print(mut self, test: &str) {
         self.delays.sort_unstable();
-        let percentile = |q: usize| {
-            self.delays
-                .get((self.delays.len() * q).div_ceil(100).saturating_sub(1))
-        };
         println!(
             "{}",
             json!({
-                "scenario": test, "runs": self.runs, "first_correct": self.first_right,
+                "scenario": test, "switch": self.changes.report(), "runs": self.runs, "first_correct": self.first_right,
                 "unknown": self.unknown, "majority_every_turn": self.majority,
                 "all_samples_correct": self.exact, "labeled_samples": self.samples,
                 "wrong_samples": self.wrong, "audio_ms": self.audio / 16,
-                "detector_us": self.elapsed_us, "first_p50_ms": percentile(50),
-                "first_p95_ms": percentile(95),
+                "detector_us": self.elapsed_us, "first_p50_ms": percentile(&self.delays, 50),
+                "first_p95_ms": percentile(&self.delays, 95),
             })
         );
     }
@@ -249,4 +309,39 @@ fn main() -> Result<()> {
         stats.print(&test);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_visible_ordered_changes_and_reports_flush_separately() {
+        let [ru, en] = LANGUAGES;
+        let mut stats = Changes::default();
+        assert!(stats.report().is_none());
+        let split = 16_000;
+        let first = (ru, split / 2, false);
+        let second = (en, split + 8_000, false);
+        for tags in [
+            &[first, second][..],
+            &[first, (en, split + 16_000, true)],
+            &[first, (en, split, false)],
+            &[first, second, (ru, split + 9_000, true)],
+            &[(ru, split + 10, false), second],
+            &[(en, split, false)],
+            &[],
+        ] {
+            stats.add(tags, 0, split, 320);
+        }
+        let report = stats.report().unwrap();
+        assert_eq!(report["ordered"], 2);
+        assert_eq!(report["flush_only"], 1);
+        assert_eq!(report["early"], 1);
+        assert_eq!(report["repeated"], 1);
+        assert_eq!(report["missing_or_out_of_order"], 3);
+        assert_eq!(report["second_p50_ms"], 500);
+        assert_eq!(report["second_p95_ms"], 1000);
+        assert_eq!(report["wrong_p50_ms"], 20);
+    }
 }

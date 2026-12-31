@@ -233,18 +233,20 @@ private final class PendingAudioInput: StudioInput {
     // The background activity may keep exactly the same title across a
     // microphone transition. Check the image AppKit actually receives.
     controller.activity = tr("Файлы · Распознаю…", "Files · Transcribing…")
+    controller.activityPage = .file
     controller.refreshStatus()
     precondition(controller.statusImage === PulseArt.menu)
     status.phase = .listening
     controller.refreshStatus()
     precondition(controller.statusImage != nil && controller.statusImage !== PulseArt.menu)
-    controller.activity = tr("Перевод · Перевожу…", "Translate · Translating…")
+    controller.activity = tr("Перевод · Перевожу…", "Translation · Translating…")
+    controller.activityPage = .text
     controller.refreshStatus()
     precondition(controller.statusImage !== PulseArt.menu)
     status.phase = .processing
     controller.refreshStatus()
     precondition(controller.statusImage === PulseArt.menu)
-    controller.recording = true
+    controller.activityPage = .record
     controller.refreshStatus()
     let red = controller.statusImage
     precondition(red != nil && red !== PulseArt.menu)
@@ -271,7 +273,48 @@ private final class PendingAudioInput: StudioInput {
     controller.paused = true
     controller.menuNeedsUpdate(menu)
     precondition(menu.item(withTitle: tr("Продолжить", "Resume")) != nil)
-    print("menu selections and availability OK")
+    // Keep the visible activity text identical while switching jobs. The
+    // stop action must follow the job, even while it is still connecting.
+    let record = tr("Остановить запись", "Stop Recording")
+    let captions = tr("Остановить субтитры", "Stop Captions")
+    let cancel = tr("Отменить обработку", "Cancel Processing")
+    let stopTitles = [record, captions, cancel]
+    var stops = 0
+    controller.stopStudio = { stops += 1 }
+    controller.paused = false
+    for (page, expected) in [(StudioPage.record, record), (.live, captions), (.file, cancel), (.text, cancel)] {
+      controller.activityPage = page
+      controller.menuNeedsUpdate(menu)
+      let actions = menu.items.filter { stopTitles.contains($0.title) }
+      precondition(actions.map(\.title) == [expected] && actions[0].isEnabled)
+      precondition((menu.item(withTitle: tr("Пауза", "Pause")) != nil) == page.streams)
+      menu.performActionForItem(at: menu.index(of: actions[0]))
+    }
+    precondition(stops == 4)
+    var pauses = 0
+    controller.pauseStudio = { pauses += 1 }
+    controller.activityPage = .live
+    controller.menuNeedsUpdate(menu)
+    let pauseIndex = menu.indexOfItem(withTitle: tr("Пауза", "Pause"))
+    let stopIndex = menu.indexOfItem(withTitle: captions)
+    precondition(pauseIndex >= 0 && stopIndex >= 0)
+    menu.performActionForItem(at: pauseIndex)
+    controller.paused = true
+    menu.performActionForItem(at: pauseIndex)
+    controller.paused = false
+    // The menu stays open as captions finish, a queued file becomes the
+    // current job, and a new caption session starts on the same page.
+    for page in [StudioPage.file, .live] {
+      controller.activityPage = page
+      menu.performActionForItem(at: stopIndex)
+      menu.performActionForItem(at: pauseIndex)
+    }
+    precondition(pauses == 1 && stops == 4)
+    controller.activity = nil
+    controller.activityPage = nil
+    controller.menuNeedsUpdate(menu)
+    precondition(!menu.items.contains { stopTitles.contains($0.title) })
+    print("Menu selections, stream controls and processing cancellation OK")
   }
 
   // No device access. Make two one-second PCM tracks and seek in a
@@ -1161,7 +1204,8 @@ private final class PendingAudioInput: StudioInput {
       overlay.begin(Language.automatic.shortName)
       overlay.draft("OK.", language: .english)
       try check("detected-en")
-      overlay.draft("OK.", language: .russian)
+      // An early language decision must preserve the text already on screen.
+      overlay.draft(nil, language: .russian)
       try check("detected-ru")
       overlay.begin(Language.russian.shortName)
       for n: Float in [0.63, 0.83, 0.97] { overlay.volume(n) }

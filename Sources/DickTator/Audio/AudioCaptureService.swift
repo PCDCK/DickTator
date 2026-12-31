@@ -10,6 +10,7 @@ private final class Stream {
   private let resampler: PCMConverter
   private var session: RecognitionSession?
   private var detectsLanguage = false
+  private var lastLanguage: Language?
   private let handler: (AudioCaptureService.Event) -> Void
 
   init(
@@ -39,6 +40,7 @@ private final class Stream {
       guard let model else { throw RecognitionError.model }
       session = try model.makeSession(language: language)
       detectsLanguage = language == .automatic
+      lastLanguage = nil
     } catch { abort(error) }
   }
 
@@ -67,10 +69,13 @@ private final class Stream {
         if !pcm.isEmpty {
           let power = pcm.reduce(Float.zero) { $0 + $1 * $1 } / Float(pcm.count)
           peak = max(peak, sqrtf(power))
-          if let text = try session.push(pcm) {
-            // Keep the manual label fixed. Automatic recognition updates
-            // the HUD in the same event as the draft, without a second poll.
-            handler(.draft(text, language: detectsLanguage ? session.detectedLanguage : nil))
+          let text = try session.push(pcm)
+          let language = detectsLanguage ? session.detectedLanguage : nil
+          // The language can be confirmed before the next word is available.
+          // Only send changes, and keep the prior draft on a badge-only event.
+          if text != nil || language != lastLanguage {
+            lastLanguage = language
+            handler(.draft(text, language: language))
           }
         }
       }
@@ -92,7 +97,7 @@ final class AudioCaptureService {
   enum Event {
     case started
     case volume(Float)
-    case draft(String, language: Language? = nil)
+    case draft(String?, language: Language? = nil)
     case final(String)
     case modelError
     case failed

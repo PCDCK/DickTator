@@ -1,4 +1,4 @@
-//! Time one cold speech load and 21 independently verified cache hits.
+//! Time one cold speech load and 21 cache hits with either file or immutable EXE input.
 //! Run a new process for each cold sample. No microphone, audio files or translator.
 //! Embedded mode reads the binaries before the clock starts to model the Windows EXE.
 use dicktator_core::{Decoder, studio::SpeechModel};
@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for t in &mut warm {
         let start = Instant::now();
         let cached = load()?;
-        *t = start.elapsed().as_micros();
+        *t = start.elapsed().as_nanos();
         if !Arc::ptr_eq(&model, &cached) {
             return Err("Speech weights were not reused".into());
         }
@@ -65,8 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cold_us": cold,
             "first_session_us": first_session,
             "warm_runs": warm.len(),
-            "warm_p50_us": warm[warm.len() / 2],
-            "warm_p95_us": warm[(warm.len() * 95).div_ceil(100) - 1],
+            "warm_p50_us": warm[warm.len() / 2] as f64 / 1000.,
+            "warm_p95_us": warm[(warm.len() * 95).div_ceil(100) - 1] as f64 / 1000.,
         })
     );
     Ok(())

@@ -121,7 +121,7 @@ impl Editor {
             if self.translation.is_some() {
                 &self.progress
             } else {
-                tr("Перевести пустые поля", "Translate empty fields")
+                tr("Перевести пустые поля", "Fill missing translations")
             },
         );
         ui.title(
@@ -129,7 +129,7 @@ impl Editor {
             if job.busy() {
                 tr("Сохраняю…", "Saving…")
             } else {
-                tr("Сохранить копию", "Save copy")
+                tr("Сохранить копию", "Save a copy")
             },
         );
         if locked {

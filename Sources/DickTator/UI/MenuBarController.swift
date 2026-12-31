@@ -41,7 +41,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var lastStatus: Indicator?
   var statusImage: NSImage? { item.button?.image }
   var activity: String?
-  var recording = false
+  // A job can finish while the menu is open. Never route an old command
+  // to the next job, including a new session on the same page.
+  private var activityID = 0
+  var activityPage: StudioPage? {
+    didSet { if oldValue != activityPage { activityID &+= 1 } }
+  }
+  private var pauseID: String { "\(activityID)-\(paused)" }
+  var recording: Bool { activityPage?.streams == true }
   var canPause = false
   var paused = false
   var showStudio: () -> Void = {}
@@ -127,14 +134,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     menu.addItem(heading)
     action(menu, tr("Открыть диктовку", "Open Dictation"), #selector(setup), symbol: "mic")
     action(menu, tr("Открыть студию", "Open Studio"), #selector(studio), symbol: "waveform")
-    if activity != nil {
+    if let activityPage {
       if recording && canPause {
         action(menu, paused ? tr("Продолжить", "Resume") : tr("Пауза", "Pause"), #selector(pause),
-               symbol: paused ? "play.fill" : "pause.fill")
+               value: pauseID, symbol: paused ? "play.fill" : "pause.fill")
       }
-      let stopLabel = recording ? tr("Остановить запись", "Stop Recording")
-                                : tr("Отменить обработку", "Cancel Processing")
-      action(menu, stopLabel, #selector(stop), symbol: "stop.fill")
+      let stopLabel: String
+      switch activityPage {
+      case .record: stopLabel = tr("Остановить запись", "Stop Recording")
+      case .live: stopLabel = tr("Остановить субтитры", "Stop Captions")
+      default: stopLabel = tr("Отменить обработку", "Cancel Processing")
+      }
+      action(menu, stopLabel, #selector(stop), value: String(activityID), symbol: "stop.fill")
     }
     if !status.permissions {
       action(menu, tr("Настроить разрешения…", "Set Up Permissions…"), #selector(setup), symbol: "hand.raised")
@@ -168,8 +179,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     menu.items.last?.keyEquivalent = "q"
   }
   @objc private func studio() { showStudio() }
-  @objc private func pause() { pauseStudio() }
-  @objc private func stop() { stopStudio() }
+  @objc private func pause(_ item: NSMenuItem) {
+    guard canPause, recording, item.representedObject as? String == pauseID else { return }
+    pauseStudio()
+  }
+  @objc private func stop(_ item: NSMenuItem) {
+    guard activityPage != nil, item.representedObject as? String == String(activityID) else { return }
+    stopStudio()
+  }
   @objc private func setup() { showSetup() }
   @objc private func checkRelease() { checkUpdates() }
   @objc private func language(_ item: NSMenuItem) {

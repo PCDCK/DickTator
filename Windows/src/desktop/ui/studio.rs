@@ -57,7 +57,7 @@ static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 92]> = std::sync::LazyLock
         (LAST_REMOVE, Button, tr("Убрать приложение", "Remove app")),
         (LAST_GAIN, Button, ""),
         (LAST_MUTE, Check, ""),
-        (TRANSLATE, Check, tr("Перевод", "Translation")),
+        (TRANSLATE, Check, tr("Перевод", "Translate")),
         (FLOAT, Check, tr("Поверх окон", "Always on top")),
         (CHOOSE, Button, tr("Выбрать файл", "Choose file")),
         (AUDIO_LABEL, Label, tr("Звук файла", "File audio")),
@@ -136,7 +136,7 @@ static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 92]> = std::sync::LazyLock
         (TRANS, Edit, ""),
         (EDIT_INFO, Label, ""),
         (DISCARD, Button, tr("Отмена", "Cancel")),
-        (SAVE_COPY, Button, tr("Сохранить копию", "Save copy")),
+        (SAVE_COPY, Button, tr("Сохранить копию", "Save a copy")),
         (RESULT, Edit, ""),
         (
             EMPTY,

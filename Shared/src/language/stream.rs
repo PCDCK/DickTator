@@ -190,7 +190,13 @@ impl<'a> StreamingDetector<'a> {
             return matches!(self.phase, Phase::Speech);
         }
         let score = self.score(&self.pending[start..end]);
-        score.language == self.current() && score.strong(0.03, 0.75)
+        // Exact zeros can come from a muted digital source. A quiet
+        // consonant or a pause inside a phrase needs stronger evidence.
+        let clean = self.pending[self.pending.len().saturating_sub(2 * FRAME)..]
+            .iter()
+            .all(|&s| s == 0.);
+        score.language == self.current()
+            && (score.strong(0.20, 0.95) || (clean && score.strong(0.03, 0.75)))
     }
 
     fn advance(&mut self, emit: &mut Emit<'_>) -> Result<()> {
@@ -231,13 +237,19 @@ impl<'a> StreamingDetector<'a> {
                 let frames = (n - start) / FRAME;
                 if ONSET_PROBES.contains(&frames) {
                     let score = self.score(&self.pending[start..]);
+                    // After a pause, two consecutive votes for the other
+                    // language can confirm it without waiting for a third.
+                    let changed = self.active.is_some_and(|lang| score.language != lang);
                     if score.enough(frames)
                         || (Some(score.language) == self.active && score.strong(0.20, 0.95))
+                        || (changed && self.changing && score.strong(0.35, 0.95))
                     {
                         self.active = Some(score.language);
                     } else if frames < MAX_ONSET {
+                        self.changing = changed && score.strong(0.20, 0.80);
                         return Ok(());
                     }
+                    self.changing = false;
                     self.send(n, self.current(), emit)?;
                     self.phase = Phase::Speech;
                 }
@@ -262,9 +274,22 @@ impl<'a> StreamingDetector<'a> {
             self.active = Some(score.language);
         }
         let repeated = self.changing;
-        self.changing = changed && score.strong(0.10, 0.88);
+        self.changing = changed && score.strong(0.08, 0.88);
         if !changed && score.strong(0.10, 0.85) {
-            return self.send(n - WINDOW + STEP, self.current(), emit);
+            // A gap shorter than a VAD frame can still separate two
+            // sources. Preserve one more step if the longer probe was
+            // ambiguous across such a gap. The bound below still applies.
+            let uncertain = n >= WINDOW + 2 * STEP
+                && !score.strong(0.15, 0.92)
+                && self
+                    .pending
+                    .as_chunks::<64>()
+                    .0
+                    .iter()
+                    .any(|b| b.iter().all(|&s| s == 0.));
+            if !uncertain {
+                return self.send(n - WINDOW + STEP, self.current(), emit);
+            }
         }
         if n >= WINDOW + STEP
             && changed
@@ -344,7 +369,8 @@ impl<'a> StreamingDetector<'a> {
         let old = before >= 20 * FRAME
             && self.score(&self.pending[..20 * FRAME]).language == self.current();
         let cut = if old {
-            level_change(&self.pending[..n], before)
+            short_pause(&self.pending[..n], before)
+                .or_else(|| level_change(&self.pending[..n], before))
                 .unwrap_or_else(|| quietest(&self.pending, 12 * FRAME, before))
         } else {
             quietest(&self.pending, 0, before.min(14 * FRAME))
@@ -396,6 +422,38 @@ fn level_change(samples: &[f32], before: usize) -> Option<usize> {
     cut
 }
 
+// With similar levels on both sides, a short fade between words
+// is a better boundary than a longer pause after the new speaker's
+// first word. Only scan for this after TinyLID confirms a switch.
+fn short_pause(samples: &[f32], before: usize) -> Option<usize> {
+    const EDGE: usize = 12 * FRAME;
+    const BLOCK: usize = FRAME / 8; // 4 ms
+    let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+    let left = energy(&samples[..EDGE]);
+    let right = energy(&samples[samples.len() - EDGE..]);
+    if left.max(right) > 40. * left.min(right) {
+        return None;
+    }
+    // At least 8 ms below both -60 dBFS and the quieter side by 30 dB.
+    let threshold = (left.min(right) / (EDGE as f32 * 1000.)).min(1e-6) * BLOCK as f32;
+    let mut quiet = 0;
+    for (i, block) in samples[EDGE..before]
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        if energy(block) < threshold {
+            quiet += 1;
+        } else if quiet >= 2 {
+            return Some(EDGE + i * BLOCK - quiet * BLOCK / 2);
+        } else {
+            quiet = 0;
+        }
+    }
+    None
+}
+
 // Use 8 ms resolution only when placing an actual cut.
 fn quietest(samples: &[f32], from: usize, to: usize) -> usize {
     const BLOCK: usize = FRAME / 4;
@@ -443,6 +501,20 @@ mod tests {
         pcm[3 * FRAME..].fill(0.);
         assert_eq!(quietest(&pcm, 0, 3 * FRAME), FRAME + 64);
         assert_eq!(quietest(&pcm, 0, 0), 0);
+    }
+
+    #[test]
+    fn first_short_pause_precedes_an_internal_word_gap() {
+        let mut pcm = vec![0.12; WINDOW + 2 * STEP];
+        let before = 32 * FRAME;
+        pcm[13 * FRAME..13 * FRAME + 64].fill(0.);
+        assert_eq!(short_pause(&pcm, before), None);
+        pcm[15 * FRAME..16 * FRAME].fill(0.0001);
+        pcm[24 * FRAME..30 * FRAME].fill(0.);
+        assert_eq!(short_pause(&pcm, before), Some(15 * FRAME + FRAME / 2));
+        // A large level difference is handled by level_change instead.
+        pcm[32 * FRAME..].fill(0.001);
+        assert_eq!(short_pause(&pcm, before), None);
     }
 
     #[test]

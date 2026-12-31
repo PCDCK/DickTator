@@ -168,6 +168,10 @@ impl Workspace {
     pub fn can_pause(&self) -> bool {
         self.jobs.iter().take(2).any(Project::capturing)
     }
+    pub fn can_stop(&self) -> bool {
+        // A save keeps Studio busy but has no TRAY_STOP target.
+        self.active().is_some_and(|i| self.jobs[i].can_stop())
+    }
     fn active(&self) -> Option<usize> {
         self.jobs.iter().position(|p| p.running)
     }
@@ -402,10 +406,17 @@ impl Workspace {
                     label: m.name.clone(),
                 }));
             } else {
+                let mut apps = self
+                    .apps
+                    .iter()
+                    .filter(|app| job.allows_app(n, app))
+                    .peekable();
                 let hint = if !loopback::supported() {
                     tr("Системный звук выключен", "System audio off")
                 } else if self.apps.is_empty() {
                     tr("Включи звук и обнови список", "Play sound and refresh")
+                } else if apps.peek().is_none() {
+                    tr("Нет других приложений", "No other apps")
                 } else {
                     tr("Выбрать приложение", "Choose app")
                 };
@@ -413,7 +424,7 @@ impl Workspace {
                     source: None,
                     label: hint.into(),
                 });
-                list.extend(self.apps.iter().map(|app| Choice {
+                list.extend(apps.map(|app| Choice {
                     source: Some(Source::Application(app.clone())),
                     label: app.name.clone(),
                 }));
@@ -726,7 +737,8 @@ impl Workspace {
                 self.discover(ui, true);
                 return;
             }
-            ADD => {
+            ADD if job.three => job.swap_apps(),
+            ADD if matches!(job.source[1], Some(Source::Application(_))) => {
                 job.three = true;
                 self.render(ui, true);
                 self.discover(ui, true);
@@ -736,10 +748,6 @@ impl Workspace {
                 let lane = (id - INPUT) as usize;
                 if let Some(choice) = ui.selection(id).and_then(|n| self.choices[lane].get(n)) {
                     job.choose_source(lane, choice.source.clone());
-                    if choice.source == Some(Source::Speakers) {
-                        job.choose_source(2, None);
-                        job.three = false;
-                    }
                     job.notice.clear();
                 }
             }
@@ -751,12 +759,11 @@ impl Workspace {
             }
             REMOVE..=LAST_REMOVE => {
                 let lane = (id - REMOVE) as usize;
-                let source = if lane == 0 && job.source[0].is_none() {
-                    Some(Source::Mic(String::new()))
+                if lane == 0 {
+                    job.toggle_microphone();
                 } else {
-                    None
-                };
-                job.choose_source(lane, source);
+                    job.choose_source(lane, None);
+                }
                 if lane == 2 {
                     job.three = false;
                 }
@@ -1128,7 +1135,7 @@ fn controls(ui: &Ui, job: &Project) {
                 tr("Начать", "Start")
             },
         );
-        ui.enable(START, !job.stopping);
+        ui.enable(START, idle || job.can_stop());
         ui.title(
             PAUSE,
             if job.state.paused {
@@ -1139,9 +1146,17 @@ fn controls(ui: &Ui, job: &Project) {
         );
         ui.enable(PAUSE, job.capturing());
         ui.enable(REFRESH, idle);
+        ui.title(
+            ADD,
+            if job.three {
+                tr("Поменять местами", "Swap apps")
+            } else {
+                tr("+ Приложение", "+ App")
+            },
+        );
         ui.enable(
             ADD,
-            idle && loopback::supported() && job.source[1] != Some(Source::Speakers),
+            idle && loopback::supported() && matches!(job.source[1], Some(Source::Application(_))),
         );
         ui.enable(FOLDER, idle);
         ui.check(FLOAT, job.floating);
@@ -1209,7 +1224,7 @@ fn controls(ui: &Ui, job: &Project) {
         }
     }
     ui.enable(TRANSLATE, idle);
-    ui.title(TRANSLATE, tr("Перевод", "Translation"));
+    ui.title(TRANSLATE, tr("Перевод", "Translate"));
     ui.check(TRANSLATE, job.translate);
     ui.title(
         EXPAND,

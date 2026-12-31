@@ -278,6 +278,42 @@ mod tests {
         };
         assert!(app.open().is_err());
     }
+
+    #[test]
+    fn application_lanes_stay_distinct_and_swap_with_their_settings() {
+        use crate::desktop::{audio::Source, project::Project};
+        use dicktator_core::studio::Mode;
+
+        // Synthetic identities only. No process lookup or audio client.
+        let app = |pid| Application {
+            pid,
+            created: 1,
+            name: format!("Player · {pid}"),
+        };
+        let source = |pid| Some(Source::Application(app(pid)));
+        let mut job = Project::new(Mode::Live);
+        job.choose_source(1, source(1));
+        job.three = true;
+        assert!(!job.allows_app(2, &app(1)));
+        job.choose_source(2, source(1));
+        assert_eq!(job.source[2], None);
+        assert!(job.allows_app(2, &app(2)));
+        job.choose_source(2, source(2));
+        assert!(!job.allows_app(1, &app(2)));
+        job.languages[1..].copy_from_slice(&[0, 1]);
+        job.mix(1, 75, true);
+        job.mix(2, 125, false);
+        job.swap_apps();
+        assert_eq!(job.source[1..], [source(2), source(1)]);
+        assert_eq!(job.languages[1..], [1, 0]);
+        assert_eq!(job.gain[1..], [125, 75]);
+        assert_eq!(job.muted[1..], [false, true]);
+
+        job.choose_source(1, Some(Source::Speakers));
+        assert!(!job.three);
+        job.choose_source(2, source(2)); // stale picker event
+        assert_eq!(job.source[1..], [Some(Source::Speakers), None]);
+    }
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ private final class Fixture: DictationAudio, DictationDisplay {
   }
   func processing() {}
   func volume(_ value: Float) {}
-  func draft(_ text: String, language: Language?) { draftLanguages.append(language) }
+  func draft(_ text: String?, language: Language?) { draftLanguages.append(language) }
   func manual(
     _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void
   ) {
@@ -81,13 +81,17 @@ final class DictationTests: XCTestCase {
     XCTAssertEqual(f.settings.language, .automatic)
     XCTAssertTrue(c.handle(.start))
     let send = try XCTUnwrap(f.sessions.first?.1)
+    send(.draft(nil, language: .english))
+    XCTAssertEqual(f.draftLanguages, [.english])
     send(.draft("Hello", language: .english))
+    send(.draft(nil, language: .russian))
     send(.draft("Привет", language: .russian))
-    XCTAssertEqual(f.draftLanguages, [.english, .russian])
+    XCTAssertEqual(f.draftLanguages, [.english, .english, .russian, .russian])
     XCTAssertEqual(f.settings.language, .automatic)
     XCTAssertTrue(c.handle(.cancel))
     send(.draft("Late", language: .english))
-    XCTAssertEqual(f.draftLanguages.count, 2)
+    send(.draft(nil, language: .english))
+    XCTAssertEqual(f.draftLanguages.count, 4)
     for language in [Language.russian, .english] {
       f.settings.language = language
       XCTAssertEqual(SettingsStore(prefs).language, language)

@@ -324,7 +324,7 @@ fn describe(control: HWND, info: &mut NMTTDISPINFOW) {
     let hint = match id {
         111 => tr(
             "При выключенной вставке фразу можно скопировать с баннера за 30 секунд",
-            "When automatic insertion is off, you have 30 seconds to copy the text from the panel",
+            "With auto-insert off, copy the text from the panel within 30 seconds.",
         ),
         OPEN_COMPACT => tr(
             "К компактной диктовке. Запись продолжится",
@@ -987,16 +987,6 @@ impl Ui {
                     for id in [ORIGINAL, TRANS] {
                         SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8192, 0);
                     }
-                    SendDlgItemMessageW(
-                        main,
-                        QUERY,
-                        EM_SETCUEBANNER,
-                        1,
-                        ui_wide!(
-                            "Найти в тексте и переводе",
-                            "Find in transcript and translation"
-                        ) as isize,
-                    );
                 }
                 Import => {
                     SendDlgItemMessageW(main, TYPED, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
@@ -1304,5 +1294,34 @@ mod tests {
         assert_eq!(unsafe { IsWindowEnabled(GetDlgItem(ui.main, KEY)) }, 0);
         ui.busy(false);
         assert_ne!(unsafe { IsWindowEnabled(GetDlgItem(ui.main, KEY)) }, 0);
+
+        let mut tip = NMTTDISPINFOW::default();
+        describe(unsafe { GetDlgItem(ui.main, AUTO) }, &mut tip);
+        let end = tip.szText.iter().position(|&c| c == 0).unwrap();
+        assert!(
+            String::from_utf16_lossy(&tip.szText[..end]).ends_with(tr("30 секунд", "30 seconds."))
+        );
+
+        assert!(ui.prepare_review());
+        let mut cue = [0u16; 64];
+        unsafe {
+            let edit = GetDlgItem(ui.main, QUERY);
+            let style = GetWindowLongW(edit, GWL_STYLE) as u32;
+            assert_eq!(style & (WS_VSCROLL | ES_MULTILINE as u32), 0);
+            assert_ne!(
+                SendMessageW(
+                    edit,
+                    EM_GETCUEBANNER,
+                    cue.as_mut_ptr() as usize,
+                    cue.len() as isize
+                ),
+                0
+            );
+        }
+        let end = cue.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&cue[..end]),
+            tr("Найти в тексте и переводе", "Search text and translation")
+        );
     }
 }

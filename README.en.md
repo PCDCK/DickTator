@@ -19,7 +19,7 @@ The models ship with the app. Recording, speech recognition and translation run 
 
 ![Recording a microphone and an app with live translation on macOS](Design/Studio-macOS.png)
 
-[Interface gallery](Design/README.md) · [Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
+[Dictation on Windows](Design/Dictation-Windows-en.png) · [Dictation on Mac](Design/Dictation-macOS-en.png) · [Interface gallery](Design/README.md) · [Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
 
 GitVerse mirrors branches, tags and [Mac releases](https://gitverse.ru/elay/DickTator/releases) from GitHub every hour. The in-app update check still uses GitHub.
 
@@ -65,7 +65,7 @@ cd ~/Downloads && shasum -a 256 -c SHA256SUMS.txt
 
 1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
 2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
-3. A normal launch opens the [compact dictation window](Design/Interface.png). Click **Open Studio** there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
+3. A normal launch opens the [compact dictation window](Design/Dictation-macOS-en.png). Click **Open Studio** there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
 4. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
 When both a microphone and app audio are selected, DickTator connects the apps first. While macOS waits for approval, DickTator keeps the microphone off and creates no recording folder. Choose **Cancel** to stop setup. Approving the system prompt later will not start a recording. Press **Record** again to start.
@@ -80,15 +80,15 @@ Let the other person finish their sentence. Overlapping voices on a single sourc
 
 1. Open **Recording**. Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB. Allow about 2.07 GB for a stereo microphone and two stereo apps.
 2. Select a microphone and leave **Auto** on. Choose **Microphone off** to exclude the microphone entirely.
-3. Have the other app play sound, refresh the list and select its audio process. Leave **Auto** on or choose the speaker’s language. You can add a second app. Each source gets one track. Browser tabs can share an audio process.
+3. Have the other app play sound, refresh the list and select its audio process. Leave **Auto** on or choose the speaker’s language. You can add a second app. Before recording, click **Swap apps** to reorder the tracks. Each app keeps its language, gain and mute settings. Browser tabs can share an audio process.
 4. Enable **Translate**, click **Record** and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Captions** and **Always on top**.
 5. Closing or minimizing the window leaves the controls in the Windows tray or Mac menu bar. Click **Stop** and let the recording finish before removing the drive.
 
 **Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **All Windows audio** captures the default output device and **All Mac audio** captures system audio. If a selected source disconnects, check the message and select a source again.
 
-When Windows or macOS provides a stereo microphone stream, Studio keeps both channels in one WAV. Recognition uses speech from either side, including a copy with reversed polarity on the right. Choose one language for the whole track.
+When Windows or macOS provides a stereo microphone stream, Studio keeps both channels in one WAV. Recognition uses speech from either side, including a copy with reversed polarity on the right. The same speech setting applies to both channels. In Auto, it follows language changes over time.
 
-**Mute** keeps the device connected and records silence in its timeline. To exclude an input entirely, disable it before starting. **Pause** removes that interval from all tracks.
+**Mute** keeps the device connected and records silence in its timeline. To exclude an input entirely, disable it before starting. Turning the microphone back on in the same workspace restores the selected device. **Pause** removes that interval from all tracks.
 
 ## Review and correct a recording
 
@@ -122,7 +122,7 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 
 - **Audio or video.** Drop one file into the window. If it contains multiple audio streams, select one, check its language and click **Transcribe**. Supported formats include WAV, MP3, FLAC and Opus, plus compatible streams in M4A, MP4, MKV, MKA, WebM, Ogg, AIFF and CAF. Support depends on the codec. In Auto mode, an RU or EN track tag is only an initial hint. Speech takes priority. Changing tracks preserves an explicit choice. Reopen the source if the file changes.
 - **Existing subtitles.** Choose the source language manually. Subtitles have no audio for language detection. Open UTF-8 SRT or WebVTT, or UTF-16 SRT with a byte order mark (BOM). Files can contain up to 8 MiB and 50,000 cues. Click **Translate** with translation enabled or **Open** with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
-- **Text.** In **Translate**, enter text and click **Translate**. **Auto** uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
+- **Text.** In **Translation**, enter text and click **Translate**. **Auto** uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
 
 When a sentence spans several consecutive subtitle cues, translation can use the rest of the sentence without changing the timestamps. Manual translations, overlapping cues, a change of track or a long pause end the group.

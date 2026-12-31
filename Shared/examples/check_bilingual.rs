@@ -83,10 +83,21 @@ fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Res
         let order = TURNS[i].map(SpokenLanguage::code);
         let expected = format!("{} {}", manual[i], manual[1 - i]);
         // Check both a deliberate pause and a switch with no inserted silence.
-        let direct = [clips[i].as_slice(), clips[1 - i].as_slice()].concat();
-        for (label, pcm) in [("paused", &lanes[i]), ("direct", &direct)] {
-            let detected = decode(auto(order[1])?, pcm, &order)?;
-            assert_eq!(detected, expected, "{label} dictation {order:?}");
+        let detected = decode(auto(order[1])?, &lanes[i], &order)?;
+        assert_eq!(detected, expected, "paused dictation {order:?}");
+
+        // Move the splice through the 32 ms VAD frame. The English decoder
+        // once received the entire first word of a Russian reply depending
+        // on which side of the frame the speaker finished on.
+        for offset_ms in [0, 8, 16, 24, 32] {
+            let mut direct = vec![0.; offset_ms * RATE / 1_000];
+            direct.extend_from_slice(&clips[i]);
+            direct.extend_from_slice(&clips[1 - i]);
+            let detected = decode(auto(order[1])?, &direct, &order)?;
+            assert_eq!(
+                detected, expected,
+                "direct dictation {order:?}, {offset_ms} ms lead"
+            );
         }
     }
     println!(

@@ -61,12 +61,13 @@ impl<'a> AutoDecoder<'a> {
                 prime,
                 decoder: None,
                 committed: String::new(),
+                hint: None,
             },
         })
     }
 
     pub fn active_language(&self) -> Option<&'static str> {
-        self.detector.active_language()
+        self.text.hint.or(self.detector.active_language())
     }
 
     pub fn push(&mut self, pcm: &[f32]) -> Option<String> {
@@ -95,7 +96,8 @@ impl<'a> AutoDecoder<'a> {
         self.detector
             .finish(|chunk| self.text.push(chunk).map(drop))?;
         self.text.commit();
-        Ok((self.text.committed, self.detector.active_language()))
+        let language = self.active_language();
+        Ok((self.text.committed, language))
     }
 }
 
@@ -104,12 +106,24 @@ struct Segments<'a> {
     prime: bool,
     decoder: Option<Decoder<'a>>,
     committed: String,
+    hint: Option<&'static str>,
+}
+
+// Only the most recent phrase is relevant to the dictation badge.
+// This never changes the decoder input or modifies the user's words.
+fn latest_language(text: &str) -> Option<&'static str> {
+    let last = text
+        .rsplit(['.', '!', '?', '…'])
+        .find(|s| !s.trim().is_empty())?;
+    super::phrase_language([last]).map(|lang| lang.code())
 }
 
 impl Segments<'_> {
     fn commit(&mut self) {
         if let Some(decoder) = self.decoder.take() {
-            join(&mut self.committed, &decoder.finish());
+            let result = decoder.finish();
+            self.hint = latest_language(&result);
+            join(&mut self.committed, &result);
         }
     }
 
@@ -120,6 +134,7 @@ impl Segments<'_> {
             .is_some_and(|d| d.session.lang() != chunk.language);
         if changed {
             self.commit();
+            self.hint = None;
         }
         let decoder = match self.decoder.as_mut() {
             Some(decoder) => decoder,
@@ -129,6 +144,11 @@ impl Segments<'_> {
             ),
         };
         let draft = decoder.push(chunk.pcm);
+        if let Some(text) = &draft
+            && let Some(language) = latest_language(text)
+        {
+            self.hint = Some(language);
+        }
         if self.committed.is_empty() || (draft.is_none() && !changed) {
             return Ok(draft);
         }
@@ -145,4 +165,20 @@ fn join(prefix: &mut String, text: &str) {
         prefix.push(' ');
     }
     prefix.push_str(text);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_uses_only_the_latest_phrase() {
+        let both = "Какой сегодня день? Hello, how are you?";
+        assert_eq!(latest_language(both), Some("en"));
+        assert_eq!(
+            latest_language("Hello, how are you? Какой сегодня день?"),
+            Some("ru")
+        );
+        assert_eq!(latest_language("Hello, how are you? Да."), None);
+        assert_eq!(latest_language(""), None);
+    }
 }

@@ -270,7 +270,15 @@ struct StudioMixer: View {
           .help(tr("Обновить список. Включи звук в нужном приложении.",
                    "Refresh the list. Play audio in the app you want to capture."))
           .accessibilityLabel(tr("Обновить источники звука", "Refresh audio sources"))
-          if job.lanes.count < 3 && job.mayChooseApp && job.lanes.last?.source != nil {
+          if job.canSwapApps {
+            Button(action: job.swapApps) {
+              Label(tr("Поменять местами", "Swap apps"), systemImage: "arrow.up.arrow.down")
+                .font(.system(size: 13, weight: .medium))
+                .frame(height: 26)
+            }
+            .help(tr("Поменять дорожки приложений местами вместе с их настройками",
+                     "Swap app tracks along with their settings"))
+          } else if job.lanes.count < 3 && job.mayChooseApp && job.lanes.last?.source != nil {
             Button {
               guard !locked, job.lanes.count < 3, job.mayChooseApp else { return }
               job.lanes.append(.init(microphone: false, source: nil, language: .automatic))
@@ -388,10 +396,13 @@ private struct StudioSourceRow: View {
       } else {
         choice(tr("Отключить", "Disconnect"), nil)
         Divider()
-        if processes.isEmpty { Text(tr("Включи звук в приложении", "Play audio in an app")) }
-        ForEach(processes) { app in
+        let available = processes.filter { lane.allowsApp($0, in: lanes) }
+        if available.isEmpty {
+          Text(processes.isEmpty ? tr("Включи звук в приложении", "Play audio in an app")
+                                 : tr("Нет других приложений", "No other apps"))
+        }
+        ForEach(available) { app in
           choice(app.title, .application(app))
-            .disabled(lanes.contains { $0.id != lane.id && $0.source == .application(app) })
         }
         Button(tr("Обновить список", "Refresh list"), action: job.refresh)
         Divider()
@@ -425,8 +436,9 @@ private struct StudioSourceRow: View {
     return Button {
       guard !job.running, !job.saving, job.lanes.indices.contains(index),
             job.lanes[index].id == lane.id else { return }
-      if index > 1 { job.lanes.remove(at: index) }
-      else { job.setSource(lane.microphone && !connected ? .microphone("") : nil, index: index) }
+      if lane.microphone { job.toggleMicrophone(index: index) }
+      else if index > 1 { job.lanes.remove(at: index) }
+      else { job.setSource(nil, index: index) }
     } label: {
       Image(systemName: lane.microphone ? "power" : "xmark")
         .font(.system(size: lane.microphone ? 14 : 12, weight: .semibold))
@@ -476,8 +488,12 @@ private struct StudioSourceRow: View {
   }
 
   private func choice(_ name: String, _ source: StudioSource?) -> some View {
-    Button { job.setSource(source, index: index) } label: {
-      if lane.source == source { Label(name, systemImage: "checkmark") } else { Text(name) }
+    Button {
+      guard job.lanes.indices.contains(index), job.lanes[index].id == lane.id else { return }
+      job.setSource(source, index: index)
+    } label: {
+      if StudioSource.sameSelection(lane.source, source) { Label(name, systemImage: "checkmark") }
+      else { Text(name) }
     }
   }
 }

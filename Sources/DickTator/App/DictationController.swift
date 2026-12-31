@@ -16,7 +16,7 @@ extension AudioCaptureService: DictationAudio {}
 protocol DictationDisplay: AnyObject {
   func begin(_ code: String)
   func volume(_ value: Float)
-  func draft(_ text: String, language: Language?)
+  func draft(_ text: String?, language: Language?)
   func processing()
   func manual(
     _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void)

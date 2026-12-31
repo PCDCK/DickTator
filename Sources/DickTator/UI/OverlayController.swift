@@ -190,13 +190,13 @@ final class OverlayController {
   func volume(_ value: Float) {
     meter.levels = [min(1, max(0, value)), meter.levels[0], meter.levels[1]]
   }
-  func draft(_ text: String, language: Language? = nil) {
+  func draft(_ text: String?, language: Language? = nil) {
     // A language decision may arrive without a change in the recognized words.
     if let language, language != .automatic {
       let code = language.shortName
       if meter.language != code { meter.language = code }
     }
-    guard lastDraft != text else { return }
+    guard let text, lastDraft != text else { return }
     lastDraft = text
     let visible = (screen ?? NSScreen.main)?.visibleFrame.width ?? 450
     let width = min(visible - 30, 420) - 46

@@ -23,6 +23,7 @@ struct Lane<'a> {
 struct Phrases<'a> {
     index: usize,
     translator: Option<&'a Direction<'a>>,
+    alternate: Option<&'a Direction<'a>>,
     lead_ms: u64,
     offset_ms: u64,
     language: Option<super::SpokenLanguage>,
@@ -35,11 +36,30 @@ impl<'a> Phrases<'a> {
         Self {
             index,
             translator,
+            alternate: None,
             lead_ms: PRIME_MS,
             offset_ms: 0,
             language: None,
             last_word: None,
             last_end: 0,
+        }
+    }
+
+    // An explicit selection bypasses script inference entirely. Only the
+    // language assigned to this phrase and its translation can change.
+    fn source<'b>(
+        &self,
+        parts: impl IntoIterator<Item = &'b str>,
+    ) -> Option<super::SpokenLanguage> {
+        self.language
+            .map(|selected| crate::language::phrase_language(parts).unwrap_or(selected))
+    }
+
+    fn direction(&self, source: Option<super::SpokenLanguage>) -> Option<&'a Direction<'a>> {
+        if source == self.language {
+            self.translator
+        } else {
+            self.alternate
         }
     }
 
@@ -61,7 +81,11 @@ impl<'a> Phrases<'a> {
             let (sentence, rest) = words.split_at(end);
             words = rest;
             let mut cues = self.break_lines(sentence, limit_ms);
-            if let Some(direction) = self.translator {
+            if cues.is_empty() {
+                continue;
+            }
+            let source = self.source(cues.iter().map(|c| c.original.as_str()));
+            if let Some(direction) = self.direction(source) {
                 let engine = direction.model()?;
                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
                 if let Some(translations) = engine.sentence(&parts) {
@@ -75,7 +99,11 @@ impl<'a> Phrases<'a> {
                 }
             }
             let mut state = control.lock();
-            for cue in cues {
+            if let Some(language) = source {
+                state.view.meters[self.index].language = Some(language);
+            }
+            for mut cue in cues {
+                cue.language = source;
                 state.commit(cue);
             }
         }
@@ -206,6 +234,10 @@ impl Lane<'_> {
                     append(&mut draft, &open);
                     append(&mut draft, &tail);
                     let next = suffix(&draft, 300).to_owned();
+                    let evidence = self
+                        .cues
+                        .language
+                        .and_then(|_| crate::language::phrase_language([next.as_str()]));
                     let mut state = control.lock();
                     let meter = &mut state.view.meters[self.cues.index];
                     if meter.draft != next {
@@ -213,6 +245,9 @@ impl Lane<'_> {
                         // previous translation underneath the new draft.
                         meter.translated.clear();
                         self.needs_preview = !next.is_empty() && self.cues.translator.is_some();
+                        if evidence.is_some() {
+                            meter.language = evidence;
+                        }
                         meter.draft = next;
                     }
                 }
@@ -244,11 +279,14 @@ impl<'a> Recognize<'a> for Lane<'a> {
             && self
                 .last_draft
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
-            && let Some(engine) = self.cues.translator
         {
             self.needs_preview = false;
             self.last_draft = Some(Instant::now());
             let draft = control.lock().view.meters[self.cues.index].draft.clone();
+            let source = self.cues.source([draft.as_str()]);
+            let Some(engine) = self.cues.direction(source) else {
+                return Ok(());
+            };
             let preview = engine.model()?.translate(&draft);
             control.lock().view.meters[self.cues.index].translated = preview;
         }
@@ -501,6 +539,41 @@ mod tests {
             file.finish();
             assert!(file.next().is_none());
         }
+    }
+
+    #[test]
+    fn a_clear_sentence_can_repair_auto_translation_without_changing_the_decoder() {
+        use super::super::SpokenLanguage::{English, Russian};
+        let path = std::path::Path::new("");
+        let ru = Direction::new(path, "ru");
+        let en = Direction::new(path, "en");
+        let mut cues = Phrases::new(0, Some(&ru));
+        let speech = ["Hello, how are you?"];
+        assert_eq!(cues.source(speech), None);
+        assert!(std::ptr::eq(cues.direction(None).unwrap(), &ru));
+
+        cues.language = Some(Russian);
+        cues.alternate = Some(&en);
+        let source = cues.source(speech);
+        assert_eq!(source, Some(English));
+        assert!(std::ptr::eq(cues.direction(source).unwrap(), &en));
+        assert_eq!(cues.language, Some(Russian));
+        assert_eq!(cues.source(["London"]), Some(Russian));
+        assert_eq!(
+            cues.source(["Проверим связь", "hello world"]),
+            Some(Russian)
+        );
+        assert!(std::ptr::eq(
+            cues.direction(cues.source(["Всё в порядке."])).unwrap(),
+            &ru
+        ));
+
+        // An auto project still records the corrected language with translation off.
+        let mut no_translation = Phrases::new(0, None);
+        no_translation.language = Some(English);
+        let source = no_translation.source(["Сегодня", "отличная погода."]);
+        assert_eq!(source, Some(Russian));
+        assert!(no_translation.direction(source).is_none());
     }
 
     #[test]

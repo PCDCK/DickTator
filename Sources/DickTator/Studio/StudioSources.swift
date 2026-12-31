@@ -72,6 +72,14 @@ enum StudioSource: Equatable {
     return false
   }
 
+  // The process can change its display name while a source menu is open.
+  static func sameSelection(_ lhs: Self?, _ rhs: Self?) -> Bool {
+    if case .application(let a) = lhs, case .application(let b) = rhs {
+      return a.id == b.id && a.pid == b.pid
+    }
+    return lhs == rhs
+  }
+
   static func validateSelection(_ sources: [Self]) throws {
     guard !sources.isEmpty else {
       throw StudioError(tr("Выбери микрофон или звук приложения.",
@@ -82,12 +90,7 @@ enum StudioSource: Equatable {
                            "System audio already includes all apps. Choose one source."))
     }
     for (i, source) in sources.enumerated() {
-      let duplicate = sources.prefix(i).contains { previous in
-        if case .application(let lhs) = source, case .application(let rhs) = previous {
-          return lhs.id == rhs.id && lhs.pid == rhs.pid
-        }
-        return source == previous
-      }
+      let duplicate = sources.prefix(i).contains { sameSelection(source, $0) }
       guard !duplicate else {
         throw StudioError(tr("Один источник можно добавить только один раз.",
                              "You can only add each source once."))

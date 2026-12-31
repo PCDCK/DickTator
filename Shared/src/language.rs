@@ -9,14 +9,14 @@ pub use tinyasr::lid::Model as LanguageModel;
 
 use crate::{
     studio::{MODEL, pinned},
-    weights::{Bytes, Weights, verified_file},
+    weights::{Bytes, EmbeddedCheck, Weights, verified_file},
 };
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const FILE: &str = "tinylid.bin";
 static WEIGHTS: Weights<LanguageModel> = Weights::new();
+static LID_BYTES: EmbeddedCheck = EmbeddedCheck::new();
 
 #[derive(Clone)]
 pub enum DetectorModel {
@@ -30,7 +30,7 @@ impl DetectorModel {
         let verify = |keep| match &self {
             Self::Files(root) => verified_file(&root.join(FILE), digest, keep, MODEL, MODEL),
             Self::Embedded(data) => {
-                if format!("{:x}", Sha256::digest(data)) != digest {
+                if !LID_BYTES.accepts(data, digest) {
                     return Err(MODEL);
                 }
                 Ok(Bytes::Borrowed(data))
@@ -42,9 +42,71 @@ impl DetectorModel {
     }
 }
 
+/// TinyASR can correctly spell whole English sentences even when the
+/// acoustic decision was Russian. Use this extra evidence only for Auto.
+/// Require a single script, several words and some ordinary lower-case
+/// prose. A product name, a link or a few initials are not enough.
+pub(crate) fn phrase_language<'a>(
+    pieces: impl IntoIterator<Item = &'a str>,
+) -> Option<crate::studio::SpokenLanguage> {
+    use crate::studio::SpokenLanguage::{English, Russian};
+    let mut language = None;
+    let (mut words, mut letters, mut prose) = (0, 0, false);
+    for text in pieces {
+        if crate::translation::literal_ranges(text).next().is_some() {
+            return None;
+        }
+        for token in text.split_whitespace() {
+            let mut count = 0;
+            for ch in token.chars() {
+                let script = match ch {
+                    'a'..='z' | 'A'..='Z' => English,
+                    'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' => Russian,
+                    c if c.is_alphabetic() => return None,
+                    _ => continue,
+                };
+                if language.is_some_and(|previous| previous != script) {
+                    return None;
+                }
+                language = Some(script);
+                prose |= count == 0 && ch.is_lowercase();
+                count += 1;
+            }
+            letters += count;
+            words += usize::from(count > 0);
+        }
+    }
+    language.filter(|_| words >= 3 && letters >= 12 && prose)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_phrase_evidence_requires_consistent_prose() {
+        use crate::studio::SpokenLanguage::{English, Russian};
+        assert_eq!(phrase_language(["Hello, how are you?"]), Some(English));
+        assert_eq!(
+            phrase_language(["Сейчас идёт", "проверка связи."]),
+            Some(Russian)
+        );
+        for text in [
+            "Добрый вечер.",
+            "A. B. C.",
+            "I see it",
+            "New York City",
+            "123456789012",
+            "Windows Studio Pro",
+            "Проверяем новый Windows",
+            "Как дела? Everything is fine.",
+            "See the documentation at https://example.com",
+            "This is München",
+            "привет, hello",
+        ] {
+            assert_eq!(phrase_language([text]), None, "{text}");
+        }
+    }
 
     #[test]
     fn auto_rejects_missing_or_unverified_assets() {

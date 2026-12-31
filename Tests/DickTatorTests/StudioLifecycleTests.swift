@@ -75,6 +75,42 @@ final class StudioLifecycleTests: XCTestCase {
     }
   }
 
+  func testMicrophonePowerRestoresOnlyTheSelectedUIDForThisJob() throws {
+    try withPreferences { prefs in
+      let chosen = Microphone(uid: "usb-a", name: "USB", id: 7)
+      let other = Microphone(uid: "usb-b", name: "USB", id: 7)
+      let returned = Microphone(uid: chosen.uid, name: "USB A", id: 19)
+      for page in [StudioPage.record, .live] {
+        let job = StudioJob(page, preferences: prefs)
+        job.updateInputs([chosen])
+        job.setSource(.microphone(chosen.uid), index: 0)
+        job.toggleMicrophone(index: 0)
+        XCTAssertNil(job.lanes[0].source)
+        job.updateInputs([other])
+        job.toggleMicrophone(index: 0)
+        XCTAssertEqual(job.lanes[0].title(job.mics), tr("Микрофон недоступен", "Microphone unavailable"))
+        XCTAssertEqual(try job.parameters().1, [.microphone(chosen.uid)])
+        job.updateInputs([other, returned])
+        XCTAssertEqual(job.lanes[0].title(job.mics), returned.name)
+        // The picker can also turn the source off. Power must restore it.
+        job.setSource(nil, index: 0)
+        job.toggleMicrophone(index: 0)
+        XCTAssertEqual(job.lanes[0].source, .microphone(chosen.uid))
+        XCTAssertEqual(StudioJob(page, preferences: prefs).lanes[0].source, .microphone(""))
+        job.running = true
+        job.toggleMicrophone(index: 0)
+        XCTAssertEqual(job.lanes[0].source, .microphone(chosen.uid))
+        job.running = false
+        job.setSource(.microphone(""), index: 0)
+        job.toggleMicrophone(index: 0)
+        job.toggleMicrophone(index: 0)
+        XCTAssertEqual(job.lanes[0].source, .microphone(""))
+        job.toggleMicrophone(index: 1)
+        XCTAssertNil(job.lanes[1].source)
+      }
+    }
+  }
+
   func testSubtitleDirectionIsIndependentOfSpeechAndText() throws {
     try withPreferences { prefs in
       let folder = FileManager.default.temporaryDirectory
@@ -162,6 +198,56 @@ final class StudioLifecycleTests: XCTestCase {
     XCTAssertThrowsError(try StudioSource.validate([mic, stale]))
   }
 
+  func testAppChoicesUseCoreAudioIdentityAndSwapEntireTracks() throws {
+    try withPreferences { prefs in
+      let first = OutputProcess(id: 5, pid: 101, name: "Player")
+      let renamed = OutputProcess(id: 5, pid: 101, name: "Player 2")
+      let second = OutputProcess(id: 6, pid: 102, name: first.name)
+      let reusedPID = OutputProcess(id: 7, pid: 101, name: first.name)
+      let reusedID = OutputProcess(id: 5, pid: 103, name: first.name)
+      for page in [StudioPage.record, .live] {
+        let job = StudioJob(page, preferences: prefs)
+        job.setSource(.application(first), index: 1)
+        job.lanes[1].language = .english
+        job.mix(index: 1, percent: 75, muted: true)
+        job.lanes.append(.init(microphone: false, source: nil, language: .russian))
+        XCTAssertFalse(job.canSwapApps)
+        let apps = [renamed, second, reusedPID, reusedID]
+        XCTAssertEqual(apps.filter { job.lanes[1].allowsApp($0, in: job.lanes) }, apps)
+        XCTAssertEqual(apps.filter { job.lanes[2].allowsApp($0, in: job.lanes) },
+                       [second, reusedPID, reusedID])
+        // A queued selection from a stale menu cannot duplicate a renamed app.
+        job.setSource(.application(renamed), index: 2)
+        XCTAssertNil(job.lanes[2].source)
+        job.setSource(.application(renamed), index: 1)
+        XCTAssertEqual(job.lanes[1].percent, 75)
+        XCTAssertTrue(job.lanes[1].muted)
+        job.setSource(.application(second), index: 2)
+        job.mix(index: 2, percent: 150, muted: false)
+        let before = job.lanes
+        XCTAssertTrue(job.canSwapApps)
+        job.swapApps()
+        XCTAssertEqual(job.lanes, [before[0], before[2], before[1]])
+        let (config, sources) = try job.parameters()
+        XCTAssertEqual(sources, [.microphone(""), .application(second), .application(renamed)])
+        XCTAssertEqual(config.tracks.map(\.language), ["auto", "ru", "en"])
+        XCTAssertEqual(config.initialGain, [100, 150, 0])
+        job.running = true
+        job.swapApps()
+        job.running = false
+        job.saving = true
+        job.swapApps()
+        XCTAssertEqual(job.lanes, [before[0], before[2], before[1]])
+        job.saving = false
+        job.swapApps()
+        XCTAssertEqual(job.lanes, before)
+        job.setSource(.system, index: 2)
+        XCTAssertFalse(job.canSwapApps)
+        XCTAssertEqual(job.lanes.map(\.source), [.microphone(""), .system])
+      }
+    }
+  }
+
   func testStaleAndCancelledRequestsNeverReachTheMicrophoneDialog() throws {
     try withPreferences { prefs in
       let job = StudioJob(.record, preferences: prefs)
@@ -219,7 +305,7 @@ final class StudioLifecycleTests: XCTestCase {
       job.setSource(.system, index: 1)
       job.running = true
       job.snapshot.durationMs = 100
-      job.snapshot.meters = [.init(level: 37, active: true)]
+      job.snapshot.meters = [.init(level: 37, active: true, language: "en")]
       job.stateChanged()
       XCTAssertEqual(status.streamStatus, tr("Идёт запись", "Recording"))
       studio.updateInputs([])
@@ -230,8 +316,14 @@ final class StudioLifecycleTests: XCTestCase {
       job.snapshot.paused = true
       job.stateChanged()
       XCTAssertEqual(status.streamStatus, tr("Запись на паузе", "Recording paused"))
-      XCTAssertNil(job.meter(job.lanes[1]))
+      XCTAssertEqual(job.meter(job.lanes[1])?.level, 0)
+      XCTAssertEqual(job.meter(job.lanes[1])?.language, "en")
+      XCTAssertNil(job.meter(job.lanes[0]))
+      job.snapshot.paused = false
+      XCTAssertEqual(job.meter(job.lanes[1])?.level, 37)
+      XCTAssertEqual(job.meter(job.lanes[1])?.language, "en")
       job.running = false
+      XCTAssertNil(job.meter(job.lanes[1]))
       job.stateChanged()
       XCTAssertTrue(job.mics.isEmpty)
       XCTAssertNil(status.streamStatus)
