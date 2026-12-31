@@ -1,82 +1,252 @@
 import Core
 import SwiftUI
 
+/// One draw per change in real samples. The static ribbon belongs to the
+/// ready state only. Pausing retains the waveform and silence has no height.
+private struct StudioSignal: View {
+  let levels: [Int]
+  let idle: Bool
+  let paused: Bool
+  var compact = false
+  @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  private static let gradient = Gradient(colors: [
+    PulsePalette.sea, Color(rgb: 0x81E6FA), Color(rgb: 0xCAB0FF), PulsePalette.pink,
+  ])
+
+  var body: some View {
+    Canvas { context, size in
+      let w = size.width, h = size.height
+      guard w > 2, h > 2 else { return }
+      let clear = contrast == .increased
+      let ink = clear ? GraphicsContext.Shading.color(.white) : .linearGradient(
+        Self.gradient, startPoint: .zero, endPoint: CGPoint(x: w, y: 0))
+      if idle {
+        ribbon(&context, ink, w, h)
+      } else if still {
+        // Keep the level legible without moving the history across the window.
+        let amount = paused ? 0 : CGFloat(min(100, max(0, levels.last ?? 0))) / 100
+        let rect = CGRect(x: 0, y: h * 0.42, width: w, height: h * 0.16)
+        let bar = Path(roundedRect: rect, cornerRadius: rect.height / 2)
+        context.fill(bar, with: .color(.white.opacity(0.19)))
+        context.clip(to: Path(CGRect(x: 0, y: 0, width: w * amount, height: h)))
+        context.fill(bar, with: ink)
+      } else {
+        history(&context, ink, w, h, simple: compact || clear)
+      }
+    }
+    .accessibilityHidden(true)
+  }
+
+  private func ribbon(_ context: inout GraphicsContext, _ ink: GraphicsContext.Shading,
+                      _ w: CGFloat, _ h: CGFloat) {
+    // Interweave Bézier strands using the same colour stops as the live signal.
+    for strand in 0...13 {
+      let f = CGFloat(strand) / 13
+      var path = Path()
+      path.move(to: CGPoint(x: 0, y: h * 0.52))
+      path.addCurve(to: CGPoint(x: 0.42 * w, y: h * (0.38 + 0.30 * f)),
+                    control1: CGPoint(x: 0.16 * w, y: h * (0.56 + 0.27 * f)),
+                    control2: CGPoint(x: 0.22 * w, y: h * (0.95 - 1.08 * f)))
+      path.addCurve(to: CGPoint(x: 0.72 * w, y: h * 0.50),
+                    control1: CGPoint(x: 0.53 * w, y: h * (-0.19 + 1.44 * f)),
+                    control2: CGPoint(x: 0.63 * w, y: h * (0.03 + 0.72 * f)))
+      path.addCurve(to: CGPoint(x: w, y: h * 0.49),
+                    control1: CGPoint(x: 0.84 * w, y: h * (1.21 - 1.06 * f)),
+                    control2: CGPoint(x: 0.90 * w, y: h * (0.21 + 0.25 * f)))
+      context.opacity = 0.34 + 0.57 * abs(2 * f - 1)
+      context.stroke(path, with: ink, lineWidth: 1)
+    }
+  }
+
+  private func history(_ context: inout GraphicsContext, _ ink: GraphicsContext.Shading,
+                       _ w: CGFloat, _ h: CGFloat, simple: Bool) {
+    // At narrow widths use the maximum of each time bin. A short peak
+    // stays visible and the entire history still spans the same time.
+    let samples = compact ? 7 : 80
+    let count = min(samples, max(1, Int(w / 4)))
+    let step = w / CGFloat(count), middle = h / 2
+    let width = min(4, step * (simple ? 0.63 : 0.58))
+    let strength = paused && contrast != .increased ? 0.55 : 1.0
+    var marks = Path(), silence = Path(), contour = Path()
+    var previous = CGPoint(x: 0, y: middle)
+    contour.move(to: previous)
+    for column in 0..<count {
+      let first = levels.count - samples + column * samples / count
+      let end = levels.count - samples + (column + 1) * samples / count
+      var level = 0
+      for i in first..<end where i >= 0 { level = max(level, min(100, levels[i])) }
+      let x = (CGFloat(column) + 0.5) * step
+      let radius = CGFloat(level) * h * 0.0045
+      if level > 0 {
+        let half = max(0, radius - width / 2)
+        marks.move(to: CGPoint(x: x, y: middle - half))
+        marks.addLine(to: CGPoint(x: x, y: middle + half))
+      } else {
+        silence.move(to: CGPoint(x: x, y: middle))
+        silence.addLine(to: CGPoint(x: x, y: middle))
+      }
+      if !simple {
+        let tip = CGPoint(x: x, y: middle - radius * 0.93)
+        let midpoint = CGPoint(x: (previous.x + x) / 2, y: (previous.y + tip.y) / 2)
+        contour.addQuadCurve(to: midpoint, control: previous)
+        previous = tip
+      }
+    }
+    context.opacity = strength * 0.46
+    context.stroke(silence, with: ink, style: StrokeStyle(lineWidth: min(2, width), lineCap: .round))
+    guard !marks.isEmpty else { return }
+    if !simple {
+      contour.addQuadCurve(to: CGPoint(x: w, y: middle), control: previous)
+      let mirror = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+      let upper = contour
+      contour.addPath(upper, transform: mirror)
+      context.opacity = strength * 0.18
+      context.fill(contour, with: ink)
+      context.opacity = strength * 0.20
+      context.stroke(contour, with: ink, lineWidth: 1)
+      context.opacity = strength * 0.09
+      context.stroke(marks, with: ink, style: StrokeStyle(lineWidth: width + 2, lineCap: .round))
+    }
+    context.opacity = strength
+    context.stroke(marks, with: ink, style: StrokeStyle(lineWidth: width, lineCap: .round))
+  }
+}
+
+struct StudioTransportPanel: View {
+  @Environment(\.accessibilityReduceTransparency) private var solid
+  @Environment(\.colorSchemeContrast) private var contrast
+  var radius: CGFloat = 24
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    let flat = solid || contrast == .increased
+    shape.fill(PulsePalette.plum)
+      .overlay {
+        if !flat {
+          ZStack {
+            LinearGradient(colors: [Color(rgb: 0x211D3C), Color(rgb: 0x18243D), Color(rgb: 0x34203F)],
+                           startPoint: .leading, endPoint: .trailing)
+            EllipticalGradient(colors: [Color(rgb: 0x296979).opacity(0.75), .clear],
+                               center: .init(x: 0.31, y: 1.48), endRadiusFraction: 0.93)
+            EllipticalGradient(colors: [Color(rgb: 0x6F52B3).opacity(0.60), .clear],
+                               center: .init(x: 0.56, y: -0.55), endRadiusFraction: 1.07)
+            EllipticalGradient(colors: [Color(rgb: 0xA93F78).opacity(0.45), .clear],
+                               center: .init(x: 0.99, y: 1.1), endRadiusFraction: 0.72)
+          }.clipShape(shape)
+        }
+      }
+      .overlay {
+        shape.strokeBorder(LinearGradient(colors: [.white.opacity(flat ? 0.6 : 0.36),
+          .white.opacity(0.08), .white.opacity(0.21)], startPoint: .topLeading, endPoint: .bottomTrailing))
+      }
+      .shadow(color: .black.opacity(flat ? 0 : 0.12), radius: 9, y: 5)
+      .allowsHitTesting(false)
+  }
+}
+
+/// The transition is local to the pressed control. It is never attached to
+/// a stream of samples, a playback clock or the transcript.
+struct StudioTransportIcon: View {
+  let name: String
+  @Environment(\.accessibilityReduceMotion) private var still
+
+  var body: some View {
+    Image(systemName: name)
+      .contentTransition(still ? .identity : .symbolEffect(.replace))
+      .animation(still ? nil : .easeOut(duration: 0.16), value: name)
+      .accessibilityHidden(true)
+  }
+}
+
+struct StudioLiveSignal: View {
+  @ObservedObject var job: StudioJob
+  var compact = false
+  var body: some View {
+    StudioSignal(levels: job.levels, idle: !compact && !job.running && !job.snapshot.done,
+                 paused: job.snapshot.paused, compact: compact)
+  }
+}
+
 struct StudioTransport: View {
   @ObservedObject var job: StudioJob
-  @Environment(\.accessibilityReduceMotion) private var still
-  private var paused: Bool { job.snapshot.paused }
+
+  var body: some View {
+    StudioTransportFace(job: job, seconds: job.snapshot.durationMs / 1000, activity: job.activity,
+                        paused: job.snapshot.paused, running: job.running, preparing: job.preparingAudio,
+                        capturing: job.capturing, stopping: job.stopping, saving: job.saving)
+  }
+}
+
+/// The clock changes once a second. Keep the glass and transport controls
+/// out of the signal's faster update path.
+private struct StudioTransportFace: View {
+  let job: StudioJob
+  let seconds: Int
+  let activity: String
+  let paused, running, preparing, capturing, stopping, saving: Bool
   private var action: String {
-    if job.preparingAudio { return "Отмена" }
-    if job.running { return "Стоп" }
+    if preparing { return "Отмена" }
+    if running { return "Стоп" }
     return job.page == .record ? "Записать" : "Начать"
   }
   var body: some View {
+    let button = RoundedRectangle(cornerRadius: 22, style: .continuous)
     HStack(spacing: 18) {
       VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 7) {
-          Circle().fill(job.running && !job.preparingAudio && !paused ? PulsePalette.pink : PulsePalette.sea)
-            .frame(width: 7, height: 7)
-          Text(job.activity).font(.system(size: 12, weight: .medium))
+        HStack(spacing: 10) {
+          StudioLamp(color: running && !preparing && !paused ? PulsePalette.pink : PulsePalette.sea)
+          Text(activity).font(.system(size: 12, weight: .semibold))
         }
-        .lineLimit(1)
-        Text(StudioSnapshot.timestamp(job.snapshot.durationMs))
+        .lineLimit(1).padding(.leading, 5)
+        Text(StudioSnapshot.timestamp(seconds * 1000))
           .font(.system(size: 32, weight: .semibold, design: .rounded))
           .monospacedDigit().tracking(0.25).fixedSize()
       }
       .foregroundStyle(.white)
       .frame(minWidth: 155, alignment: .leading)
-      Canvas { context, size in
-        let count = max(1, Int(size.width / 5))
-        let step = size.width / CGFloat(count)
-        let middle = size.height / 2
-        let data = job.levels
-        for x in 0..<count {
-          let i = data.count + x - count
-          let n = i >= 0 && !still ? data[i] : 0
-          let height = max(3, CGFloat(n) * (size.height - 5) / 100)
-          let box = CGRect(x: CGFloat(x) * step, y: middle - height / 2, width: 3, height: height)
-          let color = n > 80 ? PulsePalette.pink : PulsePalette.sea
-          context.fill(Path(roundedRect: box, cornerRadius: 1.5),
-                       with: .color(color.opacity(n == 0 ? 0.38 : 1)))
-        }
-      }.frame(height: 63).accessibilityHidden(true)
-      if job.running {
+      StudioLiveSignal(job: job)
+        .frame(height: 64)
+      if running {
         Button(action: job.pause) {
-          Image(systemName: paused ? "play.fill" : "pause.fill")
+          StudioTransportIcon(name: paused ? "play.fill" : "pause.fill")
             .font(.system(size: 15, weight: .semibold))
             .frame(width: 40, height: 40).foregroundStyle(.white)
-            .background(.white.opacity(0.15), in: Circle())
+            .background(Color(rgb: 0x343350).opacity(0.86), in: Circle())
+            .studioGlass(20, interactive: true, tint: Color(rgb: 0x403D63))
         }
-        .buttonStyle(.plain)
-        .disabled(!job.capturing)
+        .buttonStyle(StudioPress())
+        .disabled(!capturing)
         .help(paused ? "Продолжить" : "Пауза")
         .accessibilityLabel(paused ? "Продолжить" : "Пауза")
       }
-      Button(action: job.running ? job.stop : job.start) {
+      Button(action: running ? job.stop : job.start) {
         HStack(spacing: 7) {
-          if job.stopping { ProgressView().controlSize(.small) }
+          if stopping { ProgressView().controlSize(.small) }
           else {
-            Image(systemName: job.preparingAudio ? "xmark" : job.running ? "stop.fill"
-                  : (job.page == .record ? "record.circle.fill" : "captions.bubble.fill"))
+            StudioTransportIcon(name: preparing ? "xmark" : running ? "stop.fill"
+                                  : (job.page == .record ? "record.circle.fill" : "captions.bubble.fill"))
               .font(.system(size: 16, weight: .medium))
           }
           Text(action)
             .font(.system(size: 14, weight: .semibold))
         }
-        .frame(width: job.running ? 98 : 130, height: 41)
-        .background(PulsePalette.pink, in: RoundedRectangle(cornerRadius: 11))
-        .foregroundStyle(PulsePalette.plum).contentShape(Rectangle())
+        .frame(width: running ? 102 : 132, height: 43)
+        .foregroundStyle(PulsePalette.plum)
+        .background(LinearGradient(colors: [Color(rgb: 0xFFB4C6), Color(rgb: 0xFF87AC)],
+                                   startPoint: .top, endPoint: .bottom), in: button)
+        .studioGlass(22, interactive: true, tint: PulsePalette.pink)
+        .overlay { button.strokeBorder(.white.opacity(0.46)).allowsHitTesting(false) }
+        .shadow(color: PulsePalette.pink.opacity(0.22), radius: 9, y: 3)
       }
-      .buttonStyle(.plain).disabled(job.stopping || job.saving)
+      .buttonStyle(StudioPress()).disabled(stopping || saving)
       .keyboardShortcut(.return, modifiers: .command)
       .help("\(action) · ⌘↩")
     }
     .padding(.horizontal, 22)
-    .frame(height: 99)
-    .background(
-      LinearGradient(colors: [PulsePalette.plum, Color(rgb: 0x332949)], startPoint: .topLeading,
-                     endPoint: .bottomTrailing),
-      in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    .frame(height: 100)
+    .background { StudioTransportPanel() }
   }
 }
 
@@ -87,37 +257,54 @@ struct StudioMixer: View {
   private var locked: Bool { job.running || job.saving }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 15) {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 12) {
         Text("Источники").font(.system(size: 16, weight: .semibold)).foregroundStyle(p.ink)
         Spacer()
-        if job.running {
-          Text("Уровень записи").font(.caption).foregroundStyle(p.secondary)
-        } else {
+        if !job.running {
           Button(action: job.refresh) {
-            Label("Обновить", systemImage: "arrow.clockwise")
-          }.help("Включи звук в нужном приложении и обнови список.").disabled(locked)
-          if job.lanes.count < 3 && job.mayChooseApp {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 14, weight: .medium))
+              .frame(width: 28, height: 26)
+          }
+          .help("Обновить список. Включи звук в нужном приложении.")
+          .accessibilityLabel("Обновить источники звука")
+          if job.lanes.count < 3 && job.mayChooseApp && job.lanes.last?.source != nil {
             Button {
+              guard !locked, job.lanes.count < 3, job.mayChooseApp else { return }
               job.lanes.append(.init(microphone: false, source: nil, language: .english))
               job.refresh()
             } label: {
-              Label("Ещё приложение", systemImage: "plus")
-            }.disabled(locked)
+              Label("Приложение", systemImage: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .frame(height: 26)
+            }
+            .accessibilityLabel("Добавить приложение")
+            .help("Добавить ещё одну дорожку приложения")
           }
         }
       }
-      .buttonStyle(.plain).foregroundStyle(p.accent)
+      .frame(height: 26)
+      .buttonStyle(StudioPress()).foregroundStyle(p.accent).disabled(locked)
+
+      // The track id follows the order of the connected inputs, including
+      // muted inputs. Empty source slots do not consume an id in the session.
       VStack(spacing: 0) {
         ForEach(Array(job.lanes.enumerated()), id: \.element.id) { index, lane in
-          if index > 0 { Divider().padding(.leading, 50) }
-          source(lane, at: index)
+          if !job.running || lane.source != nil {
+            let track = job.trackIndex(before: index)
+            if (job.running ? track : index) > 0 { Divider().padding(.leading, 56) }
+            StudioSourceRow(job: job, lane: lane, index: index, track: track, lanes: job.lanes,
+                            mics: job.mics, processes: job.processes, running: job.running,
+                            saving: job.saving, capturing: job.capturing)
+          }
         }
       }
       .padding(.vertical, 3).modifier(StudioCard())
-      HStack(spacing: 23) {
-        Toggle("Перевод RU ⇄ EN", isOn: $job.translate)
-          .disabled(locked).help("Для каждой дорожки используется второй язык пары.")
+
+      HStack(spacing: 24) {
+        Toggle("Перевод", isOn: $job.translate)
+          .disabled(locked).help("Переводить русский на английский, английский на русский")
         Toggle("Поверх окон", isOn: $job.floating)
           .help("Показывать субтитры в плавающем окне")
         Spacer(minLength: 4)
@@ -128,145 +315,199 @@ struct StudioMixer: View {
         }
       }
       .toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium))
-      .padding(.top, 1)
+      .padding(.top, 3)
     }
   }
+}
 
-  private func source(_ lane: StudioLane, at i: Int) -> some View {
-    let level = lane.muted ? 0 : (job.meter(lane)?.level ?? 0)
-    let muted = lane.source == nil
-    return HStack(spacing: 14) {
-      Image(systemName: lane.microphone ? "mic.fill" : (lane.source == .system
-                        ? "speaker.wave.2.fill" : "macwindow"))
-        .font(.system(size: 15, weight: .medium)).frame(width: 22)
-        .foregroundStyle(muted ? p.secondary : p.accent)
-        .accessibilityLabel(lane.microphone ? "Микрофон" : "Звук приложения")
-      if locked {
-        Text(lane.title(job.mics)).lineLimit(1).truncationMode(.middle)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .font(.system(size: 14, weight: .medium)).foregroundStyle(muted ? p.secondary : p.ink)
-      } else {
-        Menu {
-          if lane.microphone {
-            choice("Выключить микрофон", nil, lane, i)
-            Divider()
-            choice("Системный микрофон", .microphone(""), lane, i)
-            ForEach(job.mics, id: \.uid) { mic in
-              choice(mic.name, .microphone(mic.uid), lane, i)
-            }
-          } else {
-            choice("Отключить", nil, lane, i)
-            Divider()
-            if job.processes.isEmpty { Text("Включи звук в приложении") }
-            ForEach(job.processes) { app in
-              choice(app.title, .application(app), lane, i)
-                .disabled(job.lanes.contains { $0.id != lane.id && $0.source == .application(app) })
-            }
-            Button("Обновить список", action: job.refresh)
-            Divider()
-            choice("Весь звук Mac", .system, lane, i)
-          }
-        } label: {
-          HStack {
-            Text(lane.title(job.mics)).lineLimit(1).truncationMode(.middle)
-              .font(.system(size: 14, weight: .medium)).foregroundStyle(muted ? p.secondary : p.ink)
-            Spacer(minLength: 1)
-            Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(p.secondary)
-          }
-          .frame(height: 32).contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden)
-        .disabled(locked || (!lane.microphone && !OutputProcess.supported))
-        .help(lane.title(job.mics))
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .tint(muted ? p.secondary : p.ink)
-      }
-      if job.running {
-        HStack(spacing: 3) {
-          ForEach(0..<16) { j in
-            Capsule().fill(level > j * 6 ? (j < 13 ? p.mint : p.accent) : p.border)
-              .frame(width: 4, height: 14)
-          }
-        }
-        .frame(width: 116)
-        .accessibilityElement(children: .ignore).accessibilityLabel("Уровень сигнала")
-        .accessibilityValue("\(level)%")
-      } else if !muted {
-        mixerControls(lane, at: i)
-      } else {
-        Spacer().frame(width: 102)
-      }
-      if locked {
-        Text(muted ? "—" : lane.language.rawValue.uppercased())
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(p.secondary)
-          .frame(width: 40, height: 24)
-          .background(p.rail, in: RoundedRectangle(cornerRadius: 6))
-      } else if muted {
-        Spacer().frame(width: 80)
-      } else {
-        StudioLanguage(language: $job.lanes[i].language)
-      }
-      if job.running {
-        if muted { Spacer().frame(width: 102) }
-        else { mixerControls(lane, at: i) }
-      } else {
-        Button {
-          if i >= 2 { job.lanes.remove(at: i) }
-          else if lane.microphone {
-            job.setSource(muted ? .microphone("") : nil, index: i)
-          } else { job.setSource(nil, index: i) }
-        } label: {
-          Image(systemName: lane.microphone ? (muted ? "mic.slash.fill" : "power") :
-              (i >= 2 ? "minus.circle" : "xmark.circle"))
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(muted && i < 2 ? p.secondary : p.accent)
-            .frame(width: 22, height: 28)
-        }
-        .buttonStyle(.plain).disabled(locked || (i == 1 && muted))
-        .opacity(locked || (i == 1 && muted) ? 0 : 1)
-        .accessibilityLabel(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
-        .help(muted && lane.microphone ? "Включить микрофон" : "Отключить источник")
-      }
-    }.padding(.horizontal, 15).frame(height: 48)
+/// The menus depend on the selection, not on every audio sample. Only the
+/// small level meter below subscribes to the changing recording snapshot.
+private struct StudioSourceRow: View {
+  let job: StudioJob
+  let lane: StudioLane
+  let index: Int
+  let track: Int
+  let lanes: [StudioLane]
+  let mics: [Microphone]
+  let processes: [OutputProcess]
+  let running: Bool
+  let saving: Bool
+  let capturing: Bool
+  @Environment(\.colorScheme) private var scheme
+  private var p: PulsePalette { PulsePalette(scheme) }
+  private var connected: Bool { lane.source != nil }
+  private var tint: Color { connected ? p.track(track) : p.secondary }
+  private var title: String { lane.title(mics) }
+  private var icon: String {
+    if lane.microphone { return connected ? "mic.fill" : "mic.slash.fill" }
+    return lane.source == .system ? "desktopcomputer" : "macwindow"
   }
 
-  private func mixerControls(_ lane: StudioLane, at i: Int) -> some View {
+  var body: some View {
+    HStack(spacing: 13) {
+      StudioSymbol(name: icon, color: tint)
+      if running {
+        Text(title).lineLimit(1).truncationMode(.middle)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .font(.system(size: 14, weight: .medium)).foregroundStyle(p.ink)
+          .help(title)
+        StudioMeter(job: job, lane: lane, tint: tint)
+        Text(lane.language.rawValue.uppercased())
+          .font(.system(size: 12, weight: .semibold, design: .rounded))
+          .foregroundStyle(p.secondary)
+          .frame(width: 40, height: 24)
+          .background(p.ink.opacity(0.065), in: Capsule())
+          .accessibilityLabel(lane.language.name)
+        gain
+      } else {
+        chooser
+        if connected {
+          gain
+          StudioLanguage(language: Binding(
+            get: { lane.language },
+            set: { value in
+              guard !job.running, !job.saving, job.lanes.indices.contains(index),
+                    job.lanes[index].id == lane.id else { return }
+              job.lanes[index].language = value
+            }))
+        }
+        if lane.microphone || connected || index > 1 { disconnect }
+      }
+    }
+    .padding(.horizontal, 13).frame(height: 48)
+    .disabled(saving)
+  }
+
+  private var chooser: some View {
+    Menu {
+      if lane.microphone {
+        choice("Выключить микрофон", nil)
+        Divider()
+        choice("Системный микрофон", .microphone(""))
+        ForEach(mics, id: \.uid) { mic in
+          choice(mic.name, .microphone(mic.uid))
+        }
+      } else {
+        choice("Отключить", nil)
+        Divider()
+        if processes.isEmpty { Text("Включи звук в приложении") }
+        ForEach(processes) { app in
+          choice(app.title, .application(app))
+            .disabled(lanes.contains { $0.id != lane.id && $0.source == .application(app) })
+        }
+        Button("Обновить список", action: job.refresh)
+        Divider()
+        choice("Весь звук Mac", .system)
+      }
+    } label: {
+      HStack(spacing: 7) {
+        Text(title).lineLimit(1).truncationMode(.middle)
+          .font(.system(size: 14, weight: .medium)).foregroundStyle(connected ? p.ink : p.secondary)
+        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(p.secondary)
+        Spacer(minLength: 1)
+      }
+      .frame(height: 34).contentShape(Rectangle())
+    }
+    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    .disabled(!lane.microphone && !OutputProcess.supported)
+    .help(title)
+    .accessibilityLabel(lane.microphone ? "Микрофон" : "Звук приложения")
+    .accessibilityValue(title)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var disconnect: some View {
+    let hint = lane.microphone ? (connected ? "Выключить микрофон" : "Включить микрофон")
+      : (index > 1 ? "Убрать дорожку" : "Отключить источник")
+    return Button {
+      guard !job.running, !job.saving, job.lanes.indices.contains(index),
+            job.lanes[index].id == lane.id else { return }
+      if index > 1 { job.lanes.remove(at: index) }
+      else { job.setSource(lane.microphone && !connected ? .microphone("") : nil, index: index) }
+    } label: {
+      Image(systemName: lane.microphone ? "power" : "xmark")
+        .font(.system(size: lane.microphone ? 14 : 12, weight: .semibold))
+        .foregroundStyle(connected ? p.ink : p.secondary)
+        .frame(width: 28, height: 28)
+    }
+    .buttonStyle(StudioPress()).accessibilityLabel(hint).help(hint)
+  }
+
+  private var gain: some View {
     let toggle = lane.muted ? "Вернуть звук дорожки" : "Заглушить дорожку"
-    return HStack(spacing: 10) {
+    return HStack(spacing: 9) {
       Menu {
         ForEach([25, 50, 75, 100, 125, 150, 200], id: \.self) { percent in
-          Button { job.mix(index: i, percent: UInt16(percent), muted: lane.muted) } label: {
+          Button { job.mix(index: index, percent: UInt16(percent), muted: lane.muted) } label: {
             if lane.percent == percent { Label("\(percent)%", systemImage: "checkmark") }
             else { Text("\(percent)%") }
           }
         }
       } label: {
-        Text("\(lane.percent)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
+        HStack(spacing: 4) {
+          Text("\(lane.percent)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
+          Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+        }
+        .frame(width: 64, height: 28)
+        .foregroundStyle(p.ink)
+        .background(p.ink.opacity(0.055), in: Capsule())
       }
-      .menuStyle(.borderlessButton).frame(width: 63)
-      .accessibilityLabel("Уровень записи · " + lane.title(job.mics))
+      .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+      .accessibilityLabel("Уровень записи · " + title)
+      .accessibilityValue("\(lane.percent)%")
       .help("Уровень для записи и распознавания. Громкость устройства не изменится.")
       Button {
-        job.mix(index: i, percent: lane.percent, muted: !lane.muted)
+        job.mix(index: index, percent: lane.percent, muted: !lane.muted)
       } label: {
-        Image(systemName: lane.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-          .foregroundStyle(lane.muted ? p.accent : p.mint)
-          .frame(width: 29, height: 27)
-          .background(p.rail, in: RoundedRectangle(cornerRadius: 7))
+        StudioTransportIcon(name: lane.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(lane.muted ? p.warning : tint)
+          .frame(width: 28, height: 28)
+          .background((lane.muted ? p.warning : tint).opacity(0.11), in: Circle())
       }
-      .buttonStyle(.plain)
-      .accessibilityLabel(toggle + " · " + lane.title(job.mics))
+      .buttonStyle(StudioPress())
+      .accessibilityLabel(toggle + " · " + title)
       .help(toggle + ". Источник останется подключён.")
-    }.disabled(locked && !job.capturing)
+    }.disabled(running && !capturing)
   }
 
-  private func choice(_ name: String, _ source: StudioSource?, _ lane: StudioLane, _ i: Int)
-    -> some View
-  {
-    Button { job.setSource(source, index: i) } label: {
+  private func choice(_ name: String, _ source: StudioSource?) -> some View {
+    Button { job.setSource(source, index: index) } label: {
       if lane.source == source { Label(name, systemImage: "checkmark") } else { Text(name) }
     }
+  }
+}
+
+private struct StudioMeter: View {
+  @ObservedObject var job: StudioJob
+  let lane: StudioLane
+  let tint: Color
+  @Environment(\.colorScheme) private var scheme
+
+  private static let segments: Path = {
+    var path = Path()
+    for i in 0..<16 {
+      path.addRoundedRect(in: CGRect(x: i * 7, y: 0, width: 4, height: 14),
+                          cornerSize: CGSize(width: 2, height: 2))
+    }
+    return path
+  }()
+
+  var body: some View {
+    let level = lane.muted ? 0 : min(100, max(0, job.meter(lane)?.level ?? 0))
+    let unlit = PulsePalette(scheme).border
+    Canvas { context, size in
+      context.fill(Self.segments, with: .color(unlit))
+      if level > 0 {
+        let amount = size.width * CGFloat(level) / 100
+        context.clip(to: Path(CGRect(x: 0, y: 0, width: amount, height: size.height)))
+        context.fill(Self.segments, with: .color(tint))
+      }
+    }
+    .frame(width: 109, height: 14)
+    .accessibilityElement(children: .ignore).accessibilityLabel("Уровень сигнала")
+    .accessibilityValue("\(level)%")
+    .help(lane.muted ? "Дорожка заглушена" : "Уровень сигнала · \(level)%")
   }
 }

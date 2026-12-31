@@ -1,5 +1,7 @@
 //! Keep a native, keyboard-accessible trackbar. Paint actual levels in its
 //! client area and map pointer drags to the same axis as the time labels.
+mod backdrop;
+use self::backdrop::Backdrop;
 use super::super::{project::timestamp, ui::ACTION};
 use super::*;
 use dicktator_core::studio::Waveform;
@@ -15,6 +17,12 @@ struct Timeline {
 thread_local! {
     static VIEW: RefCell<Timeline> = RefCell::new(Timeline::default());
     static SCRUB: Cell<bool> = const { Cell::new(false) };
+    static BACKDROP: RefCell<Option<Backdrop>> = const { RefCell::new(None) };
+}
+
+/// Release only rendered pixels. The native control keeps its seek position.
+pub(super) fn release() {
+    BACKDROP.replace(None);
 }
 
 pub(crate) fn update_waveform(
@@ -24,10 +32,20 @@ pub(crate) fn update_waveform(
     duration: u64,
 ) {
     let levels = levels.filter(|rows| !rows.is_empty());
-    VIEW.replace(Timeline {
-        rows: levels.cloned(),
-        solo,
-        duration,
+    VIEW.with_borrow_mut(|view| {
+        let same = match (&view.rows, levels) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same || view.solo != solo || view.duration != duration {
+            release();
+            *view = Timeline {
+                rows: levels.cloned(),
+                solo,
+                duration,
+            };
+        }
     });
     unsafe {
         let slider = GetDlgItem(window, SEEK);
@@ -42,12 +60,14 @@ pub(crate) fn update_waveform(
 }
 
 pub(super) fn color(index: usize) -> u32 {
-    let p = colors();
+    track_color(colors(), index)
+}
+
+fn track_color(p: Colors, index: usize) -> u32 {
     match index {
         0 => p.accent,
         1 => p.mint,
-        2 if p.field == rgb(0x151321) => rgb(0xbba6ff),
-        2 => rgb(0x6347b4),
+        2 => p.violet,
         _ => p.warning,
     }
 }
@@ -78,6 +98,10 @@ fn fraction(x: i32, width: i32, pad: i32) -> i32 {
 }
 
 pub(super) fn pointer(hwnd: HWND, msg: u32, l: LPARAM) -> bool {
+    if matches!(msg, WM_SIZE | WM_SHOWWINDOW | WM_NCDESTROY) {
+        release();
+        return false;
+    }
     let dragging = SCRUB.get();
     if !dragging && !VIEW.with_borrow(|v| v.rows.is_some()) {
         return false;
@@ -121,6 +145,193 @@ pub(super) fn pointer(hwnd: HWND, msg: u32, l: LPARAM) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Axis {
+    width: i32,
+    height: i32,
+    dpi: i32,
+    full: bool,
+    theme: Colors,
+    font: isize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cursor {
+    x: i32,
+    hover: Option<i32>,
+}
+
+impl Axis {
+    fn v(self, units: i32) -> i32 {
+        layout::scale(units, self.dpi)
+    }
+    fn pad(self) -> i32 {
+        self.v(8)
+    }
+    fn span(self) -> i32 {
+        self.width - 2 * self.pad()
+    }
+    fn top(self) -> i32 {
+        self.v(if self.full { 8 } else { 1 })
+    }
+    fn depth(self) -> i32 {
+        self.height
+            - if self.full {
+                self.v(32)
+            } else {
+                2 * self.top()
+            }
+    }
+    fn bg(self) -> u32 {
+        if self.full {
+            self.theme.surface
+        } else {
+            self.theme.field
+        }
+    }
+    fn tick(self, i: i32) -> i32 {
+        self.pad() + self.span() * i / 4
+    }
+    fn columns(self) -> i32 {
+        (self.span() / self.v(3).max(1)).max(1)
+    }
+    fn boundary(self, i: i32) -> i32 {
+        self.pad() + (i64::from(self.span()) * i64::from(i) / i64::from(self.columns())) as i32
+    }
+
+    // A whole bar lights up when its left edge is behind the playhead.
+    fn cut(self, x: i32) -> i32 {
+        let n = (x - self.pad()).clamp(0, self.span()) as u64 * self.columns() as u64;
+        self.boundary(n.div_ceil(self.span() as u64) as i32)
+    }
+
+    fn tints(self, index: usize, solo: Option<usize>) -> [u32; 2] {
+        let muted = solo.is_some_and(|i| i != index);
+        let tint = if muted {
+            self.theme.dim
+        } else {
+            track_color(self.theme, index)
+        };
+        [
+            if muted {
+                fade(tint, self.bg(), 55)
+            } else {
+                tint
+            },
+            fade(tint, self.bg(), if muted { 37 } else { 74 }),
+        ]
+    }
+
+    fn bars(self, rows: &Waveform, mut visit: impl FnMut(usize, RECT)) {
+        let columns = self.columns();
+        let n = rows.len() as i32;
+        let spacing = self.v(if self.full { 5 } else { 1 });
+        for (index, levels) in rows.iter().enumerate() {
+            if levels.is_empty() {
+                continue;
+            }
+            let center = self.top() + (index as i32 * 2 + 1) * self.depth() / (n * 2);
+            for i in 0..columns {
+                let a = i as usize * levels.len() / columns as usize;
+                let b = ((i as usize + 1) * levels.len() / columns as usize).max(a + 1);
+                let peak = i32::from(*levels[a..b].iter().max().unwrap_or(&0));
+                let h = (peak * (self.depth() / n - spacing) / 255).max(self.v(2));
+                let left = self.boundary(i);
+                let right = (self.boundary(i + 1) - self.v(1)).max(left + 1);
+                let top = center - h / 2;
+                visit(
+                    index,
+                    RECT {
+                        left,
+                        right,
+                        top,
+                        bottom: top + h,
+                    },
+                );
+            }
+        }
+    }
+
+    // The only strings in the cached strip are five generated timestamps.
+    fn labels(self, dc: HDC, y: i32, duration: u64) {
+        let short = duration < 3_600_000;
+        let half = self.v(if short { 23 } else { 34 });
+        unsafe {
+            let saved = SaveDC(dc);
+            if self.font != 0 {
+                SelectObject(dc, self.font as _);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, self.theme.dim);
+            for i in 0..=4 {
+                let stamp = timestamp(duration.saturating_mul(i as u64) / 4);
+                let label = wide(if short { &stamp[3..] } else { &stamp });
+                let left = (self.tick(i) - half).clamp(0, (self.width - 2 * half).max(0));
+                let mut bounds = RECT {
+                    left,
+                    right: left + 2 * half,
+                    top: y,
+                    bottom: y + self.height - self.top() - self.depth(),
+                };
+                DrawTextW(
+                    dc,
+                    label.as_ptr(),
+                    -1,
+                    &mut bounds,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
+            if saved != 0 {
+                RestoreDC(dc, saved);
+            }
+        }
+    }
+
+    // Very large or memory-constrained controls retain the native fallback.
+    fn direct(
+        self,
+        dc: HDC,
+        area: RECT,
+        rows: &Waveform,
+        solo: Option<usize>,
+        duration: u64,
+        cursor: Cursor,
+    ) {
+        let canvas = Canvas(dc);
+        canvas.fill(area, self.bg());
+        let line = |left, w, c| {
+            canvas.fill(
+                RECT {
+                    left,
+                    right: left + w,
+                    top: self.top(),
+                    bottom: self.top() + self.depth(),
+                },
+                c,
+            )
+        };
+        if self.full {
+            for i in 0..=4 {
+                line(self.tick(i), 1, self.theme.line);
+            }
+            self.labels(dc, self.top() + self.depth(), duration);
+        }
+        self.bars(rows, |index, r| {
+            canvas.fill(r, self.tints(index, solo)[usize::from(r.left >= cursor.x)])
+        });
+        if let Some(x) = cursor.hover {
+            line(x, 1, self.theme.dim);
+        }
+        line(cursor.x - self.v(1), self.v(2), self.theme.ink);
+        canvas.dot(
+            cursor.x,
+            self.top().max(self.v(4)),
+            self.v(3),
+            self.theme.ink,
+        );
+    }
+}
+
 pub(super) fn draw(hwnd: HWND, dc: HDC, area: RECT) -> bool {
     let Some((rows, solo, duration)) =
         VIEW.with_borrow(|view| view.rows.clone().map(|r| (r, view.solo, view.duration)))
@@ -129,120 +340,51 @@ pub(super) fn draw(hwnd: HWND, dc: HDC, area: RECT) -> bool {
     };
     let g = layout::get();
     let full = g.screen.overview() > 0;
-    let pad = g.v(8);
-    let width = area.right - pad * 2;
-    let top = g.v(if full { 8 } else { 1 });
-    let height = area.bottom - if full { g.v(32) } else { 2 * top };
-    if width <= 0 || height <= 0 {
+    let axis = Axis {
+        width: area.right,
+        height: area.bottom,
+        dpi: g.dpi,
+        full,
+        theme: colors(),
+        font: if full {
+            unsafe { SendMessageW(hwnd, WM_GETFONT, 0, 0) }
+        } else {
+            0
+        },
+    };
+    if axis.span() <= 0 || axis.depth() <= 0 || axis.dpi <= 0 {
+        release();
         return false;
     }
-    let p = colors();
-    let bg = if full { p.surface } else { p.field };
-    unsafe {
-        // The cursor moves at playback speed. Render the whole custom pass
-        // in memory before copying it into the trackbar, avoiding flicker.
-        let memory = CreateCompatibleDC(dc);
-        if memory.is_null() {
-            return false;
-        }
-        let bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
-        if bitmap.is_null() {
-            DeleteDC(memory);
-            return false;
-        }
-        let old = SelectObject(memory, bitmap);
-        let canvas = Canvas(memory);
-        canvas.fill(area, bg);
+    let cursor = unsafe {
+        // TBM_GETPOS is WM_USER in the native trackbar API.
         let pos = SendMessageW(hwnd, WM_USER, 0, 0).clamp(0, 10_000) as i32;
-        let x = pad + (width * pos + 5000) / 10_000;
-        let line = |x, y, w, h, c| {
-            canvas.fill(
-                RECT {
-                    left: x,
-                    right: x + w,
-                    top: y,
-                    bottom: y + h,
-                },
-                c,
-            )
-        };
-        let mut cursor = POINT::default();
+        let mut pt = POINT::default();
         let hover = (GetCapture() == hwnd || HOVER.get() == hwnd)
-            && GetCursorPos(&mut cursor) != 0
-            && ScreenToClient(hwnd, &mut cursor) != 0;
-        if full {
-            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0);
-            if font != 0 {
-                SelectObject(memory, font as _);
-            }
-            SetBkMode(memory, TRANSPARENT as i32);
-            SetTextColor(memory, p.dim);
-            for i in 0..=4 {
-                let tick = pad + width * i / 4;
-                line(tick, top, 1, height, p.line);
-                let stamp = timestamp(duration.saturating_mul(i as u64) / 4);
-                let label = wide(if duration < 3_600_000 {
-                    &stamp[3..]
-                } else {
-                    &stamp
-                });
-                let half = g.v(if duration < 3_600_000 { 23 } else { 34 });
-                let left = (tick - half).clamp(0, (area.right - 2 * half).max(0));
-                let mut bounds = RECT {
-                    left,
-                    right: left + 2 * half,
-                    top: top + height,
-                    bottom: area.bottom,
-                };
-                DrawTextW(
-                    memory,
-                    label.as_ptr(),
-                    -1,
-                    &mut bounds,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-                );
-            }
+            && GetCursorPos(&mut pt) != 0
+            && ScreenToClient(hwnd, &mut pt) != 0
+            && (axis.pad()..=axis.pad() + axis.span()).contains(&pt.x);
+        Cursor {
+            x: axis.pad() + (axis.span() * pos + 5000) / 10_000,
+            hover: hover.then_some(pt.x),
         }
-        let columns = (width / g.v(3).max(1)).max(1);
-        let n = rows.len() as i32;
-        for (index, levels) in rows.iter().enumerate() {
-            if levels.is_empty() {
-                continue;
-            }
-            let center = top + (index as i32 * 2 + 1) * height / (n * 2);
-            let muted = solo.is_some_and(|i| i != index);
-            let tint = if muted { p.dim } else { color(index) };
-            let past = if muted { fade(tint, bg, 55) } else { tint };
-            let future = fade(tint, bg, if muted { 37 } else { 74 });
-            for i in 0..columns {
-                let a = i as usize * levels.len() / columns as usize;
-                let b = ((i as usize + 1) * levels.len() / columns as usize).max(a + 1);
-                let amplitude = i32::from(*levels[a..b].iter().max().unwrap_or(&0));
-                let h =
-                    (amplitude * (height / n - g.v(if full { 5 } else { 1 })) / 255).max(g.v(2));
-                let left = pad + width * i / columns;
-                let w = (pad + width * (i + 1) / columns - left - g.v(1)).max(1);
-                line(
-                    left,
-                    center - h / 2,
-                    w,
-                    h,
-                    if left < x { past } else { future },
-                );
-            }
+    };
+    BACKDROP.with_borrow_mut(|storage| {
+        if storage.as_ref().is_some_and(|b| b.axis != axis) {
+            *storage = None;
         }
-        if hover && cursor.x >= pad && cursor.x <= pad + width {
-            line(cursor.x, top, 1, height, p.dim);
+        if storage.is_none() {
+            *storage = Backdrop::new(dc, axis, &rows, solo, duration);
         }
-        line(x - g.v(1), top, g.v(2), height, p.ink);
-        canvas.dot(x, top.max(g.v(4)), g.v(3), p.ink);
-        if GetFocus() == hwnd {
-            DrawFocusRect(memory, &area);
+        match storage {
+            Some(image) => image.draw(dc, area, cursor),
+            None => axis.direct(dc, area, &rows, solo, duration, cursor),
         }
-        BitBlt(dc, 0, 0, area.right, area.bottom, memory, 0, 0, SRCCOPY);
-        SelectObject(memory, old);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
+    });
+    if unsafe { GetFocus() } == hwnd {
+        unsafe {
+            DrawFocusRect(dc, &area);
+        }
     }
     true
 }
@@ -252,13 +394,14 @@ mod tests {
     use super::*;
     #[test]
     fn drag_stays_on_the_shared_axis_at_all_scales() {
-        for scale in 1..=3 {
-            let width = 600 * scale;
-            let f = |x| fraction(x, width, 8 * scale);
+        for dpi in [60, 96, 120, 144, 168, 192, 288] {
+            let width = layout::scale(640, dpi);
+            let pad = layout::scale(8, dpi);
+            let f = |x| fraction(x, width, pad);
             assert_eq!(f(-30), 0);
-            assert_eq!(f(8 * scale), 0);
+            assert_eq!(f(pad), 0);
             assert_eq!(f(width / 2), 5000);
-            assert_eq!(f(width - 8 * scale), 10_000);
+            assert_eq!(f(width - pad), 10_000);
             assert_eq!(f(width + 40), 10_000);
         }
     }

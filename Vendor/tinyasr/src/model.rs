@@ -1,4 +1,5 @@
 //! Zipformer2 (icefall, causal) encoder, stateless RNN-T decoder and joiner.
+//! DickTator modified integer linear layers to use direct TZF packing for contiguous rows.
 //!
 //! Activations are row-major `t x channels`. One set of weights runs both ways:
 //! - full context (`Model::full`): the second pass over a finished segment, no attention mask, each depthwise
@@ -453,7 +454,7 @@ impl<'a> Tensors<'a> {
         let w = match data {
             // integer weights stay integer (int4 packed two per byte) when the groups tile the row in steps of 16
             Data::Int(q) if q.row == kk && q.group % 16 == 0 => {
-                Weight::Int(Quant::new(rows, kk, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)))
+                Weight::Int(Quant::from_tzf(rows, kk, q.group, q.bits == 4, &q.raw, &q.scale))
             }
             data => Weight::F32(Packed::from_rows(&data.f32(&d), rows, kk)),
         };

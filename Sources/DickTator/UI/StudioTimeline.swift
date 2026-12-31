@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension PulsePalette {
@@ -35,16 +36,32 @@ struct StudioTimeline: View {
           ForEach(rows.indices, id: \.self) { track in
             label(track)
           }
-        }.frame(width: 102)
+        }.frame(width: 104)
       }
       GeometryReader { frame in
         let width = max(1, frame.size.width)
-        let chart = frame.size.height - (expanded ? 18 : 0)
-        let x = width * CGFloat(time) / CGFloat(duration)
+        let chart = max(0, frame.size.height - (expanded ? 18 : 0))
+        let played = min(width, max(0, width * CGFloat(time) / CGFloat(duration)))
+        let cursor = min(max(1, played), max(1, width - 1))
         ZStack(alignment: .topLeading) {
-          Canvas { context, size in
-            paint(&context, width: size.width, height: chart, cursor: x)
+          // Keep the decimated waveform and time marks independent of both
+          // playhead clocks. Scrubbing only moves a few small shapes.
+          StudioWaveform(rows: rows, duration: duration, expanded: expanded, solo: job.solo)
+            .equatable()
+          if contrast != .increased {
+            Rectangle()
+              .fill((expanded ? p.surface : p.field).opacity(0.28))
+              .frame(width: width - played, height: chart).offset(x: played)
           }
+          if let hover {
+            Rectangle().fill(p.ink.opacity(0.5)).frame(width: 1, height: chart).offset(x: hover)
+          }
+          Rectangle().fill(p.ink)
+            .frame(width: 2, height: chart)
+            .overlay(alignment: .top) {
+              Circle().fill(p.ink).frame(width: 7, height: 7).offset(y: -2)
+            }
+            .offset(x: cursor - 1)
           if let hover, expanded {
             let seconds = StudioSnapshot.timestamp(position(hover, width))
             Text(seconds).font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -62,21 +79,28 @@ struct StudioTimeline: View {
           case .ended: hover = nil
           }
         }
-        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-          if target == nil {
-            focused = true
-            resume = job.playing
-            job.pausePlayback()
+        .overlay {
+          StudioScrubber { x, began in
+            if began {
+              focused = true
+              resume = job.playing
+              job.pausePlayback()
+            }
+            target = position(x, width)
+          } commit: { x in
+            if let x {
+              let ms = position(x, width)
+              job.seek(ms, play: resume && ms < duration)
+            }
+            target = nil
           }
-          target = position(value.location.x, width)
-        }.onEnded { value in
-          let ms = position(value.location.x, width)
-          job.seek(ms, play: resume && ms < duration)
-          target = nil
-        })
+          .accessibilityHidden(true)
+        }
       }
       .frame(height: expanded ? height * CGFloat(rows.count) + 18 : 30)
-      .focusable()
+      // The default edit interaction consumes mouse-down before the scrub
+      // gesture on macOS. Give focus to the chart explicitly on drag start.
+      .focusable(true, interactions: [])
       .focused($focused)
       .focusEffectDisabled()
       .overlay {
@@ -119,7 +143,8 @@ struct StudioTimeline: View {
       .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(StudioPress())
+    .accessibilityAddTraits(selected ? .isSelected : [])
     .help(selected ? "Включить все дорожки" : "Слушать только «\(title)»")
     .accessibilityLabel(selected ? "Включить все дорожки" : "Слушать только «\(title)»")
     .disabled(job.wavProgress != nil)
@@ -133,49 +158,109 @@ struct StudioTimeline: View {
     let ms = min(duration, max(0, time + offset))
     job.seek(ms, play: job.playing && ms < duration)
   }
+}
 
-  private func paint(_ context: inout GraphicsContext, width: CGFloat, height: CGFloat, cursor: CGFloat) {
-    guard width > 0, height > 0, !rows.isEmpty else { return }
-    let rowHeight = height / CGFloat(rows.count)
-    let columns = max(1, Int(width / (expanded ? 3.0 : 2.8)))
-    let step = width / CGFloat(columns)
-    let played = min(width, max(0, cursor))
-    let contrastUp = contrast == .increased
-    if expanded {
-      for i in 0...4 {
-        let x = width * CGFloat(i) / 4
-        context.fill(Path(CGRect(x: x, y: 0, width: 1, height: height)), with: .color(p.secondary.opacity(0.16)))
-        let value = duration * i / 4
-        let stamp = StudioSnapshot.timestamp(value)
-        let text = Text(duration < 3_600_000 ? String(stamp.suffix(5)) : stamp)
-          .font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(p.secondary)
-        context.draw(text, at: CGPoint(x: x, y: height + 9),
-                     anchor: i == 0 ? .leading : (i == 4 ? .trailing : .center))
+/// The source provides a bounded peak summary. Reduce it once for each
+/// geometry, theme and solo selection. A silent bin stays on the baseline.
+private struct StudioWaveform: View, Equatable {
+  let rows: [[UInt8]]
+  let duration: Int
+  let expanded: Bool
+  let solo: Int
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.colorSchemeContrast) private var contrast
+  private var p: PulsePalette { PulsePalette(scheme) }
+
+  nonisolated static func == (lhs: StudioWaveform, rhs: StudioWaveform) -> Bool {
+    lhs.solo == rhs.solo && lhs.duration == rhs.duration &&
+      lhs.expanded == rhs.expanded && lhs.rows == rhs.rows
+  }
+
+  var body: some View {
+    Canvas { context, size in
+      let w = size.width, h = size.height - (expanded ? 18 : 0)
+      guard w > 0, h > 0, !rows.isEmpty else { return }
+      let rowHeight = h / CGFloat(rows.count)
+      if expanded { ruler(&context, width: w, height: h) }
+
+      let columns = max(1, Int(w / (expanded ? 3.1 : 2.8)))
+      let step = w / CGFloat(columns)
+      let stroke = StrokeStyle(lineWidth: min(2.15, step * 0.66), lineCap: .round)
+      let span = max(0, rowHeight - (expanded ? 5 : 1))
+      for (track, levels) in rows.enumerated() where !levels.isEmpty {
+        let mid = (CGFloat(track) + 0.5) * rowHeight
+        let muted = solo >= 0 && solo != track
+        let color = muted ? p.secondary : p.track(track)
+        var signal = Path(), silence = Path()
+        for i in 0..<columns {
+          let first = i * levels.count / columns
+          let end = max(first + 1, (i + 1) * levels.count / columns)
+          let peak = levels[first..<end].max() ?? 0
+          let x = (CGFloat(i) + 0.5) * step
+          if peak == 0 {
+            silence.move(to: CGPoint(x: x, y: mid))
+            silence.addLine(to: CGPoint(x: x, y: mid))
+          } else {
+            let half = max(0, (span * CGFloat(peak) / 255 - stroke.lineWidth) / 2)
+            signal.move(to: CGPoint(x: x, y: mid - half))
+            signal.addLine(to: CGPoint(x: x, y: mid + half))
+          }
+        }
+        let strong = contrast == .increased
+        let alpha = muted ? (strong ? 0.78 : 0.46) : 1.0
+        context.stroke(silence, with: .color(color.opacity(alpha * (strong ? 0.85 : 0.53))),
+                       style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        context.stroke(signal, with: .color(color.opacity(alpha)), style: stroke)
       }
     }
-    for (index, levels) in rows.enumerated() where !levels.isEmpty {
-      let center = (CGFloat(index) + 0.5) * rowHeight
-      let muted = job.solo >= 0 && job.solo != index
-      let color = muted ? p.secondary : p.track(index)
-      var past = Path()
-      var future = Path()
-      for i in 0..<columns {
-        let start = i * levels.count / columns
-        let end = max(start + 1, (i + 1) * levels.count / columns)
-        let level = CGFloat(levels[start..<end].max() ?? 0) / 255
-        let h = max(1.5, (rowHeight - (expanded ? 5 : 1)) * level)
-        let rect = CGRect(x: CGFloat(i) * step, y: center - h / 2, width: max(1, step - 1), height: h)
-        if rect.midX <= played { past.addRoundedRect(in: rect, cornerSize: CGSize(width: 1, height: 1)) }
-        else { future.addRoundedRect(in: rect, cornerSize: CGSize(width: 1, height: 1)) }
-      }
-      context.fill(future, with: .color(color.opacity(contrastUp ? 0.9 : (muted ? 0.37 : 0.74))))
-      context.fill(past, with: .color(color.opacity(muted ? 0.55 : 1)))
+  }
+
+  private func ruler(_ context: inout GraphicsContext, width: CGFloat, height: CGFloat) {
+    let divisions = duration < 4000 ? 1 : 4
+    for i in 0...divisions {
+      let x = width * CGFloat(i) / CGFloat(divisions)
+      context.fill(Path(CGRect(x: min(x, width - 1), y: 0, width: 1, height: height)),
+                   with: .color(p.secondary.opacity(0.17)))
+      let stamp = StudioSnapshot.timestamp(duration * i / divisions)
+      let text = Text(duration < 3_600_000 ? String(stamp.suffix(5)) : stamp)
+        .font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(p.secondary)
+      context.draw(text, at: CGPoint(x: x, y: height + 9),
+                   anchor: i == 0 ? .leading : (i == divisions ? .trailing : .center))
     }
-    if let hover {
-      context.fill(Path(CGRect(x: hover, y: 0, width: 1, height: height)), with: .color(p.ink.opacity(0.55)))
+  }
+}
+
+/// A native hit surface keeps the drag alive when the search field hands
+/// focus to the timeline. SwiftUI owns the keyboard and VoiceOver actions.
+private struct StudioScrubber: NSViewRepresentable {
+  let change: (CGFloat, Bool) -> Void
+  let commit: (CGFloat?) -> Void
+
+  final class Surface: NSView {
+    var change: ((CGFloat, Bool) -> Void)?
+    var commit: ((CGFloat?) -> Void)?
+    private var tracking = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      tracking = true
+      change?(convert(event.locationInWindow, from: nil).x, true)
     }
-    let x = min(max(1, played), max(1, width - 1))
-    context.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: height)), with: .color(p.ink))
-    context.fill(Path(ellipseIn: CGRect(x: x - 3.5, y: -2, width: 7, height: 7)), with: .color(p.ink))
+    override func mouseDragged(with event: NSEvent) {
+      if tracking { change?(convert(event.locationInWindow, from: nil).x, false) }
+    }
+    override func mouseUp(with event: NSEvent) {
+      guard tracking else { return }
+      tracking = false
+      // Closing Studio during a drag must not restart playback.
+      let visible = window?.isVisible == true && !isHiddenOrHasHiddenAncestor
+      commit?(visible ? convert(event.locationInWindow, from: nil).x : nil)
+    }
+  }
+
+  func makeNSView(context: Context) -> Surface { Surface() }
+  func updateNSView(_ view: Surface, context: Context) {
+    view.change = change
+    view.commit = commit
   }
 }

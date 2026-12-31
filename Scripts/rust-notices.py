@@ -33,7 +33,7 @@ for key, package in sorted(packages.items()):
         groups["Apache-2.0"].append(label)
     elif license_id == "MPL-2.0":
         groups["MPL-2.0"].append(f"{label}  https://crates.io/crates/{name}/{version}")
-    elif license_id in ("MIT", "Unlicense OR MIT"):
+    elif license_id in ("MIT", "Unlicense OR MIT", "BSD-2-Clause", "BSD-3-Clause"):
         choices = ["LICENSE-MIT", "LICENSE", "LICENSE.txt", "license"]
         source = next(folder / f for f in choices if (folder / f).is_file())
         texts[source.read_text(encoding="utf-8")].append(label)

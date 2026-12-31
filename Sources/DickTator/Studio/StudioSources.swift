@@ -19,9 +19,9 @@ struct OutputProcess: Equatable, Identifiable {
     let system = AudioObjectID(kAudioObjectSystemObject)
     var property = address(kAudioHardwarePropertyProcessObjectList)
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr, size > 0
-    else { return [] }
     let stride = MemoryLayout<AudioObjectID>.stride
+    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr,
+          size > 0, Int(size).isMultiple(of: stride) else { return [] }
     var ids = [AudioObjectID](repeating: 0, count: Int(size) / stride)
     let result = ids.withUnsafeMutableBytes {
       AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!)
@@ -71,16 +71,29 @@ enum StudioSource: Equatable {
     return false
   }
 
-  // A stale selection never changes into another app or the entire device.
-  static func validate(_ sources: [Self]) throws {
+  static func validateSelection(_ sources: [Self]) throws {
     guard !sources.isEmpty else { throw StudioError("Выбери микрофон или звук приложения.") }
     if sources.contains(.system) && sources.filter({ !$0.mic }).count > 1 {
       throw StudioError("Весь системный звук уже включает приложения. Выбери один вариант.")
     }
     for (i, source) in sources.enumerated() {
-      guard !sources.prefix(i).contains(source) else {
+      let duplicate = sources.prefix(i).contains { previous in
+        if case .application(let lhs) = source, case .application(let rhs) = previous {
+          return lhs.id == rhs.id && lhs.pid == rhs.pid
+        }
+        return source == previous
+      }
+      guard !duplicate else {
         throw StudioError("Один источник можно добавить только один раз.")
       }
+    }
+  }
+
+  // The capture queue checks the actual Core Audio identity before opening
+  // any source. A stale selection never falls back to another app or device.
+  static func validate(_ sources: [Self]) throws {
+    try validateSelection(sources)
+    for source in sources {
       if case .application(let process) = source, !process.exists {
         throw StudioError("Источник больше недоступен. Включи в нём звук и обнови список.")
       }

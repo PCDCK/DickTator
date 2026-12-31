@@ -15,11 +15,11 @@
 
 The models ship with the app. Recording, speech recognition and translation run on your computer without a connection, account or subscription. The interface is in Russian. Both apps use a shared Rust engine. The Windows client is written in Rust and the Mac client uses SwiftUI and AppKit for native windows, menus and permissions.
 
-> This guide covers **0.5.0-preview.1**. The [stable 0.4 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.4) provides dictation with a microphone test and manual copy. The [description of PR #4](https://github.com/elaylama/DickTator/pull/4) links to the Studio preview ZIP and DMG. On Mac, upgrade from 0.4.0-preview.1 by installing the new DMG manually.
+> This guide covers **0.5.0-preview.2**. The [stable 0.4 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.4) provides dictation with a microphone test and manual copy. The [description of PR #4](https://github.com/elaylama/DickTator/pull/4) links to the Studio preview ZIP and DMG. On Mac, upgrade from 0.4.0-preview.1 by installing the new DMG manually.
 
 ![Recording a microphone and an app with live translation on macOS](Design/Studio-macOS.png)
 
-[Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
+[Interface gallery](Design/README.md) · [Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
 
 GitVerse mirrors branches, tags and [Mac releases](https://gitverse.ru/elay/DickTator/releases) from GitHub every hour. The in-app update check still uses GitHub.
 
@@ -40,6 +40,8 @@ Expand-Archive $zip -DestinationPath .\DickTator
 ```
 
 Open the extracted `DickTator.exe`. Keep the `Translations` and `Licenses` folders next to it. This portable preview has no Authenticode signature. No installer or administrator rights are required. Allow desktop apps to use your microphone if you select it. [Guide included in the ZIP](Windows/README.txt).
+
+The dictation window opens first. Hold your chosen key while speaking. Choose **Открыть студию** (Open Studio) for multitrack recording, captions, files and translation. Closing or minimizing hides the window in the tray. Click the icon to restore your last view or right-click it for the menu. Choose **Завершить DickTator** to quit.
 
 ### macOS
 
@@ -73,7 +75,7 @@ When both a microphone and app audio are selected, DickTator connects the apps f
 1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB. Allow about 2.07 GB for a stereo microphone and two stereo apps.
 2. Select a microphone and set **RU** for a Russian speaker. Choose **Микрофон выключен** to exclude the microphone entirely.
 3. Have the other app play sound, refresh the list and select its audio process. Choose **EN** for English. You can add a second app. Each source gets one track and one spoken language. Browser tabs can share an audio process.
-4. Enable **Перевод RU ⇄ EN** (Translate), click **Записать** (Record) and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Субтитры** (Captions) and **Поверх окон** (Always on top).
+4. Enable **Перевод** (Translate), click **Записать** (Record) and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Субтитры** (Captions) and **Поверх окон** (Always on top).
 5. Closing or minimizing the window leaves the controls in the Windows tray or Mac menu bar. Click **Стоп** (Stop) and let the recording finish before removing the drive.
 
 **Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **Весь звук Windows** captures the default output device and **Весь звук Mac** captures system audio. If a selected source disconnects, check the message and select a source again.
@@ -86,7 +88,7 @@ When Windows or macOS provides a stereo microphone stream, Studio keeps both cha
 
 ![Two audio tracks and a translated transcript in the Windows player](Design/Studio-Windows.png)
 
-[Reviewing a recording in macOS dark mode](Design/Timeline-macOS.png)
+[Reviewing a recording in macOS light mode](Design/Timeline-macOS.png)
 
 Open `session.dicktator` under **Файлы** (Files) or drop it into the window. Copy the entire session folder when moving between computers. Text and search work without audio. Keep all WAV parts beside the project for playback.
 

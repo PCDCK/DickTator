@@ -151,7 +151,7 @@ struct UpdateView: View {
     .font(.system(size: 13))
     .padding(.horizontal, 24).padding(.bottom, 22).padding(.top, 6)
     .frame(width: 466, height: 298, alignment: .topLeading)
-    .background(palette.surface).foregroundStyle(palette.ink)
+    .background { StudioBackdrop() }.foregroundStyle(palette.ink)
     .tint(palette.accent)
   }
 

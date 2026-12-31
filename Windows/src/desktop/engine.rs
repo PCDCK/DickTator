@@ -4,7 +4,7 @@ use super::audio::Capture;
 use crate::recognition::{self, Decoder};
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
@@ -39,8 +39,11 @@ struct Job {
     cancelled: Arc<AtomicBool>,
 }
 
+pub const LOADED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 10;
+
 pub struct Engine {
     pub ready: Receiver<bool>,
+    notify: Arc<OnceLock<usize>>,
     jobs: Sender<Job>,
 }
 
@@ -48,12 +51,23 @@ impl Engine {
     pub fn load() -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
         let (report, ready) = mpsc::channel();
+        let notify = Arc::new(OnceLock::<usize>::new());
+        let target = Arc::clone(&notify);
         thread::spawn(move || {
-            let Ok(models) = recognition::load() else {
-                let _ = report.send(false);
+            let model = recognition::load();
+            if report.send(model.is_ok()).is_ok()
+                && let Some(&hwnd) = target.get()
+            {
+                // Only wake the window. The result stays on the typed channel.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        hwnd as _, LOADED, 0, 0,
+                    );
+                }
+            }
+            let Ok(models) = model else {
                 return;
             };
-            let _ = report.send(true);
             for job in queue {
                 if job.cancelled.load(Ordering::Acquire) {
                     continue;
@@ -77,7 +91,15 @@ impl Engine {
                 }
             }
         });
-        Self { ready, jobs }
+        Self {
+            ready,
+            jobs,
+            notify,
+        }
+    }
+
+    pub fn notify(&self, window: windows_sys::Win32::Foundation::HWND) {
+        let _ = self.notify.set(window as usize);
     }
 
     pub fn start(

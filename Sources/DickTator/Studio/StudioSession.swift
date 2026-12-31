@@ -105,6 +105,16 @@ final class StudioSession: @unchecked Sendable {
     return String(cString: pointer)
   }
 
+  // Rust returns an owned, NUL-terminated UTF-8 allocation. Avoid a second
+  // full transcript in memory. Data owns the allocation even if decoding
+  // throws, and must return it through Rust's allocator.
+  private static func jsonData(_ pointer: UnsafeMutablePointer<CChar>?) -> Data {
+    guard let pointer else { return Data() }
+    return Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .custom { bytes, _ in
+      studio_string_free(bytes.assumingMemoryBound(to: CChar.self))
+    })
+  }
+
   init(_ config: StudioConfig, resources: URL) throws {
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -140,25 +150,23 @@ final class StudioSession: @unchecked Sendable {
   func snapshot() throws -> StudioSnapshot {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    let json = Self.take(studio_snapshot(handle))
-    return try decoder.decode(StudioSnapshot.self, from: Data(json.utf8))
+    return try decoder.decode(StudioSnapshot.self, from: Self.jsonData(studio_snapshot(handle)))
   }
 
   func waveform() -> [[UInt8]]? {
     guard let data = studio_waveform(handle) else { return nil }
-    let json = Self.take(data)
-    return (try? JSONDecoder().decode([[UInt8]].self, from: Data(json.utf8))) ?? []
+    return (try? JSONDecoder().decode([[UInt8]].self, from: Self.jsonData(data))) ?? []
   }
 
   func text(translated: Bool) -> String { Self.take(studio_text(handle, translated)) }
   func cues(matching query: String = "") throws -> [StudioSnapshot.Cue] {
-    let json = Self.take(studio_cues(handle, query))
-    return try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
+    let data = Self.jsonData(studio_cues(handle, query))
+    return try JSONDecoder().decode([StudioSnapshot.Cue].self, from: data)
   }
 
   func cueIndices(matching query: String) throws -> [Int] {
-    let json = Self.take(studio_cue_indices(handle, query))
-    return try JSONDecoder().decode([Int].self, from: Data(json.utf8))
+    let data = Self.jsonData(studio_cue_indices(handle, query))
+    return try JSONDecoder().decode([Int].self, from: data)
   }
 
   func nearestRow(at position: Int, solo: Int, matches: [Int]?) -> Int? {

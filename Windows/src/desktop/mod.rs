@@ -1,5 +1,6 @@
 mod activation;
 mod audio;
+mod discovery;
 mod editor;
 mod engine;
 mod files;
@@ -174,14 +175,14 @@ struct App {
     registered: bool,
     tray: bool,
     tray_display: Option<(String, Option<bool>)>,
+    timer_ms: Cell<u32>,
 }
 
 impl App {
-    fn new(mut ui: Ui) -> Self {
-        let engine = Engine::load();
+    fn new(mut ui: Ui, engine: Engine) -> Self {
         let prefs = Settings::load();
         ui.settings(&prefs);
-        ui.refresh_devices(&prefs.device);
+        ui.set_devices(vec![], &prefs.device, true);
         ui.check(STARTUP, settings::startup());
         let studio = Workspace::new(&ui);
         let mut app = Self {
@@ -194,10 +195,17 @@ impl App {
             registered: false,
             tray: false,
             tray_display: None,
+            timer_ms: Cell::new(0),
         };
         app.register();
         app.update_tray();
-        app.timer(50);
+        app.engine.notify(app.ui.main);
+        // The model may have won the race with UI creation. The timer is a
+        // fallback for a missed wakeup or failed worker, never a startup delay.
+        app.poll_engine();
+        if matches!(app.phase, Phase::Loading) {
+            app.timer(100);
+        }
         app
     }
 
@@ -214,7 +222,9 @@ impl App {
     }
 
     fn update_tray(&mut self) {
-        let title = if let Some(status) = self.studio.status() {
+        let title = if matches!(self.phase, Phase::Active(_)) {
+            "DickTator · Диктовка".to_string()
+        } else if let Some(status) = self.studio.status() {
             format!("DickTator · {status}")
         } else {
             format!(
@@ -223,7 +233,11 @@ impl App {
                 KEYS[self.prefs.key].0
             )
         };
-        let badge = self.studio.streaming().then(|| self.studio.paused());
+        let badge = if matches!(self.phase, Phase::Active(_)) {
+            Some(false)
+        } else {
+            self.studio.streaming().then(|| self.studio.paused())
+        };
         if self.tray
             && self
                 .tray_display
@@ -235,35 +249,69 @@ impl App {
         self.tray = (self.tray && self.ui.tray(NIM_MODIFY, &title, badge))
             || self.ui.tray(NIM_ADD, &title, badge);
         self.tray_display = Some((title, badge));
+        if !matches!(self.phase, Phase::Active(_) | Phase::Loading) {
+            self.resting_status();
+        }
         if !self.tray {
             self.ui.show();
         }
     }
 
     fn timer(&self, ms: u32) {
-        let ms = if ms == 0 && self.studio.timer_needed() {
-            100
+        let ms = if ms == 0 {
+            let studio = self.studio.refresh_interval(self.ui.presented());
+            if let Phase::Notice { until, .. } = &self.phase {
+                let expiry = until
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 30_000) as u32;
+                if studio == 0 {
+                    expiry
+                } else {
+                    studio.min(expiry)
+                }
+            } else {
+                studio
+            }
         } else {
             ms
         };
+        // Don't delay a pending tick every time a control sends WM_COMMAND.
+        if self.timer_ms.get() == ms {
+            return;
+        }
         unsafe {
             if ms == 0 {
                 KillTimer(self.ui.main, TIMER);
-            } else {
-                SetTimer(self.ui.main, TIMER, ms, None);
+                self.timer_ms.set(0);
+            } else if SetTimer(self.ui.main, TIMER, ms, None) != 0 {
+                self.timer_ms.set(ms);
             }
         }
     }
 
     fn resting_status(&self) {
-        let text = match self.phase {
-            Phase::Failed => "Ошибка модели. Загрузи сборку заново.",
-            Phase::Loading => "Подготовка модели…",
-            _ if !self.registered => "Клавиша занята. Выбери другую.",
-            _ if !self.tray => "Значок трея недоступен. Оставь окно открытым.",
-            _ => "Можно диктовать",
+        use paint::Indicator::*;
+        let (text, indicator) = match self.phase {
+            Phase::Failed => ("Ошибка модели. Загрузи сборку заново.", Attention),
+            Phase::Loading => ("Подготовка модели…", Busy),
+            _ if !self.registered => ("Клавиша занята. Выбери другую.", Attention),
+            _ if !self.tray => (
+                "Трей недоступен. Окно останется на панели задач.",
+                Attention,
+            ),
+            _ if self.studio.streaming() => (
+                self.studio.status().unwrap_or("Запись"),
+                if self.studio.paused() {
+                    Busy
+                } else {
+                    Listening
+                },
+            ),
+            _ => ("Можно диктовать", Ready),
         };
-        self.ui.status(text);
+        self.ui.status(text, indicator);
+        self.ui.dictation_hint(&self.prefs, self.studio.streaming());
     }
 
     fn reset(&mut self) {
@@ -281,21 +329,48 @@ impl App {
             self.timer(0);
         }
         self.resting_status();
+        self.update_tray();
     }
 
     fn notice(&mut self, title: &str, detail: &str, copy: Option<String>) {
         self.reset();
-        self.ui
-            .present(title, detail, self.prefs.language, copy.is_some());
+        self.ui.present(
+            title,
+            detail,
+            self.prefs.language,
+            copy.is_some(),
+            if copy.is_some() {
+                paint::Indicator::Ready
+            } else {
+                paint::Indicator::Attention
+            },
+        );
         let seconds = if copy.is_some() { 30 } else { 4 };
         self.phase = Phase::Notice {
             copy,
             until: Instant::now() + Duration::from_secs(seconds),
         };
-        self.timer(100);
+        self.timer(0);
+    }
+
+    fn poll_engine(&mut self) {
+        if !matches!(self.phase, Phase::Loading) {
+            return;
+        }
+        let ok = match self.engine.ready.try_recv() {
+            Ok(status) => status,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => false,
+        };
+        self.phase = if ok { Phase::Ready } else { Phase::Failed };
+        self.reset();
+        if !ok {
+            self.ui.show();
+        }
     }
 
     fn begin(&mut self) {
+        self.poll_engine();
         if !self.registered
             || self.studio.streaming()
             || self.quitting
@@ -335,8 +410,14 @@ impl App {
             RegisterHotKey(self.ui.main, CANCEL, MOD_NOREPEAT, VK_ESCAPE as u32);
         }
         self.ui.busy(true);
-        self.ui
-            .present("Включаю микрофон…", "Esc — отменить", language, false);
+        self.update_tray();
+        self.ui.present(
+            "Включаю микрофон…",
+            "Esc — отменить",
+            language,
+            false,
+            paint::Indicator::Busy,
+        );
         self.timer(20);
     }
 
@@ -347,7 +428,10 @@ impl App {
             if self.studio.status() != status {
                 self.update_tray();
             }
-            if !self.studio.timer_needed() && matches!(self.phase, Phase::Ready | Phase::Failed) {
+            if matches!(
+                self.phase,
+                Phase::Ready | Phase::Failed | Phase::Notice { .. }
+            ) {
                 self.timer(0);
             }
         }
@@ -363,19 +447,14 @@ impl App {
             return;
         }
         match &mut self.phase {
-            Phase::Loading => {
-                let ok = match self.engine.ready.try_recv() {
-                    Ok(ready) => ready,
-                    Err(TryRecvError::Empty) => return,
-                    Err(TryRecvError::Disconnected) => false,
-                };
-                self.phase = if ok { Phase::Ready } else { Phase::Failed };
-                self.reset();
-                if !ok {
-                    self.ui.show();
+            Phase::Loading => self.poll_engine(),
+            Phase::Notice { until, .. } => {
+                if Instant::now() >= *until {
+                    self.reset();
+                } else {
+                    self.timer(0);
                 }
             }
-            Phase::Notice { until, .. } if Instant::now() >= *until => self.reset(),
             Phase::Active(gesture) => {
                 if INTERRUPTED.get()
                     || down(VK_ESCAPE)
@@ -397,7 +476,9 @@ impl App {
                         Err(TryRecvError::Disconnected) => Event::Error("Распознавание прервано"),
                     };
                     match event {
-                        Event::Listening if !gesture.released => self.ui.heading("Слушаю"),
+                        Event::Listening if !gesture.released => {
+                            self.ui.heading("Слушаю", paint::Indicator::Listening)
+                        }
                         Event::Level(level) if !gesture.released => self.ui.level(level),
                         Event::Draft(text) if !text.is_empty() => self.ui.draft(&text),
                         Event::Error(error) => {
@@ -410,7 +491,7 @@ impl App {
                                 return;
                             }
                             gesture.released = true;
-                            self.ui.heading("Распознаю…");
+                            self.ui.heading("Распознаю…", paint::Indicator::Busy);
                             self.ui.level(0);
                         }
                         Event::Finished(text) if gesture.released => {
@@ -451,10 +532,7 @@ impl App {
 
     fn update_studio(&mut self) {
         self.update_tray();
-        if !matches!(
-            self.phase,
-            Phase::Active(_) | Phase::Loading | Phase::Notice { .. }
-        ) {
+        if !matches!(self.phase, Phase::Active(_) | Phase::Loading) {
             self.timer(0);
         }
     }
@@ -480,8 +558,9 @@ impl App {
             QUIT => self.quit(),
             _ if self.quitting => {}
             SHOW => {
-                self.ui.refresh_devices(&self.prefs.device);
                 self.ui.show();
+                self.studio.restore(&self.ui);
+                self.update_studio();
             }
             DISMISS => self.reset(),
             COPY => {
@@ -492,21 +571,31 @@ impl App {
                     if target::copy(self.ui.overlay, text) {
                         self.reset();
                     } else {
-                        self.ui.heading("Буфер обмена занят. Повтори.");
+                        self.ui
+                            .heading("Буфер обмена занят. Повтори.", paint::Indicator::Attention);
                     }
                 }
             }
-            IDCANCEL if matches!(self.phase, Phase::Active(_)) => self.reset(),
-            _ if matches!(self.phase, Phase::Active(_)) => {}
-            IDOK | IDCANCEL => {
-                self.studio.stop_playback(&self.ui);
-                if self.tray {
-                    unsafe {
-                        ShowWindow(self.ui.main, SW_HIDE);
-                    }
-                } else {
-                    self.quit();
+            HIDE | IDOK | IDCANCEL => {
+                if matches!(self.phase, Phase::Active(_)) {
+                    self.reset();
                 }
+                self.studio.stop_playback(&self.ui);
+                unsafe {
+                    // A missing Explorer icon must never make a recording unreachable.
+                    ShowWindow(self.ui.main, if self.tray { SW_HIDE } else { SW_MINIMIZE });
+                }
+                self.update_studio();
+            }
+            _ if matches!(self.phase, Phase::Active(_)) => {}
+            layout::OPEN_STUDIO | layout::OPEN_COMPACT => {
+                if id == layout::OPEN_STUDIO {
+                    self.studio.show_studio(&self.ui);
+                } else {
+                    self.studio.show_compact(&self.ui);
+                }
+                self.update_studio();
+                self.ui.show();
             }
             RECORD..=layout::TRAY_PAUSE
             | layout::AUTO_LANGUAGE
@@ -524,10 +613,13 @@ impl App {
             STARTUP => {
                 if !settings::set_startup(self.ui.checked(STARTUP)) {
                     self.ui.check(STARTUP, settings::startup());
-                    self.ui.status("Не удалось изменить автозапуск");
+                    self.ui.status(
+                        "Не удалось изменить автозапуск",
+                        paint::Indicator::Attention,
+                    );
                 }
             }
-            MIC if notification == CBN_DROPDOWN => self.ui.refresh_devices(&self.prefs.device),
+            MIC if notification == CBN_DROPDOWN => self.studio.discover(&self.ui, false),
             KEY | MIC if notification != CBN_SELCHANGE => {}
             KEY | MIC | AUTO | RUSSIAN | ENGLISH => {
                 match id {
@@ -553,7 +645,10 @@ impl App {
                 if self.prefs.save() {
                     self.resting_status();
                 } else {
-                    self.ui.status("Настройки действуют до перезапуска");
+                    self.ui.status(
+                        "Настройки действуют до перезапуска",
+                        paint::Indicator::Attention,
+                    );
                 }
             }
             _ => {}
@@ -689,6 +784,12 @@ impl App {
         }
         match msg.message {
             ACTION => self.action((msg.wParam & 0xffff) as i32, (msg.wParam >> 16) as u32),
+            discovery::REQUEST => {
+                self.studio.restore(&self.ui);
+                self.update_studio();
+            }
+            discovery::READY => self.studio.devices_ready(&mut self.ui, &self.prefs.device),
+            engine::LOADED => self.poll_engine(),
             RESET => {}
             WM_DROPFILES | activation::OPEN_FILE => {
                 let file = if msg.message == WM_DROPFILES {
@@ -731,8 +832,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.timer(0);
         unsafe {
+            KillTimer(self.ui.main, TIMER);
             UnregisterHotKey(self.ui.main, TALK);
             UnregisterHotKey(self.ui.main, CANCEL);
         }
@@ -759,7 +860,9 @@ fn run_loop() -> Result<(), ()> {
             .ok()
             .map_err(|_| ())?;
         let _com = Com;
-        let mut app = App::new(Ui::create().ok_or(())?);
+        // Verify/load TinyASR while the UI thread prepares the native controls.
+        let engine = Engine::load();
+        let mut app = App::new(Ui::create().ok_or(())?, engine);
         let tray_only = std::env::args_os().nth(1).as_deref() == Some("--tray".as_ref());
         if let Some(file) = launch_file() {
             app.open_file(file);

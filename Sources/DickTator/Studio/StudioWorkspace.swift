@@ -27,11 +27,20 @@ enum StudioInterruption: Hashable {
   @Published var page: StudioPage = .record
   let settings: SettingsStore
   let status: WelcomeStatus
-  let jobs: [StudioPage: StudioJob]
+  private let preferences: UserDefaults
+  private var activeJobs: [StudioPage: StudioJob] = [:]
+  var jobs: [StudioPage: StudioJob] {
+    if activeJobs.isEmpty { prepareStudio() }
+    return activeJobs
+  }
   var changed: () -> Void = {}
+  var presentationChanged: () -> Void = {}
   private var window: NSWindow?
   private var compact: NSWindow?
+  private var compactTopLeft: NSPoint?
+  private var compactOpening = false
   private var captions: NSPanel?
+  private var releaseWindows: DispatchWorkItem?
   private var terminating = false
   private var interruptions = Set<StudioInterruption>()
   var suspended: Bool { !interruptions.isEmpty }
@@ -41,24 +50,31 @@ enum StudioInterruption: Hashable {
     compact?.isVisible == true || (window?.isVisible == true && page == .dictation)
   }
   var recording: StudioJob? {
-    if let job = jobs[.record], job.running { return job }
-    if let job = jobs[.live], job.running { return job }
+    if let job = activeJobs[.record], job.running { return job }
+    if let job = activeJobs[.live], job.running { return job }
     return nil
   }
   var current: StudioJob? {
-    recording ?? jobs[.file].flatMap { $0.running ? $0 : nil }
-      ?? jobs[.text].flatMap { $0.running ? $0 : nil }
+    recording ?? activeJobs[.file].flatMap { $0.running ? $0 : nil }
+      ?? activeJobs[.text].flatMap { $0.running ? $0 : nil }
   }
-  var working: Bool { jobs.values.contains { $0.running || $0.saving } }
+  var working: Bool { activeJobs.values.contains { $0.running || $0.saving } }
 
   init(settings: SettingsStore, status: WelcomeStatus, preferences: UserDefaults = .standard) {
     self.settings = settings
     self.status = status
-    jobs = Dictionary(uniqueKeysWithValues: StudioPage.allCases.filter { $0 != .dictation }
-      .map { ($0, StudioJob($0, preferences: preferences)) })
+    self.preferences = preferences
     super.init()
     status.openStudio = { [weak self] in self?.showStudio() }
-    for job in jobs.values {
+  }
+
+  // The compact window, login item and global shortcut don't need to read
+  // Studio preferences or create any of its observable jobs.
+  private func prepareStudio() {
+    activeJobs = Dictionary(uniqueKeysWithValues: StudioPage.allCases.filter { $0 != .dictation }
+      .map { ($0, StudioJob($0, preferences: preferences)) })
+    for job in activeJobs.values {
+      if job.page.streams { job.updateInputs(status.inputs) }
       job.stateChanged = { [weak self] in self?.sync() }
       job.mayPlay = { [weak self] in
         guard let self else { return false }
@@ -71,13 +87,23 @@ enum StudioInterruption: Hashable {
     }
   }
 
+  func updateInputs(_ devices: [Microphone]) {
+    guard !suspended else { return }
+    if status.inputs != devices { status.inputs = devices }
+    for job in activeJobs.values where job.page.streams {
+      job.updateInputs(devices)
+    }
+  }
+
   func select(_ page: StudioPage) {
-    if self.page != page { stopPlayback() }
-    self.page = page
+    if self.page != page {
+      stopPlayback()
+      self.page = page
+    }
     if page == .dictation {
       status.refresh()
-      status.inputs = Microphone.available()
     } else { jobs[page]?.refresh() }
+    if window?.isVisible == true { updatePresentation() }
   }
 
   func openFiles(_ urls: [URL]) {
@@ -99,7 +125,6 @@ enum StudioInterruption: Hashable {
     guard !suspended, !terminating else { return }
     if window?.isVisible == true { hide() }
     status.refresh()
-    status.inputs = Microphone.available()
     if compact == nil {
       let host = NSHostingController(rootView: WelcomeView(status: status, settings: settings))
       host.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
@@ -112,11 +137,21 @@ enum StudioInterruption: Hashable {
       w.isReleasedWhenClosed = false
       w.isRestorable = false
       w.delegate = self
-      w.center()
+      if let point = compactTopLeft,
+         let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+        w.setFrameTopLeftPoint(point)
+        w.setFrame(w.constrainFrameRect(w.frame, to: screen), display: false)
+      } else { w.center() }
       compact = w
     }
     NSApp.activate(ignoringOtherApps: true)
+    let presenting = compact?.isVisible != true
     compact?.makeKeyAndOrderFront(nil)
+    if presenting {
+      compactOpening = true
+      DispatchQueue.main.async { [weak self] in self?.compactOpening = false }
+    }
+    updatePresentation()
   }
 
   func reopen() {
@@ -154,22 +189,64 @@ enum StudioInterruption: Hashable {
     }
     NSApp.activate(ignoringOtherApps: true)
     window?.makeKeyAndOrderFront(nil)
+    updatePresentation()
   }
 
   func hide() {
     stopPlayback()
-    compact?.orderOut(nil)
-    window?.orderOut(nil)
+    if let compact, compact.isVisible {
+      // Reversing an uncommitted presentation can make AppKit wait on the
+      // window server. Keep ordinary minimize and close animations intact.
+      let restore = compactOpening ? compact.animationBehavior : nil
+      if restore != nil { compact.animationBehavior = .none }
+      compact.orderOut(nil)
+      if let restore { compact.animationBehavior = restore }
+    }
+    if window?.isVisible == true { window?.orderOut(nil) }
     status.testID = UUID()
+    updatePresentation()
+    releaseWindows?.cancel()
+    if suspended {
+      discardHiddenWindows()
+    } else {
+      // Keep a fast path for a quick toggle. Jobs, edits and the active
+      // recording outlive both the AppKit windows and SwiftUI view trees.
+      let release = DispatchWorkItem { [weak self] in self?.discardHiddenWindows() }
+      releaseWindows = release
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: release)
+    }
   }
-  func stopPlayback() { for job in jobs.values { job.pausePlayback() } }
+  private func updatePresentation() {
+    let visible = window?.isVisible == true
+    for job in activeJobs.values {
+      job.setPresented(visible && page == job.page)
+    }
+    presentationChanged()
+  }
+  private func discardHiddenWindows() {
+    releaseWindows = nil
+    if let compact, !compact.isVisible {
+      compactTopLeft = NSPoint(x: compact.frame.minX, y: compact.frame.maxY)
+      compact.delegate = nil
+      compact.close()
+      self.compact = nil
+    }
+    if let window, !window.isVisible {
+      window.delegate = nil
+      window.close()
+      self.window = nil
+    }
+  }
+  func stopPlayback() { for job in activeJobs.values { job.pausePlayback() } }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     hide()
     return false
   }
   private func sync() {
-    let hold = working || jobs.values.contains { $0.editing != nil || $0.hasSuspendedEdits }
+    let hold = working || activeJobs.values.contains { $0.editing != nil || $0.hasSuspendedEdits }
     if status.studioWorking != hold { status.studioWorking = hold }
+    let label = recording?.activityLabel
+    if status.streamStatus != label { status.streamStatus = label }
     objectWillChange.send()
     changed()
     if let job = recording, job.floating && job.capturing && !suspended {
@@ -205,7 +282,7 @@ enum StudioInterruption: Hashable {
     if terminating && !working && !quitting {
       // A failed save leaves its editor open. Keep that draft available
       // even when Quit was requested while the writer was running.
-      if let failed = jobs.values.first(where: { !$0.corrections.isEmpty || $0.hasSuspendedEdits }) {
+      if let failed = activeJobs.values.first(where: { !$0.corrections.isEmpty || $0.hasSuspendedEdits }) {
         terminating = false
         DispatchQueue.main.async { [weak self] in
           NSApp.reply(toApplicationShouldTerminate: false)
@@ -221,18 +298,18 @@ enum StudioInterruption: Hashable {
   func suspend(_ reason: StudioInterruption) {
     guard interruptions.insert(reason).inserted, interruptions.count == 1 else { return }
     hide()
-    for job in jobs.values { job.suspend() }
+    for job in activeJobs.values { job.suspend() }
     sync()
   }
   func resume(_ reason: StudioInterruption) {
     guard interruptions.remove(reason) != nil, !suspended else { return }
-    for job in jobs.values { job.resume() }
+    for job in activeJobs.values { job.resume() }
     sync()
   }
   func quit() -> NSApplication.TerminateReply {
     stopPlayback()
-    if jobs.values.contains(where: { $0.hasSuspendedEdits && !$0.saving }) { return .terminateCancel }
-    let edits = jobs.values.filter { !$0.saving && !$0.corrections.isEmpty }
+    if activeJobs.values.contains(where: { $0.hasSuspendedEdits && !$0.saving }) { return .terminateCancel }
+    let edits = activeJobs.values.filter { !$0.saving && !$0.corrections.isEmpty }
     if let job = edits.first {
       show(job.page)
       let alert = NSAlert()
@@ -242,10 +319,10 @@ enum StudioInterruption: Hashable {
       alert.addButton(withTitle: "Выйти без сохранения")
       guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
     }
-    jobs.values.filter { !$0.saving }.forEach { $0.endEditing() }
+    activeJobs.values.filter { !$0.saving }.forEach { $0.endEditing() }
     guard working else { return .terminateNow }
     terminating = true
-    for job in jobs.values { job.stop() }
+    for job in activeJobs.values { job.stop() }
     sync()
     return .terminateLater
   }

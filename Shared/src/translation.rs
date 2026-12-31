@@ -4,7 +4,7 @@ mod context;
 mod literal;
 pub(crate) use literal::ranges as literal_ranges;
 
-use crate::weights::{Weights, verified_file};
+use crate::weights::{Bytes, Weights, verified_file};
 use fxtranslate::engine::Engine;
 use ruzstd::decoding::StreamingDecoder;
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ static RU_EN: Weights<Engine> = Weights::new();
 static EN_RU: Weights<Engine> = Weights::new();
 
 struct Archive {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     plain: &'static str,
     size: u64,
 }
@@ -105,24 +105,26 @@ impl Translator {
             "en" => ("enru", &EN_RU),
             _ => return Err("Выбери русский или английский язык"),
         };
-        let current = weights.current();
-        let read = |name: &str| weighted_file(root, name, current.is_none());
-        let model = read(&format!("model.{pair}.intgemm.alphas.bin"))?;
-        let vocab = read(&format!("vocab.{pair}.spm"))?;
-        let lex = read(&format!("lex.50.50.{pair}.s2t.bin"))?;
-        if let Some(ready) = current {
-            return Ok(Self(ready));
-        }
         // Every archive is digest-checked on every request. Decompression
         // and int8 weight packing are done only once while the pair is warm.
         weights
-            .get(move || {
-                let model = model.unpack()?;
-                let vocab = vocab.unpack()?;
-                let engine = Engine::from_bytes(&model, &vocab, &vocab).map_err(|_| CORRUPT)?;
-                drop(model);
-                Ok(engine.with_shortlist_bytes(&lex.unpack()?))
-            })
+            .get(
+                |retain| {
+                    let read = |name: &str| weighted_file(root, name, retain);
+                    Ok((
+                        read(&format!("model.{pair}.intgemm.alphas.bin"))?,
+                        read(&format!("vocab.{pair}.spm"))?,
+                        read(&format!("lex.50.50.{pair}.s2t.bin"))?,
+                    ))
+                },
+                |(model, vocab, lex)| {
+                    let model = model.unpack()?;
+                    let vocab = vocab.unpack()?;
+                    let engine = Engine::from_bytes(&model, &vocab, &vocab).map_err(|_| CORRUPT)?;
+                    drop(model);
+                    Ok(engine.with_shortlist_bytes(&lex.unpack()?))
+                },
+            )
             .map(Self)
     }
 

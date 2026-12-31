@@ -7,6 +7,8 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+pub const OPEN_STUDIO: i32 = 304;
+pub const OPEN_COMPACT: i32 = 305;
 pub const RECORD: i32 = 400;
 pub const LIVE: i32 = 401;
 pub const FILE: i32 = 402;
@@ -65,7 +67,6 @@ pub const GAIN: i32 = 469;
 pub const LAST_GAIN: i32 = 471;
 pub const MUTE: i32 = 472;
 pub const LAST_MUTE: i32 = 474;
-pub const MIX_INFO: i32 = 475;
 pub const AUDIO_LABEL: i32 = 476;
 pub const AUDIO_STREAM: i32 = 477;
 pub const SAVE_WAV: i32 = 478;
@@ -76,6 +77,7 @@ pub const AUTO_LANGUAGE: i32 = 482;
 pub const CAP_PAUSE: i32 = 503;
 pub const CAP_STOP: i32 = 504;
 pub const CAP_CLOSE: i32 = 505;
+pub const CAP_SIGNAL: i32 = 506;
 pub const EDIT: i32 = 510;
 pub const EDIT_COUNT: i32 = 511;
 pub const PREVIOUS: i32 = 512;
@@ -101,13 +103,16 @@ pub const START_SCRUB: i32 = 533;
 pub const CANCEL_SCRUB: i32 = 534;
 pub const LOCATE: i32 = 535;
 
-pub const RAIL: i32 = 200;
-pub const LEFT: i32 = RAIL + 28;
+pub const RAIL: i32 = 202;
+pub const LEFT: i32 = RAIL + 24;
+pub const COMPACT_WIDTH: i32 = 526;
+pub const COMPACT_HEIGHT: i32 = 550;
 pub const MIN_WIDTH: i32 = 872;
 pub const MIN_HEIGHT: i32 = 636;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Screen {
+    pub compact: bool,
     pub page: i32,
     pub three: bool,
     pub running: bool,
@@ -132,6 +137,7 @@ pub struct Screen {
 impl Default for Screen {
     fn default() -> Self {
         Self {
+            compact: false,
             page: RECORD,
             three: false,
             running: false,
@@ -156,6 +162,14 @@ impl Default for Screen {
 }
 
 impl Screen {
+    pub fn minimum(self) -> (i32, i32) {
+        if self.compact {
+            (COMPACT_WIDTH, COMPACT_HEIGHT)
+        } else {
+            (MIN_WIDTH, MIN_HEIGHT)
+        }
+    }
+
     pub fn wave_height(self) -> i32 {
         if self.wave_rows > 2 { 25 } else { 32 }
     }
@@ -169,7 +183,7 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Geometry {
     pub width: i32,
     pub height: i32,
@@ -179,6 +193,21 @@ pub struct Geometry {
 
 thread_local! {
     static CURRENT: Cell<Geometry> = Cell::new(Geometry::default());
+    static LAST_SIZE: Cell<[Option<(i32, i32)>; 2]> = const { Cell::new([None; 2]) };
+    static LAST_ZOOM: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+}
+
+pub fn initialize() {
+    CURRENT.set(Geometry {
+        screen: Screen {
+            compact: true,
+            page: DICTATION,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    LAST_SIZE.set([None; 2]);
+    LAST_ZOOM.set([false; 2]);
 }
 
 pub fn get() -> Geometry {
@@ -205,8 +234,9 @@ pub fn dpi(window: HWND) -> i32 {
     let work = work_area(window);
     let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
     // Leave space for non-client chrome on smaller displays and at high scale.
-    dpi.min((work.right - work.left - 18) * 96 / MIN_WIDTH)
-        .min((work.bottom - work.top - scale(42, dpi)) * 96 / MIN_HEIGHT)
+    let (min_width, min_height) = get().screen.minimum();
+    dpi.min((work.right - work.left - 18) * 96 / min_width)
+        .min((work.bottom - work.top - scale(42, dpi)) * 96 / min_height)
         .max(60)
 }
 
@@ -232,7 +262,13 @@ pub fn frame(window: HWND, w: i32, h: i32) -> (i32, i32) {
 pub fn center(window: HWND) {
     unsafe {
         let work = work_area(window);
-        let (w, h) = frame(window, 990, 704);
+        let compact = get().screen.compact;
+        let (width, height) = LAST_SIZE.get()[compact as usize].unwrap_or(if compact {
+            (COMPACT_WIDTH, COMPACT_HEIGHT)
+        } else {
+            (990, 704)
+        });
+        let (w, h) = frame(window, width, height);
         let w = w.min(work.right - work.left);
         let h = h.min(work.bottom - work.top);
         SetWindowPos(
@@ -244,6 +280,38 @@ pub fn center(window: HWND) {
             h,
             SWP_NOACTIVATE | SWP_NOZORDER,
         );
+    }
+}
+
+// Reuse the same native controls, focus chain and tray owner. Keep the two
+// sizes independent and suppress nested WM_SIZE until the new frame is ready.
+fn change_mode(window: HWND, old: Geometry, screen: Screen) {
+    unsafe {
+        let visible = IsWindowVisible(window) != 0;
+        let zoom = IsZoomed(window) != 0;
+        let index = old.screen.compact as usize;
+        let mut zooms = LAST_ZOOM.get();
+        zooms[index] = zoom;
+        LAST_ZOOM.set(zooms);
+        if !zoom && IsIconic(window) == 0 {
+            let mut sizes = LAST_SIZE.get();
+            sizes[index] = Some((old.width, old.height));
+            LAST_SIZE.set(sizes);
+        }
+        CURRENT.set(Geometry {
+            screen,
+            ..Default::default()
+        });
+        if visible && zoom {
+            ShowWindow(window, SW_RESTORE);
+        }
+        center(window);
+        if visible && zooms[screen.compact as usize] {
+            ShowWindow(window, SW_SHOWMAXIMIZED);
+        }
+        if old.dpi != dpi(window) {
+            PostMessageW(window, super::ui::RESTYLE, 0, 0);
+        }
     }
 }
 
@@ -260,13 +328,27 @@ impl Geometry {
         }
     }
     pub fn right(self) -> i32 {
-        self.width - 28
+        self.width - 24
     }
     pub fn width(self) -> i32 {
         self.right() - LEFT
     }
-    pub fn rows(self) -> i32 {
+    pub fn sources(self) -> usize {
         if self.screen.three { 3 } else { 2 }
+    }
+    pub fn track(self, lane: usize) -> usize {
+        self.screen.lanes[..lane].iter().filter(|&&on| on).count()
+    }
+    pub fn rows(self) -> i32 {
+        if self.screen.running {
+            self.track(self.sources()) as i32
+        } else {
+            self.sources() as i32
+        }
+    }
+    pub fn show_header(self) -> bool {
+        let t = self.screen;
+        t.result || t.clear || t.copy || t.review || t.expanded || t.export
     }
     pub fn typed_height(self) -> i32 {
         (self.height / 3).clamp(140, 308)
@@ -276,14 +358,41 @@ impl Geometry {
             _ if self.screen.expanded => 92,
             FILE if self.screen.file_streams => 327,
             FILE => 285,
-            TEXT => 158 + self.typed_height(),
-            _ => 289 + self.rows() * 49,
+            TEXT => 144 + self.typed_height(),
+            _ => 279 + self.rows() * 48,
         };
         base + if self.screen.message { 32 } else { 0 }
     }
+    fn compact_position(self, id: i32) -> Option<(i32, i32, i32, i32)> {
+        let w = self.width;
+        let h = self.height;
+        let right = w - 26;
+        Some(match id {
+            101 => (24, 17, 58, 58),
+            102 => (96, 14, w - 232, 35),
+            104 => (96, 49, w - 222, 23),
+            302 | 303 => (right - 96 + 49 * (id - 302), 29, 47, 32),
+            107 | 109 => (75, 95 + 44 * ((id - 107) / 2), 147, 30),
+            108 | 110 => (226, 95 + 44 * ((id - 108) / 2), right - 239, 215),
+            111 | 112 => (43, 183 + 44 * (id - 111), w - 86, 30),
+            113 => (26, 281, w - 170, 30),
+            118 => (right - 96, 281, 96, 30),
+            114 => (26, 315, w - 52, 23),
+            115 => (40, 359, w - 80, h - 489),
+            119 | 120 => (52, h - 109 + 20 * (id - 119), w - 78, 20),
+            OPEN_STUDIO => (26, h - 56, 165, 35),
+            116 => (201, h - 56, w - 350, 35),
+            1 => (right - 110, h - 56, 110, 35),
+            _ => return None,
+        })
+    }
+
     // Returning None hides a control. Never hide/re-show an unchanged input
     // when results update, so caret and keyboard state survive UI refreshes.
     pub fn position(self, id: i32) -> Option<(i32, i32, i32, i32)> {
+        if self.screen.compact {
+            return self.compact_position(id);
+        }
         let t = self.screen;
         let x = LEFT;
         let r = self.right();
@@ -303,8 +412,7 @@ impl Geometry {
         let bottom = h - 24;
         let editor = result + 55 + bar;
         let section = (bottom - editor - 125) / 2;
-        let row = |n: i32| 246 + 49 * n;
-        let toggle = row(self.rows()) - 1;
+        let toggle = 231 + self.rows() * 48;
         let group = match id {
             INPUT..=SECOND_APP => id - INPUT,
             METER..=LAST_METER => id - METER,
@@ -314,30 +422,44 @@ impl Geometry {
             MUTE..=LAST_MUTE => id - MUTE,
             _ => 0,
         };
-        let lane = stream && group < self.rows();
+        let source = group as usize;
+        let lane = stream && source < self.sources() && (!t.running || t.lanes[source]);
+        let row = 235
+            + 48 * (if t.running {
+                self.track(source) as i32
+            } else {
+                group
+            });
+        let add = !t.running && !t.three && t.lanes[1];
         let offset = if t.file_streams {
             274
         } else if t.page == FILE {
             232
         } else {
-            93
+            79
         };
         let show = match id {
-            101 => (20, 25, 40, 40),
-            102 => (71, 25, 126, 40),
+            101 => (26, 26, 42, 42),
+            102 => (76, 25, 118, 43),
             RECORD..=DICTATION => (
-                13,
-                92 + (id - RECORD) * 47 + if id == DICTATION { 18 } else { 0 },
-                RAIL - 26,
-                41,
+                22,
+                94 + (id - RECORD) * 47 + if id == DICTATION { 20 } else { 0 },
+                RAIL - 32,
+                42,
             ),
-            103 => (43, h - 126, RAIL - 50, 29),
-            1 => (13, h - 79, RAIL - 26, 31),
-            117 => (13, h - 44, RAIL - 26, 31),
-            TITLE => (x, 17, w - 184, 38),
-            SUBTITLE if t.page != DICTATION => {
-                (x, 55, w - if t.page == RECORD { 148 } else { 0 }, 22)
-            }
+            103 => (65, h - 110, RAIL - 79, 30),
+            OPEN_COMPACT => (22, h - 64, RAIL - 32, 38),
+            TITLE => (
+                x,
+                if t.expanded || t.page == DICTATION {
+                    17
+                } else {
+                    23
+                },
+                w - 184,
+                38,
+            ),
+            SUBTITLE if t.page == FILE && t.expanded => (x, 55, w, 22),
             104 if t.page == DICTATION => (x, 55, w, 22),
             302 | 303 if t.page == DICTATION => (r - 91 + 46 * (id - 302), 24, 43, 29),
             107 | 109 if t.page == DICTATION => (x + 49, 104 + 54 * ((id - 107) / 2), 160, 35),
@@ -398,44 +520,41 @@ impl Geometry {
             _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
-            ACTIVITY if stream => (x + 36, 108, 150, 19),
-            CLOCK if stream => (x + 21, 127, 161, 46),
-            WAVE if stream => (x + 188, 108, w - 392, 66),
+            ACTIVITY if stream => (x + 19, 98, 166, 19),
+            CLOCK if stream => (x + 21, 117, 161, 46),
+            WAVE if stream => (x + 192, 97, w - 392, 64),
             START if stream => (
-                r - if t.running { 121 } else { 153 },
-                121,
-                if t.running { 99 } else { 131 },
-                41,
+                r - if t.running { 124 } else { 155 },
+                108,
+                if t.running { 102 } else { 133 },
+                43,
             ),
-            PAUSE if stream && t.running => (r - 174, 121, 41, 41),
-            SOURCES if stream => (x, 203, 166, 29),
-            REFRESH if stream && !t.running => (r - if t.three { 109 } else { 265 }, 203, 109, 29),
-            ADD if stream && !t.three && !t.running => (r - 154, 203, 154, 29),
-            MIX_INFO if stream && t.running => (r - 135, 203, 135, 29),
-            INPUT..=SECOND_APP if lane && t.running => (x + 41, row(group), w - 390, 235),
-            INPUT..=SECOND_APP if lane => (x + 41, row(group), w - 372, 235),
-            METER..=LAST_METER if lane && t.running => (r - 333, row(group) + 4, 118, 23),
-            GAIN..=LAST_GAIN if lane && !t.running && t.lanes[group as usize] => {
-                (r - 321, row(group), 72, 29)
+            PAUSE if stream && t.running => (r - 180, 109, 41, 41),
+            SOURCES if stream => (x, 190, 166, 29),
+            REFRESH if stream && !t.running => (r - if add { 181 } else { 40 }, 190, 40, 29),
+            ADD if stream && add => (r - 133, 190, 133, 29),
+            INPUT..=SECOND_APP if lane && t.running => (x + 49, row, w - 344, 235),
+            INPUT..=SECOND_APP if lane => (x + 49, row, w - 339, 235),
+            METER..=LAST_METER if lane && t.running => (r - 285, row + 3, 112, 23),
+            GAIN..=LAST_GAIN if lane && t.lanes[source] => {
+                if t.running {
+                    (r - 163, row, 110, 30)
+                } else {
+                    (r - 280, row, 72, 30)
+                }
             }
-            MUTE..=LAST_MUTE if lane && !t.running && t.lanes[group as usize] => {
-                (r - 241, row(group), 81, 29)
+            MUTE..=LAST_MUTE if lane && t.lanes[source] => {
+                (r - if t.running { 43 } else { 199 }, row, 30, 30)
             }
-            GAIN..=LAST_GAIN if lane && t.running && t.lanes[group as usize] => {
-                (r - 199, row(group), 101, 29)
-            }
-            MUTE..=LAST_MUTE if lane && t.running && t.lanes[group as usize] => {
-                (r - 90, row(group), 77, 29)
-            }
-            FIRST_LANG..=LAST_LANG if lane && !t.running && t.lanes[group as usize] => {
-                (r - 149 + (id % 2) * 43, row(group), 41, 29)
+            FIRST_LANG..=LAST_LANG if lane && !t.running && t.lanes[source] => {
+                (r - 155 + (id % 2) * 44, row, 42, 30)
             }
             REMOVE..=LAST_REMOVE if lane && !t.running && (group != 1 || t.lanes[1]) => {
-                (r - 52, row(group), 37, 29)
+                (r - 56, row, 44, 30)
             }
-            TRANSLATE if stream => (x, toggle, 206, 31),
-            FLOAT if stream => (x + 232, toggle, 186, 31),
-            CHOOSE if t.page == FILE => (x, 92, w, 126),
+            TRANSLATE if stream => (x, toggle, 123, 31),
+            FLOAT if stream => (x + 147, toggle, 151, 31),
+            CHOOSE if t.page == FILE => (x, 79, w, 139),
             AUDIO_LABEL if t.file_streams => (x, 232, 105, 32),
             AUDIO_STREAM if t.file_streams => (x + 113, 232, w - 113, 256),
             LANGUAGE if t.page == FILE && t.archive => (x, offset, w - 304, 34),
@@ -447,11 +566,11 @@ impl Geometry {
             SWAP if t.page == TEXT => (x, offset, 240, 34),
             AUTO_LANGUAGE if t.page == TEXT && !t.running => (x + 254, offset, 104, 34),
             CLEAR_TYPED if t.page == TEXT && !t.running => (r - 238, offset, 90, 34),
-            TYPED if t.page == TEXT => (x + 15, 156, w - 30, self.typed_height() - 30),
+            TYPED if t.page == TEXT => (x + 15, 142, w - 30, self.typed_height() - 30),
             PROCESS if !stream => (r - 139, offset, 139, 34),
             PROGRESS if !stream && t.running => (r - 293, offset, 146, 34),
             MESSAGE if t.message => (x, result - 31, w - if t.wav_folder { 164 } else { 0 }, 24),
-            HEADER => (x + 16, result + 6, 154, 34),
+            HEADER if self.show_header() => (x + 16, result + 6, 154, 34),
             COPY_ORIGINAL if t.copy && t.page != TEXT => (r - 417, result + 8, 84, 30),
             COPY_TRANSLATED if t.translation => (r - 332, result + 8, 106, 30),
             EXPORT if t.export => (r - 221, result + 8, 134, 30),
@@ -483,6 +602,7 @@ impl Geometry {
                 w - 32,
                 bottom - result - 71 - bar,
             ),
+            EMPTY if !self.show_header() => (x + 16, result + 5, w - 32, bottom - result - 10),
             EMPTY if !t.result => (
                 x + 16,
                 result + 49 + bar,
@@ -497,12 +617,16 @@ impl Geometry {
 
 pub fn apply(window: HWND, screen: Screen, force: bool) {
     unsafe {
+        let old = get();
+        if old.dpi > 0 && screen.compact != old.screen.compact {
+            change_mode(window, old, screen);
+        }
+        let (min_width, min_height) = screen.minimum();
         let mut client = RECT::default();
         GetClientRect(window, &mut client);
         let dpi = dpi(window);
-        let width = ((client.right * 96 + dpi / 2) / dpi).max(MIN_WIDTH);
-        let height = ((client.bottom * 96 + dpi / 2) / dpi).max(MIN_HEIGHT);
-        let old = get();
+        let width = ((client.right * 96 + dpi / 2) / dpi).max(min_width);
+        let height = ((client.bottom * 96 + dpi / 2) / dpi).max(min_height);
         if !force
             && old.screen == screen
             && old.width == width
@@ -522,15 +646,18 @@ pub fn apply(window: HWND, screen: Screen, force: bool) {
         while !item.is_null() {
             let id = GetDlgCtrlID(item);
             if let Some((x, y, w, h)) = g.position(id) {
-                SetWindowPos(
-                    item,
-                    null_mut(),
-                    g.v(x),
-                    g.v(y),
-                    g.v(w).max(1),
-                    g.v(h).max(1),
-                    SWP_NOCOPYBITS | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
+                // Preserve the caret and open native menus on unrelated layout changes.
+                if force || g.dpi != old.dpi || old.position(id) != Some((x, y, w, h)) {
+                    SetWindowPos(
+                        item,
+                        null_mut(),
+                        g.v(x),
+                        g.v(y),
+                        g.v(w).max(1),
+                        g.v(h).max(1),
+                        SWP_NOCOPYBITS | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
+                }
                 InvalidateRect(item, null_mut(), 0);
             } else if GetWindowLongW(item, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
                 ShowWindow(item, SW_HIDE);
@@ -544,6 +671,74 @@ pub fn apply(window: HWND, screen: Screen, force: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_contains_just_dictation_and_a_way_to_open_studio() {
+        for (width, height) in [(COMPACT_WIDTH, COMPACT_HEIGHT), (684, 657), (1366, 768)] {
+            let g = Geometry {
+                width,
+                height,
+                dpi: 96,
+                screen: Screen {
+                    compact: true,
+                    page: DICTATION,
+                    ..Default::default()
+                },
+            };
+            assert!(g.position(OPEN_STUDIO).is_some() && g.position(OPEN_COMPACT).is_none());
+            assert!(g.position(115).is_some() && g.position(1).is_some());
+            assert!((RECORD..=LOCATE).all(|id| g.position(id).is_none()));
+            let mut rects = Vec::new();
+            for id in 1..=OPEN_COMPACT {
+                if let Some((x, y, w, h)) = g.position(id) {
+                    let h = if matches!(id, 108 | 110) { 30 } else { h };
+                    assert!(
+                        x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height
+                    );
+                    for &(n, l, t, r, b) in &rects {
+                        assert!(
+                            x >= r || x + w <= l || y >= b || y + h <= t,
+                            "{id} overlaps {n}"
+                        );
+                    }
+                    rects.push((id, x, y, x + w, y + h));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recording_shows_only_active_sources_in_signal_order() {
+        for mask in 1..8 {
+            let lanes = [1, 2, 4].map(|bit| mask & bit != 0);
+            let g = Geometry {
+                width: MIN_WIDTH,
+                height: MIN_HEIGHT,
+                dpi: 96,
+                screen: Screen {
+                    page: RECORD,
+                    three: true,
+                    running: true,
+                    lanes,
+                    ..Default::default()
+                },
+            };
+            let mut placed = 0;
+            for (i, active) in lanes.into_iter().enumerate() {
+                for id in [INPUT, METER, GAIN, MUTE] {
+                    let pos = g.position(id + i as i32);
+                    assert_eq!(pos.is_some(), active);
+                    if let Some((_, y, _, _)) = pos {
+                        assert!((y - (235 + 48 * placed)).abs() <= 3);
+                    }
+                }
+                assert_eq!(g.track(i), placed as usize);
+                placed += i32::from(active);
+            }
+            assert_eq!(g.rows(), placed);
+            assert!(g.position(ADD).is_none());
+        }
+    }
 
     #[test]
     fn visible_controls_fit_without_overlapping() {
@@ -561,6 +756,7 @@ mod tests {
                             height,
                             dpi: 96,
                             screen: Screen {
+                                compact: false,
                                 page,
                                 three,
                                 message: true,

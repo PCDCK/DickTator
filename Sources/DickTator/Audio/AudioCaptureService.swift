@@ -102,11 +102,19 @@ final class AudioCaptureService {
       do {
         guard let path = Bundle.main.resourceURL else { throw RecognitionError.model }
         let model = try TinyASREngine(directory: path.appendingPathComponent("Models"))
-        try model.warmUp()
+        // Check that a session can be created without decoding a synthetic
+        // utterance at every launch. Real sessions still prime normally.
+        _ = try model.makeSession(prime: false)
         self.model = model
         DispatchQueue.main.async { completion(true) }
       } catch { DispatchQueue.main.async { completion(false) } }
     }
+  }
+
+  func unload() {
+    // Serialized with loading and recognition. A cancelled session retains
+    // its own model until its last audio buffer has been released.
+    recognition.async { [self] in model = nil }
   }
 
   func start(_ id: UUID, device: String, language: Language, event: @escaping (Event) -> Void) {

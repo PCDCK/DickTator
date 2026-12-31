@@ -6,25 +6,32 @@ struct Microphone: Equatable {
   let name: String
   let id: AudioDeviceID
 
-  static func available() -> [Microphone] {
-    let system = AudioObjectID(kAudioObjectSystemObject)
-    var address = AudioObjectPropertyAddress(
+  fileprivate static var deviceList: AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(
       mSelector: kAudioHardwarePropertyDevices,
       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+  }
+
+  static func available() -> [Microphone] {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = deviceList
+    let stride = MemoryLayout<AudioDeviceID>.stride
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else {
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+          size > 0, Int(size).isMultiple(of: stride) else {
       return []
     }
-    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.stride)
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / stride)
     let result = ids.withUnsafeMutableBytes {
       AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
     }
     guard result == noErr else { return [] }
-    return ids.compactMap { id in
+    return ids.prefix(Int(size) / stride).compactMap { id in
       var input = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyStreams,
         mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-      guard AudioObjectGetPropertyDataSize(id, &input, 0, nil, &size) == noErr, size > 0 else {
+      var streamBytes: UInt32 = 0
+      guard AudioObjectGetPropertyDataSize(id, &input, 0, nil, &streamBytes) == noErr, streamBytes > 0 else {
         return nil
       }
       func property(_ selector: AudioObjectPropertySelector) -> String? {
@@ -43,5 +50,53 @@ struct Microphone: Equatable {
       else { return nil }
       return Microphone(uid: uid, name: name, id: id)
     }.sorted { $0.name < $1.name }
+  }
+}
+
+/// Core Audio can synchronously wait for third-party drivers. Subscribe and
+/// enumerate on a serial queue, including the first scan at login. This cache
+/// is for the UI only. Capture always resolves the selected UID again.
+final class MicrophoneMonitor {
+  private let queue = DispatchQueue(label: "DickTator.inputs", qos: .utility)
+  private let updated: @MainActor ([Microphone]) -> Void
+  private var listener: AudioObjectPropertyListenerBlock?
+  private var fallback: DispatchSourceTimer?
+
+  init(updated: @escaping @MainActor ([Microphone]) -> Void) {
+    self.updated = updated
+    queue.async { [weak self] in self?.start() }
+  }
+
+  private func start() {
+    var property = Microphone.deviceList
+    let changed: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
+    if AudioObjectAddPropertyListenerBlock(
+      AudioObjectID(kAudioObjectSystemObject), &property, queue, changed
+    ) == noErr {
+      listener = changed
+    } else {
+      // Keep hot-plug working even when the HAL rejects subscriptions.
+      let timer = DispatchSource.makeTimerSource(queue: queue)
+      timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
+      timer.setEventHandler { [weak self] in self?.refresh() }
+      timer.activate()
+      fallback = timer
+    }
+    refresh()
+  }
+
+  private func refresh() {
+    let devices = Microphone.available()
+    DispatchQueue.main.async { [weak self] in self?.updated(devices) }
+  }
+
+  deinit {
+    fallback?.cancel()
+    guard let listener else { return }
+    queue.async { [queue] in
+      var property = Microphone.deviceList
+      AudioObjectRemovePropertyListenerBlock(
+        AudioObjectID(kAudioObjectSystemObject), &property, queue, listener)
+    }
   }
 }

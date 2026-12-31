@@ -1,6 +1,6 @@
 use super::{
-    audio::Source, editor::Editor, files, layout::*, paint::Signal, playback::Player,
-    session::Session, settings, transcript::Transcript,
+    audio::Source, editor::Editor, layout::*, paint::Signal, playback::Player, session::Session,
+    settings, transcript::Transcript,
 };
 use crate::recognition::{LANGUAGES, suffix};
 use dicktator_core::studio::{
@@ -171,8 +171,7 @@ impl Project {
             if mode == Mode::Record {
                 folder = settings::read("StudioDirectory")
                     .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .or_else(files::music);
+                    .filter(|p| p.is_absolute());
             }
         } else {
             let key = if mode == Mode::Text {
@@ -541,6 +540,7 @@ impl Project {
     pub fn screen(&self, page: i32) -> Screen {
         Screen {
             page,
+            compact: false,
             three: self.three,
             running: self.running,
             lanes: self.source.each_ref().map(Option::is_some),
@@ -892,10 +892,10 @@ impl Project {
         }
     }
 
-    pub fn captions(&self) -> (String, String) {
+    pub fn captions(&self) -> (String, String, bool) {
         let state = &self.state;
         if state.paused {
-            return ("Пауза".into(), String::new());
+            return ("Пауза".into(), String::new(), false);
         }
         let open = state
             .meters
@@ -927,9 +927,10 @@ impl Project {
                 }
                 .into(),
                 String::new(),
+                true,
             );
         };
-        (suffix(&a, 105).into(), suffix(&b, 105).into())
+        (suffix(&a, 250).into(), suffix(&b, 250).into(), false)
     }
 }
 

@@ -395,6 +395,10 @@ pub fn install(parent: HWND) -> bool {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
         );
+        let font = SendMessageW(previous, WM_GETFONT, 0, 0);
+        if font != 0 {
+            SendMessageW(edit, WM_SETFONT, font as usize, 0);
+        }
         DestroyWindow(previous);
         SetWindowSubclass(edit, Some(click_time), 1, 0);
         SendMessageW(edit, EM_AUTOURLDETECT, 0, 0);

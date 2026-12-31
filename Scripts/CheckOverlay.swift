@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 
 private final class PendingAudioInput: StudioInput {
@@ -19,13 +20,65 @@ private final class PendingAudioInput: StudioInput {
   static let output = URL(fileURLWithPath: ".build/ui/pulse", isDirectory: true)
   static func wait(_ d: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(d)) }
 
+  // NSView.cacheDisplay omits any layers below a live glass surface. The
+  // optional on-screen check reads only this test process's own window, by
+  // PID and window number. Never select a display, desktop or another app.
+  static var composited: Bool { CommandLine.arguments.contains("--window-materials") }
+
+  @available(macOS 14.4, *)
+  static func captureWindow(_ view: NSView, _ name: String) throws -> NSBitmapImageRep {
+    guard let window = view.window else { fatalError("Missing host \(name)") }
+    let show = !window.isVisible
+    if show {
+      window.animationBehavior = .none
+      window.ignoresMouseEvents = true
+      window.center()
+      window.orderBack(nil)
+    }
+    defer { if show { window.orderOut(nil) } }
+    wait(0.18)
+    let number = CGWindowID(window.windowNumber)
+    let size = view.convertToBacking(view.bounds).size
+    var outputImage: NSBitmapImageRep?
+    var failure: Error?
+    let task = Task { @MainActor in
+      do {
+        let own = try await SCShareableContent.currentProcess
+        guard let target = own.windows.first(where: {
+          $0.windowID == number && $0.owningApplication?.processID == getpid()
+        }) else { throw CocoaError(.fileNoSuchFile) }
+        let filter = SCContentFilter(desktopIndependentWindow: target)
+        let config = SCStreamConfiguration()
+        config.width = Int(size.width.rounded())
+        config.height = Int(size.height.rounded())
+        config.ignoreShadowsSingleWindow = true
+        config.showsCursor = false
+        let cg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        outputImage = NSBitmapImageRep(cgImage: cg)
+      } catch { failure = error }
+    }
+    let until = Date().addingTimeInterval(5)
+    while outputImage == nil && failure == nil && Date() < until { wait(0.02) }
+    task.cancel()
+    if let failure { throw failure }
+    guard let rep = outputImage else { fatalError("Missing composited image \(name)") }
+    rep.size = view.bounds.size
+    return rep
+  }
+
   @discardableResult
   static func capture(_ view: NSView, _ name: String) throws -> NSBitmapImageRep {
     view.layoutSubtreeIfNeeded()
     view.displayIfNeeded()
-    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-    else { fatalError("Missing bitmap: \(name)") }
-    view.cacheDisplay(in: view.bounds, to: rep)
+    let rep: NSBitmapImageRep
+    if composited, #available(macOS 14.4, *) {
+      rep = try captureWindow(view, name)
+    } else {
+      guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+      else { fatalError("Missing bitmap: \(name)") }
+      view.cacheDisplay(in: view.bounds, to: bitmap)
+      rep = bitmap
+    }
     guard let image = rep.representation(using: .png, properties: [:]) else { fatalError(name) }
     try image.write(to: output.appendingPathComponent(name + ".png"))
     return rep
@@ -36,7 +89,7 @@ private final class PendingAudioInput: StudioInput {
     _ view: V, _ name: String, _ width: CGFloat,
     _ height: CGFloat? = nil, focusInput: Bool = false
   ) throws -> NSBitmapImageRep {
-    let host = NSHostingView(rootView: view)
+    let host = NSHostingView(rootView: view.environment(\.liveMaterials, composited))
     let size = NSSize(width: width, height: height ?? host.fittingSize.height)
     let window = NSWindow(
       contentRect: .init(origin: .zero, size: size), styleMask: .borderless,
@@ -105,7 +158,7 @@ private final class PendingAudioInput: StudioInput {
         let fill = samples.colorAt(x: (116 * column + 14) * scale, y: (46 * row + 23) * scale)!
         let text = column == 3 ? p.secondary : (row == 0 ? p.accent : p.onAccent)
         pairs.append((NSColor(text), fill))
-        precondition(fill != previous)
+        precondition(fill != previous, "state \(row),\(column) sampled \(fill)")
         previous = fill
       }
     }
@@ -183,7 +236,14 @@ private final class PendingAudioInput: StudioInput {
     print("Menu microphone during file recognition and translation, recording and pause OK")
     controller.activity = "Подключаю…"
     controller.menuNeedsUpdate(menu)
-    precondition(menu.item(withTitle: "Открыть студию") != nil)
+    var routed = [String]()
+    controller.showSetup = { routed.append("dictation") }
+    controller.showStudio = { routed.append("studio") }
+    for title in ["Открыть диктовку", "Открыть студию"] {
+      guard let item = menu.item(withTitle: title), item.isEnabled else { fatalError(title) }
+      menu.performActionForItem(at: menu.index(of: item))
+    }
+    precondition(routed == ["dictation", "studio"])
     precondition(menu.item(withTitle: "Пауза") == nil)
     precondition(menu.item(withTitle: "Остановить запись") != nil)
     controller.canPause = true
@@ -651,7 +711,9 @@ private final class PendingAudioInput: StudioInput {
     job.lanes[1].source = .application(app)
     job.tracks = [.init(name: "Микрофон", language: "ru"), .init(name: "Player", language: "en")]
     job.levels = (0..<80).map { i in
-      Int(8 + abs(sin(Double(i) * 0.31) * sin(Double(i) * 0.81) * 90))
+      let x = Double(i)
+      let amplitude: Double = sin(x * 0.31) * sin(x * 0.81)
+      return Int(8.0 + abs(amplitude * 90))
     }
     job.snapshot.durationMs = 83100
     job.snapshot.meters = [.init(level: 57, active: true), .init(level: 83, active: true)]
@@ -663,6 +725,9 @@ private final class PendingAudioInput: StudioInput {
     ]
     job.snapshot.count = job.snapshot.recent.count
     job.running = true
+    job.stateChanged()
+    precondition(status.streamStatus?.contains("Идёт запись") == true)
+    try render(WelcomeView(status: status, settings: workspace.settings), theme + "-busy", WelcomeView.width)
     try render(view, theme + "-studio-record", ideal.width, ideal.height)
     try render(StudioCaptions(job: job), theme + "-captions", 770, 146)
     job.lanes.append(.init(microphone: false, source: .application(
@@ -671,6 +736,8 @@ private final class PendingAudioInput: StudioInput {
     job.error = "Источник больше недоступен. Включи в нём звук и обнови список."
     try render(view, theme + "-studio-small", small.width, small.height)
     job.running = false
+    job.stateChanged()
+    precondition(status.streamStatus == nil)
     job.error = ""
     job.snapshot.done = true
     job.snapshot.folder = "/tmp/studio-test"
@@ -827,6 +894,135 @@ private final class PendingAudioInput: StudioInput {
     precondition(!panel.isKeyWindow)
   }
 
+  static func checkCaptionDrafts() {
+    for (size, weight, lines) in [(19, NSFont.Weight.medium, 4), (19, .medium, 2), (21, .semibold, 2)] {
+      let font = NSFont.systemFont(ofSize: CGFloat(size), weight: weight)
+      let limit = ceil(NSLayoutManager().defaultLineHeight(for: font)) * CGFloat(lines)
+      for width: CGFloat in [284, 506, 636] {
+        let tail = "Давай начнём. Let's begin. e\u{301}🌍"
+        for text in [tail, String(repeating: "Пример длинной фразы. ", count: 35) + tail,
+                     String(repeating: "W", count: 600) + "e\u{301}🌍"] {
+          let suffix = DraftLayout.suffix(text, width: width, font: font, maxHeight: limit)
+          precondition(DraftLayout.height(suffix, width: width, font: font) <= limit)
+          precondition(suffix.hasSuffix("é🌍"))
+          if DraftLayout.height(text, width: width, font: font) <= limit {
+            precondition(suffix == text)
+          } else {
+            precondition(suffix.hasPrefix("…") && text.hasSuffix(suffix.dropFirst()))
+          }
+        }
+      }
+    }
+    print("caption suffixes OK")
+  }
+
+  // A search field can take down/up events from a SwiftUI timeline.
+  // Use a standalone synthetic job and dispatch only inside its own panel.
+  static func checkScrubber() {
+    let suite = "DickTator.Scrub." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let job = StudioJob(.record, preferences: defaults)
+    job.snapshot.done = true
+    job.snapshot.durationMs = 10_000
+    job.snapshot.folder = output.path
+    job.waveform = [Array(repeating: 0, count: 2048)]
+    var target: Int?
+    let binding = Binding<Int?>(get: { target }, set: { target = $0 })
+    let content = VStack(spacing: 0) {
+      TextField("Поиск", text: .constant("")).frame(height: 36)
+      StudioTimeline(job: job, target: binding, expanded: true)
+    }.frame(width: 580, height: 86)
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 86),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: content)
+    panel.isReleasedWhenClosed = false
+    panel.ignoresMouseEvents = true
+    panel.animationBehavior = .none
+    panel.contentView = host
+    panel.center()
+    panel.orderBack(nil)
+    defer { panel.close() }
+    wait(0.15)
+    func send(_ kind: NSEvent.EventType, _ x: CGFloat) {
+      let point = host.convert(NSPoint(x: x, y: host.isFlipped ? 50 : 36), to: nil)
+      let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      precondition(event.window === panel)
+      NSApp.sendEvent(event)
+      wait(0.03)
+    }
+    send(.leftMouseDown, 290)
+    send(.leftMouseUp, 290)
+    precondition(job.positionMs == 5000 && !job.playing && target == nil)
+    send(.leftMouseDown, 174)
+    send(.leftMouseDragged, 406)
+    precondition(target == 7000 && job.positionMs == 5000)
+    send(.leftMouseUp, 406)
+    precondition(job.positionMs == 7000 && target == nil)
+    let key = String(UnicodeScalar(NSRightArrowFunctionKey)!)
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+      characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 124)!
+    precondition(event.window === panel)
+    panel.sendEvent(event)
+    wait(0.04)
+    precondition(job.positionMs == 8000 && !job.playing)
+    print("studio timeline click, scrub and arrows OK")
+  }
+
+  // Drive only the field editors inside this process, without the clipboard or a keyboard tap.
+  static func checkStudioFocus() {
+    let suite = "DickTator.Focus." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let sample = String(repeating: "Строка диктовки. ", count: 55) + "Конец."
+    let job = StudioJob(.record, preferences: defaults)
+    job.mayPlay = { false }
+    job.tracks = [.init(name: "Тест", language: "ru")]
+    job.history = [.init(track: 0, start: 1000, end: 2000, original: sample, translated: "End.")]
+    job.snapshot.done = true
+    job.snapshot.count = 1
+    let host = NSHostingController(rootView: StudioResult(job: job).environment(\.liveMaterials, false))
+    host.sizingOptions = []
+    let panel = NSPanel(contentViewController: host)
+    panel.styleMask = [.borderless, .nonactivatingPanel]
+    panel.setContentSize(NSSize(width: 604, height: 520))
+    panel.isReleasedWhenClosed = false
+    panel.ignoresMouseEvents = true
+    panel.animationBehavior = .none
+    panel.center()
+    panel.orderBack(nil)
+    defer { panel.close() }
+    wait(0.13)
+
+    job.expand()
+    wait(0.15)
+    guard let search = panel.firstResponder as? NSTextView else { fatalError("Missing search focus") }
+    search.insertText(sample, replacementRange: search.selectedRange())
+    wait(0.12)
+    precondition(job.query == sample)
+    job.query = ""
+    job.edit(at: 0)
+    wait(0.15)
+    guard let text = panel.firstResponder as? NSTextView else { fatalError("Missing editor focus") }
+    precondition(text.string == sample)
+    if #available(macOS 15.0, *) { precondition(text.selectedRange().location == 0) }
+    job.endEditing()
+    wait(0.15)
+    precondition((panel.firstResponder as? NSTextView)?.string == "")
+    precondition(panel.makeFirstResponder(nil))
+    wait(0.05)
+    let find = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+      context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3)!
+    precondition(find.window === panel && panel.performKeyEquivalent(with: find))
+    wait(0.12)
+    precondition((panel.firstResponder as? NSTextView)?.string == "")
+    print("studio search and editor focus OK")
+  }
+
   static func checkDrafts() {
     let phrases = [
       "Добрый день! Давай проверим, как переносится текст на новую строку. ",
@@ -875,9 +1071,14 @@ private final class PendingAudioInput: StudioInput {
     precondition(Set(PulseArt.menu.representations.map(\.pixelsWide)).isSuperset(of: [18, 36]))
     precondition(PulseArt.icon.representations.contains { $0.pixelsWide == 1024 })
     checkDrafts()
+    if composited {
+      checkScrubber()
+      checkStudioFocus()
+    }
+    checkCaptionDrafts()
     checkMenu()
     try checkJobs()
-    let overlay = OverlayController()
+    let overlay = OverlayController(liveMaterials: composited)
     let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
     for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
       a.appearance = NSAppearance(named: appearance)
@@ -915,6 +1116,8 @@ private final class PendingAudioInput: StudioInput {
       try check("manual")
       overlay.manual("Давай обсудим это завтра.", uncertain: true, copy: {}, dismiss: {})
       try check("verify")
+      panel.setContentSize(NSSize(width: 250, height: 114))
+      try check("verify-narrow")
       overlay.noSpeech()
       try check("silence")
       overlay.microphoneError()

@@ -1,5 +1,6 @@
 //! Modeless system dialogs. The window procedures only paint or queue actions.
 //! Application state stays in the message loop, outside reentrant Win32 calls.
+mod studio;
 use super::{
     audio,
     layout::{self, *},
@@ -9,7 +10,15 @@ use super::{
     wide,
 };
 use crate::recognition::{LANGUAGES, suffix};
-use std::{ptr::null_mut, sync::OnceLock};
+use std::{
+    cell::{Cell, OnceCell},
+    ptr::null_mut,
+    sync::OnceLock,
+};
+
+thread_local! {
+    static MINIMIZED: Cell<bool> = const { Cell::new(false) };
+}
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -41,16 +50,36 @@ pub const QUIT: i32 = 117;
 pub const COPY: i32 = 205;
 pub const DISMISS: i32 = 206;
 pub const SHOW: i32 = 301;
+pub const HIDE: i32 = 306;
+const EXIT_COMMAND: usize = 0x1d00;
 pub const RUSSIAN: i32 = 302;
 pub const ENGLISH: i32 = 303;
-
-const MINT: u32 = paint::SEA;
-const SURFACE: u32 = paint::PLUM;
-const WHITE: u32 = 0xffffff;
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     unsafe {
         match msg {
+            WM_SHOWWINDOW if w != 0 => {
+                PostMessageW(hwnd, super::discovery::REQUEST, 0, 0);
+                0
+            }
+            WM_SHOWWINDOW => {
+                paint::release();
+                0
+            }
+            WM_SIZE if w as u32 == SIZE_MINIMIZED => {
+                MINIMIZED.set(true);
+                paint::release();
+                0
+            }
+            WM_NOTIFY if l != 0 && (*(l as *const NMHDR)).code == TTN_GETDISPINFOW => {
+                let info = &mut *(l as *mut NMTTDISPINFOW);
+                let control = info.hdr.idFrom as HWND;
+                if IsChild(hwnd, control) != 0 {
+                    describe(control, info);
+                    return 1;
+                }
+                0
+            }
             WM_COPYDATA => {
                 let handled = super::activation::receive(hwnd, w as HWND, l);
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, handled as isize);
@@ -62,16 +91,26 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_GETMINMAXINFO if l != 0 => {
                 let info = &mut *(l as *mut MINMAXINFO);
-                let (x, y) = layout::frame(hwnd, MIN_WIDTH, MIN_HEIGHT);
+                let (width, height) = layout::get().screen.minimum();
+                let (x, y) = layout::frame(hwnd, width, height);
                 info.ptMinTrackSize = POINT { x, y };
                 1
             }
             WM_SIZE if w as u32 != SIZE_MINIMIZED && layout::get().dpi > 0 => {
                 layout::apply(hwnd, layout::get().screen, false);
+                // Taskbar fallback and system-wide "minimize all" can
+                // restore an iconic window without WM_SHOWWINDOW.
+                if MINIMIZED.replace(false) {
+                    PostMessageW(hwnd, super::discovery::REQUEST, 0, 0);
+                }
                 0
             }
+            WM_SYSCOMMAND if w & 0xfff0 == EXIT_COMMAND => {
+                PostMessageW(hwnd, ACTION, QUIT as usize, 0);
+                1
+            }
             WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_MINIMIZE => {
-                PostMessageW(hwnd, ACTION, IDOK as usize, 0);
+                PostMessageW(hwnd, ACTION, HIDE as usize, 0);
                 1
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DPICHANGED => {
@@ -84,7 +123,15 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_COMMAND => {
                 if !super::concealed() {
+                    if (w >> 16) as u32 == EN_CHANGE
+                        && matches!((w & 0xffff) as i32, TYPED | ORIGINAL | TRANS)
+                    {
+                        paint::scroll(GetDlgItem(hwnd, (w & 0xffff) as i32));
+                    }
                     PostMessageW(hwnd, ACTION, w, l);
+                    if (w >> 16) as u32 == CBN_CLOSEUP {
+                        PostMessageW(hwnd, super::discovery::READY, 0, 0);
+                    }
                 }
                 1
             }
@@ -103,7 +150,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 1
             }
             WM_CLOSE => {
-                PostMessageW(hwnd, ACTION, IDCANCEL as usize, 0);
+                PostMessageW(hwnd, ACTION, HIDE as usize, 0);
                 1
             }
             WM_WTSSESSION_CHANGE => {
@@ -122,6 +169,10 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_POWERBROADCAST => {
                 match w as u32 {
+                    PBT_APMPOWERSTATUSCHANGE => {
+                        PostMessageW(hwnd, RESTYLE, 0, 0);
+                        return 1;
+                    }
                     PBT_APMSUSPEND => super::suspend(super::Hold::Sleep),
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
                         super::resume(super::Hold::Sleep);
@@ -129,6 +180,10 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     _ => return 0,
                 }
                 PostMessageW(hwnd, RESET, 0, 0);
+                1
+            }
+            WM_PRINTCLIENT if w != 0 => {
+                paint::print(hwnd, w as HDC);
                 1
             }
             WM_PAINT => {
@@ -162,40 +217,14 @@ unsafe extern "system" fn banner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, MA_NOACTIVATE as isize);
                 1
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
-                let dc = w as HDC;
-                SetBkColor(dc, SURFACE);
-                SetDCBrushColor(dc, SURFACE);
-                SetTextColor(
-                    dc,
-                    if matches!(GetDlgCtrlID(l as HWND), 202 | 502) {
-                        MINT
-                    } else {
-                        WHITE
-                    },
-                );
-                GetStockObject(DC_BRUSH) as isize
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => paint::panel::color(w as HDC, l as HWND),
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                paint::panel::background(hwnd);
+                1
             }
-            WM_DRAWITEM if w == 201 && l != 0 => {
-                let draw = &*(l as *const DRAWITEMSTRUCT);
-                let level = GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA).clamp(0, 100) as i32;
-                let brush = GetStockObject(DC_BRUSH);
-                SetDCBrushColor(draw.hDC, SURFACE);
-                FillRect(draw.hDC, &draw.rcItem, brush);
-                let unit = draw.rcItem.right / 10;
-                let mid = draw.rcItem.bottom / 2;
-                for (i, weight) in [3, 6, 10, 6, 3].into_iter().enumerate() {
-                    let x = i as i32 * 2 * unit;
-                    let h = 1 + (mid - 1) * weight * level / 1000;
-                    let rect = RECT {
-                        left: x,
-                        right: x + unit,
-                        top: mid - h,
-                        bottom: mid + h,
-                    };
-                    SetDCBrushColor(draw.hDC, if i == 2 { 0x9984ff } else { MINT });
-                    FillRect(draw.hDC, &rect, brush);
-                }
+            WM_DRAWITEM if matches!(w as i32, 201 | CAP_SIGNAL) && l != 0 => {
+                paint::panel::meter(&*(l as *const DRAWITEMSTRUCT));
                 1
             }
             WM_COMMAND => {
@@ -212,9 +241,112 @@ unsafe extern "system" fn banner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
 }
 
+// Text labels stay available to accessibility clients even when a button
+// draws just a glyph. Query the name on hover so pause/mute never go stale.
+fn tooltips(window: HWND) -> HWND {
+    unsafe {
+        let tips = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null_mut(),
+            WS_POPUP | TTS_NOPREFIX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            window,
+            null_mut(),
+            GetModuleHandleW(null_mut()),
+            null_mut(),
+        );
+        if tips.is_null() {
+            return tips;
+        }
+        SendMessageW(
+            tips,
+            TTM_SETMAXTIPWIDTH,
+            0,
+            scale(340, layout::dpi(window)) as isize,
+        );
+        let mut control = GetWindow(window, GW_CHILD);
+        while !control.is_null() {
+            add_tooltip(window, tips, control);
+            control = GetWindow(control, GW_HWNDNEXT);
+        }
+        tips
+    }
+}
+
+fn add_tooltip(window: HWND, tips: HWND, control: HWND) {
+    unsafe {
+        let id = GetDlgCtrlID(control);
+        if !tips.is_null()
+            && matches!(id, 108 | 110 | 111 | OPEN_COMPACT | OPEN_STUDIO | FOLDER |
+                PAUSE | REFRESH | INPUT..=SECOND_APP | REMOVE..=LAST_REMOVE | TRANSLATE | FLOAT |
+                GAIN..=LAST_MUTE | COPY_ORIGINAL | COPY_TRANSLATED | CLEAR_RESULT | CHOOSE | EXPAND |
+                AUTO_LANGUAGE | SWAP | REPLAY | AUDIO_STREAM | SOLO | FIRST_WAVE..=LAST_WAVE)
+        {
+            let tool = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as _,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: window,
+                uId: control as usize,
+                lpszText: (-1isize) as *mut u16, // LPSTR_TEXTCALLBACKW
+                ..Default::default()
+            };
+            SendMessageW(tips, TTM_ADDTOOLW, 0, (&raw const tool) as _);
+        }
+    }
+}
+
+fn describe(control: HWND, info: &mut NMTTDISPINFOW) {
+    let id = unsafe { GetDlgCtrlID(control) };
+    let hint = match id {
+        111 => "При выключенной вставке фразу можно скопировать с баннера за 30 секунд",
+        OPEN_COMPACT => "К компактной диктовке. Запись продолжится",
+        OPEN_STUDIO => "Запись, субтитры, файлы и перевод",
+        REFRESH => "Обновить микрофоны и приложения",
+        REMOVE if layout::get().screen.lanes[0] => "Отключить микрофон",
+        REMOVE => "Включить микрофон",
+        TRANSLATE => "Переводить между русским и английским на компьютере",
+        FLOAT => "Показать субтитры поверх других окон",
+        GAIN..=LAST_GAIN => "Громкость дорожки",
+        COPY_ORIGINAL => "Скопировать исходный текст",
+        COPY_TRANSLATED => "Скопировать перевод",
+        CHOOSE => "Выбери или перетащи аудио, видео, SRT, VTT или проект .dicktator",
+        AUTO_LANGUAGE => "Определять направление перевода по введённому тексту",
+        SWAP => "Поменять языки местами",
+        _ => {
+            unsafe {
+                GetWindowTextW(control, info.szText.as_mut_ptr(), info.szText.len() as _);
+            }
+            return;
+        }
+    };
+    for (out, c) in info.szText.iter_mut().zip(hint.encode_utf16().chain([0])) {
+        *out = c;
+    }
+    info.szText[79] = 0;
+}
+
 pub fn label(hwnd: HWND, id: i32, text: &str) {
     unsafe {
-        SetDlgItemTextW(hwnd, id, wide(text).as_ptr());
+        // Native labels paint synchronously on WM_SETTEXT. Avoid flashing
+        // the default theme or resetting assistive technology on every tick.
+        let child = GetDlgItem(hwnd, id);
+        if child.is_null() {
+            return;
+        }
+        // The UTF-8 byte count bounds the number of UTF-16 units. Leave
+        // room for one extra unit to rule out a matching truncated prefix.
+        let mut old = [0u16; 512];
+        if text.len() < old.len() - 1 {
+            let len = GetWindowTextW(child, old.as_mut_ptr(), old.len() as _).max(0) as usize;
+            if text.encode_utf16().eq(old[..len].iter().copied()) {
+                return;
+            }
+        }
+        SetWindowTextW(child, wide(text).as_ptr());
     }
 }
 
@@ -317,7 +449,8 @@ pub struct Ui {
     pub devices: Vec<audio::Device>,
     pub caption: HWND,
     fonts: Option<paint::Fonts>,
-    rich: bool,
+    tips: HWND,
+    rich: OnceCell<bool>,
 }
 
 impl Ui {
@@ -328,6 +461,7 @@ impl Ui {
                 dwICC: ICC_BAR_CLASSES,
             });
             let app = GetModuleHandleW(null_mut());
+            layout::initialize();
             let main = CreateDialogParamW(app, 100 as _, null_mut(), Some(dialog), 0);
             let overlay = CreateDialogParamW(app, 200 as _, null_mut(), Some(banner), 0);
             let caption = CreateDialogParamW(app, 500 as _, null_mut(), Some(banner), 0);
@@ -340,21 +474,17 @@ impl Ui {
                 return None;
             }
             TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
-            SendDlgItemMessageW(main, SEEK, TBM_SETRANGEMAX, 0, 10_000);
-            SendDlgItemMessageW(main, SEEK, TBM_SETLINESIZE, 0, 100);
-            SendDlgItemMessageW(main, SEEK, TBM_SETPAGESIZE, 0, 500);
-            SendDlgItemMessageW(main, QUERY, EM_SETLIMITTEXT, 256, 0);
-            for id in [ORIGINAL, TRANS] {
-                SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8192, 0);
-            }
-            SendDlgItemMessageW(
-                main,
-                QUERY,
-                EM_SETCUEBANNER,
-                1,
-                w!("Найти в тексте и переводе") as isize,
-            );
             WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
+            let system_menu = GetSystemMenu(main, 0);
+            if !system_menu.is_null() {
+                AppendMenuW(system_menu, MF_SEPARATOR, 0, null_mut());
+                AppendMenuW(
+                    system_menu,
+                    MF_STRING,
+                    EXIT_COMMAND,
+                    w!("Завершить DickTator"),
+                );
+            }
             DragAcceptFiles(main, 1);
             let mut ui = Self {
                 main,
@@ -362,7 +492,8 @@ impl Ui {
                 devices: vec![],
                 caption,
                 fonts: None,
-                rich: transcript::install(main),
+                tips: null_mut(),
+                rich: OnceCell::new(),
             };
             // Keep the dialog templates ASCII. Windows resource compilers
             // disagree on the source code page when cross-compiling.
@@ -375,11 +506,12 @@ impl Ui {
                 (112, "Запускать при входе в Windows"),
                 (113, "Проверка диктовки"),
                 (116, "Доступ к микрофону"),
-                (117, "Выйти"),
+                (OPEN_STUDIO, "Открыть студию"),
+                (OPEN_COMPACT, "Компактный вид"),
                 (118, "Очистить"),
-                (119, "Диктовка и субтитры держат звук в памяти."),
+                (119, "Диктовка и субтитры держат звук только в памяти."),
                 (120, "«Запись» сохраняет WAV и текст в выбранную папку."),
-                (1, "Свернуть в трей"),
+                (1, "Готово"),
                 (205, "Скопировать"),
                 (206, "Закрыть"),
                 (RECORD, "Запись"),
@@ -387,48 +519,7 @@ impl Ui {
                 (FILE, "Файлы"),
                 (TEXT, "Перевод"),
                 (DICTATION, "Диктовка"),
-                (TITLE, "Запись"),
-                (FIND, "Поиск"),
-                (LOCATE, "К фразе"),
-                (RESET_QUERY, "Сбросить"),
-                (
-                    SUBTITLE,
-                    "Для каждого источника создаётся отдельная дорожка WAV.",
-                ),
-                (FOLDER, "Папка записи"),
-                (ACTIVITY, "Готов к записи"),
-                (CLOCK, "00:00:00"),
-                (START, "Записать"),
-                (PAUSE, "Пауза"),
-                (SOURCES, "Источники"),
-                (REFRESH, "Обновить"),
-                (MIX_INFO, "Уровень записи"),
-                (ADD, "+ Ещё приложение"),
-                (REMOVE, "Выкл."),
-                (REMOVE + 1, "×"),
-                (LAST_REMOVE, "−"),
-                (TRANSLATE, "Перевод RU / EN"),
-                (FLOAT, "Поверх окон"),
-                (HEADER, "Расшифровка"),
-                (COPY_ORIGINAL, "Коп. текст"),
-                (COPY_TRANSLATED, "Коп. перевод"),
-                (EXPORT, "Сохранить"),
-                (WAV_FOLDER, "Открыть папку WAV"),
-                (CLEAR_RESULT, "×"),
-                (EDIT, "Правка"),
-                (PREVIOUS, "Назад"),
-                (NEXT, "Далее"),
-                (RESET_PHRASE, "Вернуть исходный текст"),
-                (DISCARD, "Отмена"),
-                (SAVE_COPY, "Сохранить копию"),
-                (EMPTY, "Здесь появятся речь и перевод"),
-                (CHOOSE, "Перетащи файл или нажми, чтобы выбрать"),
-                (LANGUAGE, "Язык речи"),
-                (AUDIO_LABEL, "Звук файла"),
-                (PROCESS, "Распознать"),
-                (SWAP, "С русского на английский"),
-                (AUTO_LANGUAGE, "Авто"),
-                (CLEAR_TYPED, "Очистить"),
+                (TITLE, "Диктовка"),
             ] {
                 label(
                     if id == COPY || id == DISMISS {
@@ -442,23 +533,15 @@ impl Ui {
             }
             layout::center(main);
             ui.style();
-            for id in [TEST, TYPED, RESULT] {
-                if id == RESULT && ui.rich {
-                    continue;
-                }
-                SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
-            }
-            SendDlgItemMessageW(main, TYPED, EM_SETCUEBANNER, 1, w!("Введи текст…") as isize);
-            SendDlgItemMessageW(
-                main,
-                TEST,
-                EM_SETCUEBANNER,
-                1,
-                w!("Поставь курсор сюда") as isize,
-            );
+            ui.tips = tooltips(main);
+            SendDlgItemMessageW(main, TEST, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
             ui.choices(KEY, &KEYS.map(|item| item.0));
             Some(ui)
         }
+    }
+
+    fn rich(&self) -> bool {
+        self.rich.get().copied().unwrap_or(false)
     }
 
     pub fn style(&mut self) {
@@ -466,7 +549,7 @@ impl Ui {
             let fonts = paint::Fonts::apply(self.main);
             fonts.popup(self.overlay, self.caption);
             self.fonts = Some(fonts);
-            if self.rich {
+            if self.rich() {
                 transcript::style(self.main);
             }
             layout::apply(self.main, layout::get().screen, true);
@@ -481,12 +564,25 @@ impl Ui {
         }
     }
 
+    pub fn presented(&self) -> bool {
+        unsafe { IsWindowVisible(self.main) != 0 && IsIconic(self.main) == 0 }
+    }
+
     pub fn show(&self) {
         if super::concealed() {
             return;
         }
         unsafe {
-            ShowWindow(self.main, SW_RESTORE);
+            if IsWindowVisible(self.main) == 0 || IsIconic(self.main) != 0 {
+                ShowWindow(
+                    self.main,
+                    if IsIconic(self.main) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+            }
             SetForegroundWindow(self.main);
             if layout::get().screen.page == DICTATION {
                 SetFocus(GetDlgItem(self.main, TEST));
@@ -511,7 +607,8 @@ impl Ui {
         label(self.main, TEST, "");
     }
 
-    pub fn status(&self, text: &str) {
+    pub fn status(&self, text: &str, indicator: paint::Indicator) {
+        paint::indicator(self.main, indicator);
         label(self.main, 104, text);
     }
 
@@ -539,8 +636,7 @@ impl Ui {
         }
     }
 
-    pub fn refresh_devices(&mut self, selected: &str) {
-        let mut inputs = audio::devices().unwrap_or_default();
+    pub fn set_devices(&mut self, mut inputs: Vec<audio::Device>, selected: &str, loading: bool) {
         inputs.insert(
             0,
             audio::Device {
@@ -554,7 +650,12 @@ impl Ui {
             .unwrap_or_else(|| {
                 inputs.push(audio::Device {
                     id: selected.into(),
-                    name: "Микрофон отключён".into(),
+                    name: if loading {
+                        "Проверяю микрофон…"
+                    } else {
+                        "Микрофон отключён"
+                    }
+                    .into(),
                 });
                 inputs.len() - 1
             });
@@ -565,8 +666,10 @@ impl Ui {
     }
 
     pub fn select(&self, id: i32, index: usize) {
-        unsafe {
-            SendDlgItemMessageW(self.main, id, CB_SETCURSEL, index, 0);
+        if self.selection(id) != Some(index) {
+            unsafe {
+                SendDlgItemMessageW(self.main, id, CB_SETCURSEL, index, 0);
+            }
         }
     }
 
@@ -579,8 +682,10 @@ impl Ui {
     }
 
     pub fn check(&self, id: i32, checked: bool) {
-        unsafe {
-            CheckDlgButton(self.main, id, u32::from(checked));
+        if self.checked(id) != checked {
+            unsafe {
+                CheckDlgButton(self.main, id, u32::from(checked));
+            }
         }
     }
 
@@ -593,19 +698,33 @@ impl Ui {
         self.check(ENGLISH, prefs.language == 1);
         self.select(KEY, prefs.key);
         self.check(AUTO, prefs.automatic);
+        unsafe {
+            InvalidateRect(GetDlgItem(self.main, TEST), null_mut(), 0);
+        }
+        self.dictation_hint(prefs, false);
+    }
+
+    pub fn dictation_hint(&self, prefs: &Settings, streaming: bool) {
         let key = KEYS[prefs.key].0;
         label(
             self.main,
             114,
-            &format!("Поставь курсор в поле, зажми {key} и говори. Esc отменяет запись."),
+            &if streaming {
+                "Для диктовки останови запись или субтитры.".into()
+            } else {
+                format!("Удерживай {key}   ·   Esc — отмена")
+            },
         );
     }
 
     pub fn busy(&self, busy: bool) {
-        for id in [RUSSIAN, ENGLISH, KEY, MIC, AUTO, STARTUP, PRIVACY, CLEAR] {
-            unsafe {
-                EnableWindow(GetDlgItem(self.main, id), (!busy).into());
-            }
+        for id in [RUSSIAN, ENGLISH, KEY, MIC, AUTO, STARTUP, PRIVACY] {
+            self.enable(id, !busy);
+        }
+        if busy {
+            self.enable(CLEAR, false);
+        } else {
+            self.refresh_editor();
         }
     }
 
@@ -620,7 +739,13 @@ impl Ui {
     pub fn read_prefix(&self, id: i32, limit: i32) -> String {
         unsafe {
             let field = GetDlgItem(self.main, id);
+            if field.is_null() {
+                return String::new();
+            }
             let len = GetWindowTextLengthW(field).clamp(0, limit);
+            if len == 0 {
+                return String::new();
+            }
             let mut data = vec![0u16; len as usize + 1];
             let count = GetWindowTextW(field, data.as_mut_ptr(), len + 1);
             String::from_utf16_lossy(&data[..count.max(0) as usize])
@@ -661,7 +786,7 @@ impl Ui {
     }
 
     pub fn reveal(&self, transcript: &Transcript, row: usize) {
-        if let Some((start, end)) = transcript.range(row, self.rich) {
+        if let Some((start, end)) = transcript.range(row, self.rich()) {
             unsafe {
                 let edit = GetDlgItem(self.main, RESULT);
                 SetFocus(edit);
@@ -682,7 +807,7 @@ impl Ui {
                 0,
             );
         }
-        transcript.phrase_at(position, self.rich)
+        transcript.phrase_at(position, self.rich())
     }
 
     pub fn transcript_view(&self) -> TranscriptView {
@@ -698,7 +823,7 @@ impl Ui {
             let line = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
             let first = SendMessageW(edit, EM_LINEINDEX, line as usize, 0);
             let mut point = POINT::default();
-            let scroll = if self.rich {
+            let scroll = if self.rich() {
                 use windows::Win32::UI::Controls::RichEdit::EM_GETSCROLLPOS;
                 (SendMessageW(edit, EM_GETSCROLLPOS, 0, (&raw mut point) as isize) != 0)
                     .then_some(point)
@@ -728,7 +853,7 @@ impl Ui {
                 SendMessageW(edit, EM_SETSCROLLPOS, 0, (&raw const point) as isize);
             }
             if view.first >= 0 {
-                let target = if self.rich {
+                let target = if self.rich() {
                     use windows::Win32::UI::Controls::RichEdit::EM_EXLINEFROMCHAR;
                     SendMessageW(edit, EM_EXLINEFROMCHAR, 0, view.first)
                 } else {
@@ -743,9 +868,79 @@ impl Ui {
     }
 
     pub fn highlight(&self, previous: &[transcript::Marker], active: &[transcript::Marker]) {
-        if self.rich {
+        if self.rich() {
             transcript::highlight(unsafe { GetDlgItem(self.main, RESULT) }, previous, active);
         }
+    }
+
+    // Attach each native control just once and preserve it on later visits.
+    fn ensure(&self, group: studio::Group) -> bool {
+        use studio::Group::*;
+        let main = self.main;
+        if group.loaded(main) {
+            return true;
+        }
+        let Some(fonts) = self.fonts.as_ref() else {
+            return false;
+        };
+        let Some(added) = studio::install(main, group) else {
+            self.status("Не удалось открыть студию", paint::Indicator::Attention);
+            return false;
+        };
+        let dpi = layout::dpi(main);
+        for control in added {
+            fonts.attach(control, dpi);
+            add_tooltip(main, self.tips, control);
+        }
+        unsafe {
+            match group {
+                Review => {
+                    SendDlgItemMessageW(main, SEEK, TBM_SETRANGEMAX, 0, 10_000);
+                    SendDlgItemMessageW(main, SEEK, TBM_SETLINESIZE, 0, 100);
+                    SendDlgItemMessageW(main, SEEK, TBM_SETPAGESIZE, 0, 500);
+                    SendDlgItemMessageW(main, QUERY, EM_SETLIMITTEXT, 256, 0);
+                    for id in [ORIGINAL, TRANS] {
+                        SendDlgItemMessageW(main, id, EM_SETLIMITTEXT, 8192, 0);
+                    }
+                    SendDlgItemMessageW(
+                        main,
+                        QUERY,
+                        EM_SETCUEBANNER,
+                        1,
+                        w!("Найти в тексте и переводе") as isize,
+                    );
+                }
+                Import => {
+                    SendDlgItemMessageW(main, TYPED, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
+                }
+                Common => {
+                    // Install before Studio appears so the result handle stays
+                    // stable. Use the native edit when msftedit.dll is absent.
+                    SendDlgItemMessageW(main, RESULT, EM_SETLIMITTEXT, 8 * 1024 * 1024, 0);
+                    let rich = transcript::install(main);
+                    if rich {
+                        transcript::style(main);
+                    }
+                    let _ = self.rich.set(rich);
+                }
+                Capture => {}
+            }
+        }
+        true
+    }
+
+    pub fn prepare_studio(&self, page: i32) -> bool {
+        use studio::Group::*;
+        let sources = match page {
+            RECORD | LIVE => Capture,
+            FILE | TEXT => Import,
+            _ => return true,
+        };
+        self.ensure(sources) && self.ensure(Common)
+    }
+
+    pub fn prepare_review(&self) -> bool {
+        self.ensure(studio::Group::Review)
     }
 
     pub fn result(&self, text: &Transcript, tail: bool, interactive: bool) {
@@ -755,7 +950,7 @@ impl Ui {
                 .then(|| self.transcript_view())
                 .filter(|view| view.start != view.end);
             SendMessageW(edit, WM_SETREDRAW, 0, 0);
-            if !self.rich || !text.stream(edit, interactive) {
+            if !self.rich() || !text.stream(edit, interactive) {
                 self.title(RESULT, &text.plain.replace('\n', "\r\n"));
             }
             if let Some(view) = selection {
@@ -776,6 +971,7 @@ impl Ui {
     pub fn captions(&self, original: &str, translated: &str, paused: bool) {
         unsafe {
             let panel = self.caption;
+            SetWindowLongPtrW(panel, GWLP_USERDATA, paused as isize);
             label(panel, 501, original);
             label(panel, 502, translated);
             label(
@@ -789,31 +985,7 @@ impl Ui {
             );
             label(panel, 504, "Стоп");
             label(panel, 505, "Закрыть");
-            if IsWindowVisible(panel) == 0 {
-                let work = work_area(GetForegroundWindow());
-                let mut bounds = RECT {
-                    right: 370,
-                    bottom: 78,
-                    ..Default::default()
-                };
-                MapDialogRect(panel, &mut bounds);
-                let w = bounds.right;
-                let h = bounds.bottom;
-                let radius = scale(28, layout::dpi(self.main));
-                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
-                if SetWindowRgn(panel, region, 1) == 0 {
-                    DeleteObject(region);
-                }
-                SetWindowPos(
-                    panel,
-                    HWND_TOPMOST,
-                    (work.left + work.right - w) / 2,
-                    work.bottom - h - 40,
-                    w,
-                    h,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
-            }
+            paint::panel::show(panel, true, !translated.is_empty());
         }
     }
 
@@ -823,67 +995,37 @@ impl Ui {
         }
         label(self.caption, 501, "");
         label(self.caption, 502, "");
+        paint::panel::reset_signal();
     }
 
     pub fn level(&self, level: u8) {
-        unsafe {
-            let item = GetDlgItem(self.overlay, 201);
-            SetWindowLongPtrW(item, GWLP_USERDATA, level as isize);
-            InvalidateRect(item, null_mut(), 0);
-        }
+        paint::panel::level(self.overlay, level);
     }
 
     pub fn draft(&self, text: &str) {
-        label(self.overlay, 204, suffix(text, 120));
+        let detail = suffix(text, 225);
+        label(self.overlay, 204, detail);
+        paint::panel::resize(self.overlay);
     }
 
-    pub fn heading(&self, text: &str) {
+    pub fn heading(&self, text: &str, indicator: paint::Indicator) {
         label(self.overlay, 202, text);
-        self.status(text);
+        self.status(text, indicator);
     }
 
-    pub fn present(&self, title: &str, detail: &str, lang: usize, copy: bool) {
-        self.heading(title);
-        self.draft(detail);
-        self.level(0);
+    pub fn present(
+        &self,
+        title: &str,
+        detail: &str,
+        lang: usize,
+        copy: bool,
+        indicator: paint::Indicator,
+    ) {
+        self.heading(title, indicator);
+        label(self.overlay, 204, suffix(detail, 225));
+        paint::panel::reset();
         label(self.overlay, 203, &LANGUAGES[lang].to_uppercase());
-        unsafe {
-            for id in [COPY, DISMISS] {
-                ShowWindow(
-                    GetDlgItem(self.overlay, id),
-                    if copy { SW_SHOWNA } else { SW_HIDE },
-                );
-            }
-            let screen = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            GetMonitorInfoW(screen, &mut monitor);
-            let work = monitor.rcWork;
-            let mut rect = RECT {
-                right: 242,
-                bottom: if copy { 92 } else { 68 },
-                ..Default::default()
-            };
-            MapDialogRect(self.overlay, &mut rect);
-            let x = (work.left + work.right - rect.right) / 2;
-            let y = work.bottom - rect.bottom - 24;
-            let radius = GetDpiForWindow(self.overlay) as i32 / 4;
-            let region = CreateRoundRectRgn(0, 0, rect.right + 1, rect.bottom + 1, radius, radius);
-            if SetWindowRgn(self.overlay, region, 1) == 0 {
-                DeleteObject(region);
-            }
-            SetWindowPos(
-                self.overlay,
-                HWND_TOPMOST,
-                x,
-                y,
-                rect.right,
-                rect.bottom,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-        }
+        paint::panel::show(self.overlay, false, copy);
     }
 
     pub fn hide_overlay(&self) {
@@ -891,6 +1033,7 @@ impl Ui {
             ShowWindow(self.overlay, SW_HIDE);
         }
         self.draft("");
+        paint::panel::reset();
     }
 
     pub fn tray(&self, operation: u32, tip: &str, badge: Option<bool>) -> bool {
@@ -961,7 +1104,13 @@ impl Ui {
     pub fn menu(&self, lang: usize, active: bool, paused: bool, stream: bool) -> i32 {
         unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, SHOW as usize, w!("Открыть студию"));
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                OPEN_COMPACT as usize,
+                w!("Открыть диктовку"),
+            );
+            AppendMenuW(menu, MF_STRING, OPEN_STUDIO as usize, w!("Открыть студию"));
             if active {
                 if stream {
                     let title = if paused {

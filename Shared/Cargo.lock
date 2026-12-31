@@ -72,10 +72,11 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "dicktator-core"
-version = "0.5.0-preview.1"
+version = "0.5.0-preview.2"
 dependencies = [
  "fxtranslate",
  "hound",
+ "libc",
  "ruzstd",
  "serde",
  "serde_json",

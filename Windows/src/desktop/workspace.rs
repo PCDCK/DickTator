@@ -1,7 +1,8 @@
 //! Per-tab state is independent. One stream group may use capture devices,
 //! while translation and import can each run concurrently without opening one.
 use super::{
-    audio::{self, Device, Source},
+    audio::{Device, Source},
+    discovery::Discovery,
     files,
     layout::{self, *},
     loopback, paint,
@@ -56,29 +57,51 @@ impl Rendered {
 
 pub struct Workspace {
     pub page: i32,
-    jobs: [Project; 4],
+    compact: bool,
+    studio_page: i32,
+    jobs: Vec<Project>,
+    discovery: Discovery,
     mics: Vec<Device>,
     apps: Vec<loopback::Application>,
     choices: [Vec<Choice>; 3],
     rendered: Rendered,
     copied_at: Option<Instant>,
     hidden_for_lock: bool,
+    pending_display: bool,
 }
 
 impl Workspace {
     pub fn new(ui: &Ui) -> Self {
         let mut s = Self {
-            page: RECORD,
-            jobs: [Mode::Record, Mode::Live, Mode::File, Mode::Text].map(Project::new),
+            page: DICTATION,
+            compact: true,
+            studio_page: RECORD,
+            jobs: Vec::new(),
+            discovery: Discovery::default(),
             mics: vec![],
             apps: vec![],
             choices: Default::default(),
             rendered: Rendered::default(),
             copied_at: None,
             hidden_for_lock: false,
+            pending_display: false,
         };
-        s.refresh(ui);
+        // Dictation needs no process list, audio sessions or translation models.
+        s.render(ui, true);
         s
+    }
+
+    // Ordinary dictation never needs project preferences or a known-folder
+    // lookup. Initialise the four independent jobs at the first Studio entry.
+    fn prepare(&mut self, page: i32) {
+        if self.jobs.is_empty() {
+            self.jobs = [Mode::Record, Mode::Live, Mode::File, Mode::Text]
+                .map(Project::new)
+                .into();
+        }
+        if page == RECORD && self.jobs[0].folder.is_none() {
+            self.jobs[0].folder = files::music();
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -98,8 +121,41 @@ impl Workspace {
                     || j.translating_gaps()
             })
     }
+    // Capture and recognition have their own clocks. Only the UI consumes
+    // snapshots. Keep captions, media setup and playback responsive when
+    // a window is hidden, but skip redundant work during a long recording.
+    pub fn refresh_interval(&self, presented: bool) -> u32 {
+        if !self.timer_needed() {
+            return 0;
+        }
+        let interactive = self.jobs.iter().enumerate().any(|(index, j)| {
+            j.player.is_some()
+                || j.search.pending.is_some()
+                || j.media.probing()
+                || j.translating_gaps()
+                || j.save.is_some()
+                || (presented && index == self.index() && j.reviewable() && j.waveform.is_none())
+                || j.stopping
+                || (j.running
+                    && (j.floating
+                        || (presented && index == self.index())
+                        || j.mode.streams() && !j.capturing()))
+        });
+        if interactive || presented && self.copied_at.is_some() {
+            100
+        } else {
+            400
+        }
+    }
+    pub fn restore(&mut self, ui: &Ui) {
+        if self.pending_display && ui.presented() {
+            self.render(ui, true);
+        }
+        self.discover(ui, false);
+    }
+
     pub fn streaming(&self) -> bool {
-        self.jobs[..2].iter().any(|p| p.running)
+        self.jobs.iter().take(2).any(|p| p.running)
     }
     pub fn translating_selection(&self) -> bool {
         self.jobs
@@ -107,7 +163,7 @@ impl Workspace {
             .is_some_and(Project::translating_gaps)
     }
     pub fn can_pause(&self) -> bool {
-        self.jobs[..2].iter().any(Project::capturing)
+        self.jobs.iter().take(2).any(Project::capturing)
     }
     fn active(&self) -> Option<usize> {
         self.jobs.iter().position(|p| p.running)
@@ -193,6 +249,12 @@ impl Workspace {
         }
         self.read_editor(ui);
         self.hidden_for_lock = true;
+        self.discovery = Discovery::default();
+        self.apps.clear();
+        self.mics.clear();
+        for list in &mut self.choices {
+            list.clear();
+        }
         for job in &mut self.jobs {
             job.suspend();
         }
@@ -220,11 +282,32 @@ impl Workspace {
         true
     }
 
+    pub fn show_compact(&mut self, ui: &Ui) {
+        self.switch(DICTATION, true, ui);
+    }
+
+    pub fn show_studio(&mut self, ui: &Ui) {
+        let target = self
+            .active()
+            .map_or(self.studio_page, |i| RECORD + i as i32);
+        self.select(target, ui);
+    }
+
     pub fn select(&mut self, page: i32, ui: &Ui) {
+        self.switch(page, false, ui);
+    }
+
+    fn switch(&mut self, page: i32, compact: bool, ui: &Ui) {
         if !(RECORD..=DICTATION).contains(&page) {
             return;
         }
+        if !compact && !ui.prepare_studio(page) {
+            return;
+        }
         self.read_editor(ui);
+        if page != DICTATION {
+            self.prepare(page);
+        }
         if self.page != page {
             ui.title(ORIGINAL, "");
             ui.title(TRANS, "");
@@ -233,15 +316,16 @@ impl Workspace {
             }
         }
         self.page = page;
+        self.compact = compact;
+        if !compact && page != DICTATION {
+            self.studio_page = page;
+        }
         if !self.rendered.text.is_empty() {
             ui.title(RESULT, "");
             self.rendered.text.clear();
         }
-        if matches!(page, RECORD | LIVE) && !self.jobs[self.index()].running {
-            self.refresh(ui);
-        } else {
-            self.render(ui, true);
-        }
+        self.render(ui, true);
+        self.discover(ui, false);
         let field = match page {
             TEXT => TYPED,
             DICTATION => super::ui::TEST,
@@ -252,10 +336,44 @@ impl Workspace {
         }
     }
 
-    fn refresh(&mut self, ui: &Ui) {
-        self.mics = audio::devices().unwrap_or_default();
-        self.apps = loopback::applications().unwrap_or_default();
-        self.render(ui, true);
+    pub fn discover(&mut self, ui: &Ui, refresh: bool) {
+        if self.hidden_for_lock || !matches!(self.page, RECORD | LIVE | DICTATION) {
+            return;
+        }
+        let apps = self.page != DICTATION;
+        if !apps || !self.jobs[self.index()].running {
+            self.discovery.start(ui.main, apps, refresh);
+        }
+    }
+
+    pub fn devices_ready(&mut self, ui: &mut Ui, selected: &str) {
+        // Don't replace a list while the user is choosing from it. A close-up
+        // notification retries after the selection has been committed.
+        if self.hidden_for_lock
+            || [super::ui::MIC, INPUT, FIRST_APP, SECOND_APP]
+                .into_iter()
+                .any(|id| unsafe {
+                    SendDlgItemMessageW(ui.main, id, CB_GETDROPPEDSTATE, 0, 0) != 0
+                })
+        {
+            return;
+        }
+        let Some(snapshot) = self.discovery.take(ui.main) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(devices) = snapshot.mics {
+            changed |= devices != self.mics;
+            self.mics = devices;
+            ui.set_devices(self.mics.clone(), selected, false);
+        }
+        if let Some(apps) = snapshot.apps {
+            changed |= apps != self.apps;
+            self.apps = apps;
+        }
+        if changed && matches!(self.page, RECORD | LIVE) && !self.jobs[self.index()].running {
+            self.populate(ui);
+        }
     }
 
     fn populate(&mut self, ui: &Ui) {
@@ -327,6 +445,10 @@ impl Workspace {
     }
 
     pub fn file(&mut self, file: PathBuf, ui: &Ui) -> bool {
+        if !ui.prepare_studio(FILE) {
+            return false;
+        }
+        self.prepare(FILE);
         let job = &mut self.jobs[(FILE - RECORD) as usize];
         let accepted = job.select_file(file);
         self.select(FILE, ui);
@@ -580,12 +702,13 @@ impl Workspace {
                 }
             }
             REFRESH => {
-                self.refresh(ui);
+                self.discover(ui, true);
                 return;
             }
             ADD => {
                 job.three = true;
-                self.refresh(ui);
+                self.render(ui, true);
+                self.discover(ui, true);
                 return;
             }
             INPUT..=SECOND_APP if notification == CBN_SELCHANGE => {
@@ -665,7 +788,12 @@ impl Workspace {
                 job.clear();
                 ui.title(TYPED, "");
             }
+            TYPED | QUERY if matches!(notification, EN_SETFOCUS | EN_KILLFOCUS) => {
+                ui.repaint();
+                return;
+            }
             TYPED if notification == EN_CHANGE && self.page == TEXT => {
+                ui.enable(CLEAR_TYPED, !ui.read_prefix(TYPED, 1).is_empty());
                 let changed =
                     job.automatic_language && job.detect_language(&ui.read_prefix(TYPED, 4096));
                 if !changed && !job.state.done && job.notice.text.is_empty() {
@@ -734,17 +862,27 @@ impl Workspace {
             }
         }
         if changed || repaint {
-            self.render(ui, changed);
+            if ui.presented() {
+                self.render(ui, changed || self.pending_display);
+            } else if !self.hidden_for_lock {
+                self.overlay(ui);
+                self.pending_display = true;
+            }
         }
     }
 
     fn overlay(&mut self, ui: &Ui) {
-        let stream = self.jobs[..2].iter().find(|j| j.running);
+        let stream = self.jobs.iter().take(2).find(|j| j.running);
         if stream.is_none() {
             super::CAPTURE_STOP.replace(None);
         }
         let caption = stream.filter(|j| j.floating && j.capturing()).map(|j| {
-            let (a, b) = j.captions();
+            let (a, b, waiting) = j.captions();
+            paint::panel::signal(
+                ui.caption,
+                if waiting { Some(&j.signal.wave) } else { None },
+                j.mode == Mode::Record && !j.state.paused,
+            );
             (a, b, j.state.paused)
         });
         if caption != self.rendered.caption {
@@ -772,6 +910,7 @@ impl Workspace {
         if self.hidden_for_lock {
             return;
         }
+        self.pending_display = false;
         self.overlay(ui);
         let active = self.active().map_or(0, |i| RECORD + i as i32);
         if self.page == DICTATION {
@@ -782,6 +921,7 @@ impl Workspace {
                     ui.main,
                     Screen {
                         page: DICTATION,
+                        compact: self.compact,
                         ..Default::default()
                     },
                     false,
@@ -802,6 +942,11 @@ impl Workspace {
         }
         let job = &self.jobs[self.index()];
         if full {
+            if (job.reviewable() || job.paged() || job.search.expanded || job.editor.is_some())
+                && !ui.prepare_review()
+            {
+                return;
+            }
             paint::update_waveform(
                 ui.main,
                 job.waveform.as_ref(),
@@ -856,7 +1001,9 @@ impl Workspace {
         }
         cache.playhead(ui, job);
         let screen = job.screen(self.page);
-        layout::apply(ui.main, screen, false);
+        if layout::get().screen != screen {
+            layout::apply(ui.main, screen, false);
+        }
         let signal = paint::Signal {
             active,
             confirmed: job.notice.success && job.playback_error.is_empty(),
@@ -868,20 +1015,11 @@ impl Workspace {
 
 fn controls(ui: &Ui, job: &Project) {
     let mode = job.mode;
-    let (title, detail) = match mode {
-        Mode::Record => (
-            "Запись",
-            "Для каждого источника создаётся отдельная дорожка WAV.",
-        ),
-        Mode::Live => (
-            "Субтитры",
-            "Речь видна сразу. Аудио на диск не записывается.",
-        ),
-        Mode::File => (
-            "Файлы",
-            "Открой медиафайл, субтитры или сохранённый проект.",
-        ),
-        Mode::Text => ("Перевод", "Русский и английский в обе стороны, без сети."),
+    let title = match mode {
+        Mode::Record => "Запись",
+        Mode::Live => "Субтитры",
+        Mode::File => "Файлы",
+        Mode::Text => "Перевод",
     };
     ui.title(TITLE, title);
     if mode == Mode::File
@@ -893,7 +1031,7 @@ fn controls(ui: &Ui, job: &Project) {
             &format!("{name}  ·  {}", timestamp(job.state.duration_ms)),
         );
     } else {
-        ui.title(SUBTITLE, detail);
+        ui.title(SUBTITLE, "");
     }
     let idle = !job.busy();
     if mode.streams() {
@@ -991,10 +1129,7 @@ fn controls(ui: &Ui, job: &Project) {
                 "Язык речи"
             },
         );
-        ui.title(
-            CHOOSE,
-            file.unwrap_or("Перетащи файл или нажми, чтобы выбрать"),
-        );
+        ui.title(CHOOSE, file.unwrap_or("Выбрать файл"));
         ui.check(SOURCE_RU, job.languages[0] == 0);
         ui.check(SOURCE_EN, job.languages[0] == 1);
         ui.check(AUTO_LANGUAGE, job.automatic_language);
@@ -1025,19 +1160,13 @@ fn controls(ui: &Ui, job: &Project) {
             PROCESS,
             !job.stopping && job.save.is_none() && (mode == Mode::Text || job.can_import()),
         );
-        for id in [CHOOSE, SOURCE_RU, SOURCE_EN, SWAP, CLEAR_TYPED, TYPED] {
+        ui.enable(CLEAR_TYPED, idle && !ui.read_prefix(TYPED, 1).is_empty());
+        for id in [CHOOSE, SOURCE_RU, SOURCE_EN, SWAP, TYPED] {
             ui.enable(id, idle);
         }
     }
     ui.enable(TRANSLATE, idle);
-    ui.title(
-        TRANSLATE,
-        if mode == Mode::File {
-            "Перевод"
-        } else {
-            "Перевод RU / EN"
-        },
-    );
+    ui.title(TRANSLATE, "Перевод");
     ui.check(TRANSLATE, job.translate);
     ui.title(
         EXPAND,
@@ -1168,7 +1297,7 @@ fn controls(ui: &Ui, job: &Project) {
         } else if mode == Mode::Text {
             "Здесь появится перевод"
         } else if mode == Mode::File {
-            "После обработки можно сохранить текст и субтитры"
+            "Здесь появится текст"
         } else if job.translate {
             "Здесь появятся речь и перевод"
         } else {

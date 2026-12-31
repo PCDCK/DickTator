@@ -123,7 +123,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     heading.view = header
     heading.isEnabled = false
     menu.addItem(heading)
-    action(menu, "Открыть студию", #selector(studio), symbol: "macwindow")
+    action(menu, "Открыть диктовку", #selector(setup), symbol: "mic")
+    action(menu, "Открыть студию", #selector(studio), symbol: "waveform")
     if activity != nil {
       if recording && canPause {
         action(menu, paused ? "Продолжить" : "Пауза", #selector(pause),
@@ -144,7 +145,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       menu, "Клавиша", "keyboard", settings.shortcut.title,
       Shortcut.allCases.map { ($0.rawValue, $0.title) }, settings.shortcut.rawValue,
       #selector(key))
-    let inputs = [("", "Системный")] + Microphone.available().map { ($0.uid, $0.name) }
+    let inputs = [("", "Системный")] + status.inputs.map { ($0.uid, $0.name) }
     let mic = inputs.first { $0.0 == settings.device }?.1 ?? "Недоступен"
     choices(menu, "Микрофон", "mic", mic, inputs, settings.device, #selector(microphone))
     action(
@@ -156,7 +157,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       menu, state == .requiresApproval ? "Разрешить запуск при входе…" : "Запускать при входе",
       #selector(login), checked: state == .enabled, symbol: "power")
     menu.addItem(.separator())
-    action(menu, "Проверить диктовку…", #selector(setup), symbol: "waveform")
     action(menu, "Проверить обновления…", #selector(checkRelease), symbol: "arrow.down.circle")
     menu.items.last?.isEnabled = !status.phase.busy
     action(menu, "О приложении", #selector(about), symbol: "info.circle")

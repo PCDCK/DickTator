@@ -33,7 +33,13 @@ struct StudioLane: Identifiable, Equatable {
   @Published var processes = [OutputProcess]()
   @Published var language: Language
   @Published var translate: Bool
-  @Published var floating: Bool { didSet { stateChanged() } }
+  @Published var floating: Bool {
+    didSet {
+      guard floating != oldValue else { return }
+      schedulePoll()
+      stateChanged()
+    }
+  }
   @Published var output: URL
   @Published var file: URL?
   @Published private(set) var mediaTracks = [StudioMediaTrack]()
@@ -53,7 +59,14 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var translationProgress: String?
   @Published var levels = [Int]()
   @Published var tracks = [StudioTrack]()
-  @Published var running = false
+  @Published var running = false {
+    didSet {
+      if !running, let pendingInputs {
+        self.pendingInputs = nil
+        updateInputs(pendingInputs)
+      }
+    }
+  }
   @Published var stopping = false
   @Published var saving = false
   @Published private(set) var wavProgress: Int?
@@ -146,6 +159,11 @@ struct StudioLane: Identifiable, Equatable {
     }
     return page == .record ? "Готов к записи" : "Готов к работе"
   }
+  var activityLabel: String {
+    guard page == .record else { return page.title + " · " + activity }
+    if running && snapshot.paused && !stopping && !snapshot.finishing { return "Запись на паузе" }
+    return activity
+  }
 
   private var capture: StudioCapture?
   private let makeCapture: () -> StudioCapture
@@ -153,6 +171,9 @@ struct StudioLane: Identifiable, Equatable {
   private var session: StudioSession?
   private var wav: StudioAudioExport?
   private var timer: Timer?
+  private var presented = true
+  private var sourceRefresh: Task<Void, Never>?
+  private var pendingInputs: [Microphone]?
   private var consent: UUID?
   private var copyTimer: Timer?
   private var searchTask: Task<Void, Never>?
@@ -205,15 +226,44 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func refresh() {
-    guard !running && page.streams else { return }
-    mics = Microphone.available()
-    processes = OutputProcess.available()
+    refresh(using: { (Microphone.available(), OutputProcess.available()) })
+  }
+
+  // Keep the current track labels stable during capture. A hot-plug still
+  // updates the picker as soon as capture stops, even without reopening it.
+  func updateInputs(_ devices: [Microphone]) {
+    if running { pendingInputs = devices }
+    else if mics != devices { mics = devices }
+  }
+
+  func refresh(using discover: @escaping @Sendable () -> ([Microphone], [OutputProcess])) {
+    guard page.streams, !running, sourceRefresh == nil else { return }
+    let previous = mics
+    sourceRefresh = Task { [weak self] in
+      let (devices, apps) = await Task.detached(priority: .userInitiated, operation: discover).value
+      guard let self, !Task.isCancelled else { return }
+      self.sourceRefresh = nil
+      guard !self.running else { return }
+      // A hot-plug notification received during discovery takes precedence.
+      if self.mics == previous && previous != devices { self.mics = devices }
+      if self.processes != apps { self.processes = apps }
+    }
+  }
+
+  private func cancelRefresh() {
+    sourceRefresh?.cancel()
+    sourceRefresh = nil
+  }
+
+  func trackIndex(before index: Int) -> Int {
+    lanes.prefix(index).reduce(0) { count, lane in count + (lane.source == nil ? 0 : 1) }
   }
 
   func meter(_ lane: StudioLane) -> StudioSnapshot.Meter? {
-    guard running, !snapshot.paused, let index = lanes.filter({ $0.source != nil })
-      .firstIndex(where: { $0.id == lane.id }), snapshot.meters.indices.contains(index)
-    else { return nil }
+    guard running, !snapshot.paused, let row = lanes.firstIndex(where: { $0.id == lane.id }),
+          lanes[row].source != nil else { return nil }
+    let index = trackIndex(before: row)
+    guard snapshot.meters.indices.contains(index) else { return nil }
     return snapshot.meters[index]
   }
 
@@ -231,12 +281,17 @@ struct StudioLane: Identifiable, Equatable {
   func mix(index: Int, percent: UInt16, muted: Bool) {
     guard page.streams, !saving, lanes.indices.contains(index), lanes[index].source != nil,
           (1...200).contains(percent) else { return }
+    let muteChanged = lanes[index].muted != muted
+    guard muteChanged || lanes[index].percent != percent else { return }
     if running {
-      let track = lanes[..<index].filter { $0.source != nil }.count
+      let track = trackIndex(before: index)
       guard capturing, let session, session.gain(muted ? 0 : percent, track: track) else { return }
     }
-    lanes[index].percent = percent
-    lanes[index].muted = muted
+    var lane = lanes[index]
+    lane.percent = percent
+    lane.muted = muted
+    lanes[index] = lane
+    if running && muteChanged { stateChanged() }
   }
 
   var initialGain: [UInt16] {
@@ -330,7 +385,7 @@ struct StudioLane: Identifiable, Equatable {
     if page.streams {
       let selected = lanes.filter { $0.source != nil }
       sources = selected.compactMap(\.source)
-      try StudioSource.validate(sources)
+      try StudioSource.validateSelection(sources)
       tracks = selected.map {
         StudioTrack(name: $0.title(mics), language: $0.language.rawValue)
       }
@@ -363,24 +418,12 @@ struct StudioLane: Identifiable, Equatable {
     do {
       let (config, sources) = try parameters()
       guard let resources else { throw StudioError("Не удалось найти ресурсы приложения.") }
+      cancelRefresh()
       if sources.contains(where: \.mic) && !PermissionManager.microphone {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
           throw StudioError("Открой доступ к микрофону в системных настройках или отключи его в списке.")
         }
-        let token = UUID()
-        consent = token
-        running = true
-        stateChanged()
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-          DispatchQueue.main.async {
-            guard let self, self.consent == token else { return }
-            self.consent = nil
-            self.running = false
-            self.stateChanged()
-            if granted { self.start() }
-            else { self.error = "Нет доступа к микрофону. Можно выбрать только звук приложения." }
-          }
-        }
+        requestMicrophone(for: sources) { await AVCaptureDevice.requestAccess(for: .audio) }
         return
       }
       preferences.set(language.rawValue, forKey: "studio.\(page.rawValue).language")
@@ -404,12 +447,7 @@ struct StudioLane: Identifiable, Equatable {
           self.finished()
         case .success(let session):
           self.session = session
-          let timer = Timer(timeInterval: self.page.streams ? 0.1 : 0.15, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
-          }
-          timer.tolerance = 0.02
-          self.timer = timer
-          RunLoop.main.add(timer, forMode: .common)
+          self.schedulePoll()
           self.poll()
           self.stateChanged()
         }
@@ -417,6 +455,63 @@ struct StudioLane: Identifiable, Equatable {
     } catch {
       self.error = error.localizedDescription
     }
+  }
+
+  func requestMicrophone(for sources: [StudioSource], authorize: @escaping @MainActor () async -> Bool) {
+    guard page.streams, !running, !saving, editing == nil, !hasSuspendedEdits,
+          sources.contains(where: \.mic) else { return }
+    let token = UUID()
+    consent = token
+    running = true
+    stateChanged()
+    Task { [weak self] in
+      // Reject a stale application before prompting. The capture queue
+      // rechecks the identity after the user answers the system dialog.
+      let issue: String?
+      do {
+        try await Task.detached(priority: .userInitiated) { try StudioSource.validate(sources) }.value
+        guard self?.consent == token else { return }
+        let granted = await authorize()
+        issue = granted ? nil : "Нет доступа к микрофону. Можно выбрать только звук приложения."
+      } catch { issue = error.localizedDescription }
+      guard let self, self.consent == token else { return }
+      self.consent = nil
+      self.running = false
+      self.stateChanged()
+      if let issue { self.error = issue }
+      else { self.start() }
+    }
+  }
+
+  func setPresented(_ visible: Bool) {
+    guard visible != presented else { return }
+    presented = visible
+    schedulePoll()
+    if visible { poll() }
+  }
+
+  // Only throttle UI snapshots. PCM, device watchdogs and the Rust worker run
+  // independently at full speed while the app is in the menu bar.
+  var snapshotInterval: TimeInterval {
+    if !presented && !floating && !stopping { return 0.5 }
+    return page.streams ? 0.1 : 0.15
+  }
+
+  private func schedulePoll() {
+    guard running, !closing, session != nil else { return }
+    let interval = snapshotInterval
+    guard timer?.timeInterval != interval else { return }
+    timer?.invalidate()
+    // A local subtitle/project import often completes before the first
+    // progress update. Check once earlier without raising the steady rate.
+    let opening = isProject || (isSubtitle && !translate)
+    let first = Date(timeIntervalSinceNow: opening ? 0.06 : interval)
+    let timer = Timer(fire: first, interval: interval, repeats: true) {
+      [weak self] _ in Task { @MainActor in self?.poll() }
+    }
+    timer.tolerance = interval * 0.15
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .common)
   }
 
   private func poll() {
@@ -429,15 +524,14 @@ struct StudioLane: Identifiable, Equatable {
       }
       if snapshot != state { snapshot = state }
       if page.streams && !state.paused && !state.done {
-        levels.append(state.meters.map(\.level).max() ?? 0)
-        if levels.count > 80 { levels.removeFirst() }
+        var recent = levels
+        if recent.count >= 80 { recent.removeFirst() }
+        recent.append(state.meters.reduce(0) { max($0, $1.level) })
+        if levels != recent { levels = recent }
       }
       if state.finishing && !stopping { stop() }
       guard state.done else { return }
       if let restored = state.restored { tracks = restored.tracks }
-      if !suppressResults && state.count > 0 {
-        history = try session.cues()
-      }
       error = state.error == "Обработка отменена" ? "" : state.error
       if state.restored?.recovery == true && error.isEmpty {
         message = "Запись восстановлена. Последние фразы могут отсутствовать."
@@ -449,7 +543,7 @@ struct StudioLane: Identifiable, Equatable {
         let quiet = zip(tracks, state.meters).filter { !$0.1.active }.map { $0.0.name }
         message = "Без звука · " + quiet.joined(separator: ", ")
       }
-      finished()
+      finished(readHistory: state.count > 0)
     } catch {
       self.error = "Не удалось получить результат."
       session.stop()
@@ -480,9 +574,10 @@ struct StudioLane: Identifiable, Equatable {
     }
     stopping = true
     capture?.stop()
+    schedulePoll()
     stateChanged()
   }
-  private func finished() {
+  private func finished(readHistory: Bool = false) {
     guard !closing else { return }
     closing = true
     timer?.invalidate()
@@ -490,19 +585,40 @@ struct StudioLane: Identifiable, Equatable {
     capture?.stop { [weak self] in
       guard let self else { return }
       self.capture = nil
-      self.stopping = false
-      self.running = false
-      self.closing = false
-      if self.suppressResults { self.clear() }
-      else {
-        if self.snapshot.restored != nil { self.expand() }
-        self.loadWaveform()
+      guard readHistory, !self.suppressResults, let session = self.session else {
+        self.complete()
+        return
       }
-      self.stateChanged()
+      // Serializing and decoding a long transcript can block several frames.
+      // Hold the job open until completion so lock and quit still suppress it.
+      DispatchQueue.global(qos: .userInitiated).async {
+        let result = Result { try session.cues() }
+        DispatchQueue.main.async {
+          if !self.suppressResults {
+            switch result {
+            case .success(let cues): self.history = cues
+            case .failure: self.error = "Не удалось получить результат."
+            }
+          }
+          self.complete()
+        }
+      }
     }
+  }
+  private func complete() {
+    stopping = false
+    running = false
+    closing = false
+    if suppressResults { clear() }
+    else {
+      if snapshot.restored != nil { expand() }
+      loadWaveform()
+    }
+    stateChanged()
   }
   func suspend() {
     guard !hasSuspendedEdits else { return }
+    cancelRefresh()
     if let session, let editing, !corrections.isEmpty {
       suspendedEdit = SuspendedEdit(
         session: session, file: file, media: mediaTracks, selected: selectedTrack,

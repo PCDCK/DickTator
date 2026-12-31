@@ -1,8 +1,12 @@
-DickTator для Windows x64 · 0.5.0-preview.1
+DickTator для Windows x64 · 0.5.0-preview.2
 
 Распакуй весь ZIP в одну папку и открой DickTator.exe. Оставь рядом папки
 Translations и Licenses. Интернет, установщик и права администратора не нужны.
 Это предварительная сборка без подписи Authenticode.
+
+При запуске откроется диктовка. Удерживай выбранную клавишу, пока говоришь.
+Для записи, субтитров, файлов и перевода нажми «Открыть студию».
+Кнопка «Компактный вид» возвращает к диктовке.
 
 Запись и субтитры
 1. Выбери микрофон или отключи его. Чтобы записать приложение, запусти в нём
@@ -88,16 +92,21 @@ Translations и Licenses. Интернет, установщик и права �
 
 Управление
 Ctrl+1…5 меняет вкладки. Ctrl+Enter запускает или останавливает обработку.
-Закрытие окна сворачивает приложение в трей. Во время записи в меню значка
-есть пауза и остановка. При блокировке и сне захват останавливается.
+Закрой или сверни окно, чтобы убрать его в трей. Нажми значок для возврата.
+Правой кнопкой можно поставить запись на паузу или остановить её.
+При блокировке и сне захват останавливается.
 Правки реплик остаются в памяти. После входа вернись в тот же раздел.
 На шкале можно перемотать звук и нажать имя дорожки для её прослушивания.
-Нажми «Выйти» и дождись закрытия файлов перед извлечением диска.
+Выбери «Завершить DickTator» и дождись закрытия файлов перед извлечением диска.
 
-DickTator for Windows x64 · 0.5.0-preview.1
+DickTator for Windows x64 · 0.5.0-preview.2
 
 Extract the entire ZIP and keep Translations and Licenses beside DickTator.exe.
 This unsigned preview runs locally without an installer or administrator rights.
+
+Dictation opens first. Hold your selected key while speaking.
+Choose Открыть студию for recording, captions, files and translation.
+Choose Компактный вид to return to dictation.
 
 • Запись (Record). Select the microphone or switch it off. Play sound in an
   application, refresh and select its process. Each input has its own RU/EN
@@ -160,8 +169,8 @@ This unsigned preview runs locally without an installer or administrator rights.
   insertion for manual copying. If the target is uncertain, copy the result
   within 30 seconds. Check the editor first to avoid inserting twice.
 • Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
-  Closing the window keeps the app running in the tray. Right-click its icon
-  to pause, stop or quit. Lock and sleep stop capture. Unsaved cue edits
+  Close or minimize to hide the window in the tray. Click its icon to restore.
+  Right-click to pause, stop or quit. Lock and sleep stop capture. Unsaved cue edits
   stay in memory. Reopen the same tab after unlocking to continue.
   Drag on the waveform to seek. Click a track name to hear it alone.
   Wait for pending writes before removing the drive. Disable launch at

@@ -6,7 +6,7 @@ enum DraftLayout {
   static let font = NSFont.systemFont(ofSize: 15)
   static let maxHeight = ceil(NSLayoutManager().defaultLineHeight(for: font)) * 3
 
-  static func height(_ text: String, width: CGFloat) -> CGFloat {
+  static func height(_ text: String, width: CGFloat, font: NSFont = DraftLayout.font) -> CGFloat {
     let bounds = (text as NSString).boundingRect(
       with: NSSize(width: width, height: 500),
       options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
@@ -14,7 +14,11 @@ enum DraftLayout {
   }
 
   static func suffix(_ text: String, width: CGFloat) -> String {
-    guard height(text, width: width) > maxHeight else { return text }
+    suffix(text, width: width, font: font, maxHeight: maxHeight)
+  }
+
+  static func suffix(_ text: String, width: CGFloat, font: NSFont, maxHeight: CGFloat) -> String {
+    guard height(text, width: width, font: font) > maxHeight else { return text }
 
     // Measure logarithmically many suffixes, even if the draft has hundreds of short words.
     let words = text.split(whereSeparator: \.isWhitespace)
@@ -25,7 +29,7 @@ enum DraftLayout {
     while low < high {
       let mid = low + (high - low) / 2
       let candidate = "… " + text[words[mid].startIndex...]
-      if height(candidate, width: width) <= maxHeight {
+      if height(candidate, width: width, font: font) <= maxHeight {
         best = candidate
         high = mid
       } else {
@@ -36,7 +40,7 @@ enum DraftLayout {
 
     // An unusually long last word or URL must still end at the last complete character.
     var tail = String(last.suffix(48))
-    while !tail.isEmpty && height("…" + tail, width: width) > maxHeight {
+    while !tail.isEmpty && height("…" + tail, width: width, font: font) > maxHeight {
       tail = String(tail.suffix(tail.count / 2))
     }
     return "…" + tail
@@ -56,7 +60,6 @@ private final class Meter: ObservableObject {
 private struct OverlayView: View {
   @ObservedObject var meter: Meter
   @Environment(\.colorScheme) private var scheme
-  @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var palette: PulsePalette { PulsePalette(scheme) }
@@ -74,29 +77,56 @@ private struct OverlayView: View {
     }
   }
 
-  var body: some View {
-    let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 10) {
-        indicator.accessibilityHidden(true)
-        Text(
-          meter.phase == .microphoneError ? "Проверь микрофон и доступ к нему" : meter.phase.title
-        )
+  private func manualHeader(compact: Bool) -> some View {
+    HStack(spacing: compact ? 7 : 10) {
+      if !compact { indicator.accessibilityHidden(true) }
+      Text(meter.phase.title)
         .font(.system(size: 13, weight: .semibold))
-        .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
+        .lineLimit(1)
+        .minimumScaleFactor(compact ? 0.88 : 1)
+      Spacer(minLength: 0)
+      Button(action: meter.copy) {
+        if compact {
+          Image(systemName: "doc.on.doc").frame(width: 16, height: 16)
+        } else {
+          Text("Скопировать")
+        }
+      }
+      .buttonStyle(PulseButton(primary: true, compact: true))
+      .accessibilityLabel("Скопировать")
+      .help("Скопировать")
+      Button(action: meter.dismiss) {
+        Image(systemName: "xmark.circle.fill")
+          .font(.system(size: 16)).frame(width: 24, height: 26).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain).foregroundStyle(palette.secondary).accessibilityLabel("Закрыть")
+    }
+  }
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
+    VStack(alignment: .leading, spacing: 10) {
+      Group {
         if meter.manual {
-          Button("Скопировать", action: meter.copy).buttonStyle(
-            PulseButton(primary: true, compact: true))
-          Button(action: meter.dismiss) {
-            Image(systemName: "xmark.circle.fill")
-              .font(.system(size: 16)).frame(width: 22, height: 26).contentShape(Rectangle())
+          ViewThatFits(in: .horizontal) {
+            manualHeader(compact: false)
+            manualHeader(compact: true)
           }
-          .buttonStyle(.plain).foregroundStyle(palette.secondary).accessibilityLabel("Закрыть")
-        } else if !meter.language.isEmpty {
-          Text(meter.language)
-            .font(.system(size: 11, weight: .semibold, design: .rounded))
-            .foregroundStyle(palette.secondary)
+        } else {
+          HStack(spacing: 10) {
+            indicator.accessibilityHidden(true)
+            Text(
+              meter.phase == .microphoneError ? "Проверь микрофон и доступ к нему" : meter.phase.title
+            )
+            .font(.system(size: 13, weight: .semibold))
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if !meter.language.isEmpty {
+              Text(meter.language)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.secondary)
+            }
+          }
         }
       }.frame(height: 26)
       if !meter.text.isEmpty {
@@ -113,12 +143,11 @@ private struct OverlayView: View {
     .font(.system(size: 15)).lineSpacing(2)
     .padding(.horizontal, 17).padding(.vertical, 11)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    .background(palette.surface.opacity(reduceTransparency ? 1 : 0.88), in: shape)
-    .background(.regularMaterial, in: shape)
-    .overlay(
-      shape.strokeBorder(
-        palette.secondary.opacity(contrast == .increased ? 0.8 : 0.25), lineWidth: 1)
-    )
+    .background(palette.field.opacity(reduceTransparency ? 1 : 0.82), in: shape)
+    .studioGlass(23)
+    .overlay {
+      shape.strokeBorder(palette.rim).allowsHitTesting(false)
+    }
     .padding(1)
   }
 }
@@ -129,7 +158,7 @@ final class OverlayController {
   private var animationID = UUID()
   private var lastDraft: String?
 
-  init() {
+  init(liveMaterials: Bool = true) {
     panel = NSPanel(
       contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
@@ -143,7 +172,7 @@ final class OverlayController {
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
     panel.animationBehavior = .none
     panel.isReleasedWhenClosed = false
-    let host = NSHostingView(rootView: OverlayView(meter: meter))
+    let host = NSHostingView(rootView: OverlayView(meter: meter).environment(\.liveMaterials, liveMaterials))
     host.sizingOptions = []
     panel.contentView = host
   }

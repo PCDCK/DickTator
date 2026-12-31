@@ -2,7 +2,7 @@
 use super::{MODEL, Result};
 use crate::{
     Files, Models,
-    weights::{Weights, verified_file},
+    weights::{Bytes, Weights, verified_file},
 };
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, thread};
@@ -44,52 +44,41 @@ impl SpeechModel {
     }
 
     pub(crate) fn load_with_threads(self, threads: usize) -> Result<Arc<Models>> {
-        // Verify the precise bytes that will be decoded, including on a warm
-        // request. Never reopen a user-replaceable path after verification.
-        let (speech, voice);
-        let shared = threads == Self::threads();
-        let current = if shared { SPEECH.current() } else { None };
-        let files = match self {
-            Self::Embedded { asr, vad } => {
-                for (name, data) in [(ASR, asr), (VAD, vad)] {
-                    if pinned(name)? != format!("{:x}", Sha256::digest(data)) {
-                        return Err(MODEL);
+        // Check the caller's own resources even on a cache hit. Only decode
+        // bytes from the retaining check, never a later, unchecked read.
+        let verify = |retain| -> Result<(Bytes, Bytes)> {
+            match &self {
+                Self::Embedded { asr, vad } => {
+                    for (name, data) in [(ASR, *asr), (VAD, *vad)] {
+                        if pinned(name)? != format!("{:x}", Sha256::digest(data)) {
+                            return Err(MODEL);
+                        }
                     }
+                    Ok((Bytes::Borrowed(asr), Bytes::Borrowed(vad)))
                 }
-                Files { asr, vad }
-            }
-            Self::Files(root) => {
-                let read = |name: &str| {
-                    verified_file(
-                        &root.join(name),
-                        pinned(name)?,
-                        current.is_none(),
-                        MODEL,
-                        MODEL,
-                    )
-                };
-                speech = read(ASR)?;
-                voice = read(VAD)?;
-                Files {
-                    asr: &speech,
-                    vad: &voice,
+                Self::Files(root) => {
+                    let read = |name: &str| {
+                        verified_file(&root.join(name), pinned(name)?, retain, MODEL, MODEL)
+                    };
+                    Ok((read(ASR)?, read(VAD)?))
                 }
             }
         };
-        if let Some(ready) = current {
-            return Ok(ready);
-        }
-        let build = || {
-            let mut models = Models::load(files).map_err(|_| MODEL)?;
+        let build = |(asr, vad): (Bytes, Bytes)| {
+            let mut models = Models::load(Files {
+                asr: asr.as_slice(),
+                vad: vad.as_slice(),
+            })
+            .map_err(|_| MODEL)?;
             models.set_threads(threads);
             Ok(models)
         };
-        if shared {
-            SPEECH.get(build)
+        if threads == Self::threads() {
+            SPEECH.get(verify, build)
         } else {
             // Benchmarks may request a different thread count. Never change
             // an executor that another session is already using.
-            build().map(Arc::new)
+            build(verify(true)?).map(Arc::new)
         }
     }
 }

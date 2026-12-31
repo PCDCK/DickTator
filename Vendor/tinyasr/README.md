@@ -4,4 +4,6 @@ This directory contains the Rust sources and C headers used by DickTator. See th
 
 DickTator includes a local Cargo lockfile, a shortened README and a relative path for an optional test fixture in `src/tinypar.rs`. The app builds the library with the `c-api` feature. [The build script](../../Scripts/prepare.sh) verifies both model downloads against pinned SHA-256 checksums.
 
+DickTator also retries empty voiced file segments with the full-context decoder (`src/file.rs`, `src/session.rs`). Its loader packs contiguous 4-bit and 8-bit TZF rows directly into CPU panels (`src/model.rs`, `src/kernels.rs`). The `tzf_packing_matches_scalar_bytes_and_scales` test compares both layouts against the original per-code packing, including partial panels. The model files are unchanged.
+
 TinyASR and its speech recognition model are distributed under the [Apache License 2.0](LICENSE). Training data includes [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) by ESPnet under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). See the dataset card for per-source attribution. Voice activity detection uses [Silero VAD](https://github.com/snakers4/silero-vad) under the [MIT License](../../Resources/Licenses/Silero-MIT.txt).

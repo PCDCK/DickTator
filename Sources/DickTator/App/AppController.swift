@@ -1,6 +1,27 @@
 import AppKit
 import Core
 
+enum LaunchFiles {
+  // Finder uses application(_:open:). A direct invocation can pass paths or
+  // file URLs. Don't interpret process flags and their values as documents.
+  static func parse(_ arguments: [String]) -> [URL] {
+    let paths = arguments.first == "--" ? arguments.dropFirst() : arguments[...]
+    if arguments.first != "--", paths.contains(where: { $0.hasPrefix("-") }) { return [] }
+    var files: [URL] = []
+    for path in paths {
+      guard !path.isEmpty else { return [] }
+      if path.contains("://") {
+        guard let url = URL(string: path), url.isFileURL else { return [] }
+        if let host = url.host, !host.isEmpty, host.lowercased() != "localhost" { return [] }
+        files.append(url)
+      } else {
+        files.append(URL(filePath: path, directoryHint: .notDirectory))
+      }
+    }
+    return files
+  }
+}
+
 @MainActor final class AppController: NSObject, NSApplicationDelegate {
   private let settings = SettingsStore()
   private let status = WelcomeStatus()
@@ -9,20 +30,28 @@ import Core
   private lazy var updates = UpdateController(status: status)
   private lazy var dictation = DictationController(settings)
   private lazy var keys = HotkeyManager(settings)
+  private var inputs: MicrophoneMonitor?
   private var permissionCheck: Timer?
   private var monitoring = false
+  private var startedModel = false
   private var suspended: Bool { studio.suspended }
   private var ready = false
   private var pendingFiles: [URL] = []
 
   func application(_ application: NSApplication, open urls: [URL]) {
-    guard !suspended else { return }
+    guard !suspended, !urls.isEmpty else { return }
     if ready { studio.openFiles(urls) }
     else { pendingFiles.append(contentsOf: urls) }
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
+    dictation.update = { [weak self] phase in
+      self?.status.phase = phase
+      self?.menu.refreshStatus()
+    }
+    prepareDictation()
+    watchInputs()
     configureEditing()
     menu.showSetup = { [weak self] in self?.studio.showDictation() }
     menu.showStudio = { [weak self] in self?.studio.showStudio() }
@@ -31,11 +60,11 @@ import Core
     menu.checkUpdates = { [weak self] in self?.updates.show() }
     studio.changed = { [weak self] in
       guard let self else { return }
-      let active = self.studio.current
-      self.menu.activity = active.map { "\($0.page.title) · \($0.activity)" }
-      self.menu.recording = self.studio.recording != nil
-      self.menu.canPause = self.studio.recording?.capturing == true
-      self.menu.paused = self.studio.recording?.snapshot.paused == true
+      let recording = self.studio.recording
+      self.menu.activity = self.studio.current?.activityLabel
+      self.menu.recording = recording != nil
+      self.menu.canPause = recording?.capturing == true
+      self.menu.paused = recording?.snapshot.paused == true
       self.menu.refreshStatus()
     }
     settings.shortcutChanged = { [weak self] in
@@ -47,19 +76,17 @@ import Core
       self?.settings.configured = true
       self?.studio.hide()
     }
-    dictation.update = { [weak self] phase in
-      self?.status.phase = phase
-      self?.menu.refreshStatus()
-    }
     keys.onAction = { [weak self] action in
       guard let self, !self.suspended, self.studio.recording == nil else { return false }
       self.studio.stopPlayback()
       return self.dictation.handle(action)
     }
-    dictation.load { [weak self] _ in self?.checkPermissions() }
     let reason = NSAppleEventManager.shared().currentAppleEvent?
       .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
     ready = true
+    if pendingFiles.isEmpty {
+      pendingFiles = LaunchFiles.parse(Array(CommandLine.arguments.dropFirst()))
+    }
     if !pendingFiles.isEmpty {
       studio.openFiles(pendingFiles)
       pendingFiles.removeAll()
@@ -86,6 +113,11 @@ import Core
     DistributedNotificationCenter.default().addObserver(
       self, selector: #selector(resume),
       name: StudioInterruption.unlocked, object: nil)
+    studio.presentationChanged = { [weak self] in
+      guard let self else { return }
+      if self.studio.showingDictation { self.applyPermissions() }
+      else { self.scheduleChecks() }
+    }
     scheduleChecks()
   }
 
@@ -104,6 +136,8 @@ import Core
     let application = NSMenu()
     application.addItem(withTitle: "Скрыть окно", action: #selector(NSWindow.performClose(_:)),
                         keyEquivalent: "w")
+    application.addItem(withTitle: "Свернуть в строку меню",
+                        action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
     application.addItem(withTitle: "Завершить DickTator", action: #selector(NSApp.terminate(_:)),
                         keyEquivalent: "q")
     main.addItem(withTitle: "DickTator", action: nil, keyEquivalent: "").submenu = application
@@ -111,9 +145,37 @@ import Core
     NSApp.mainMenu = main
   }
 
+  private func prepareDictation() {
+    guard !suspended else { return }
+    // Studio imports and translation don't need dictation permissions or a
+    // resident dictation model. Keep it hot while the shortcut is permitted.
+    guard status.permissions else {
+      if startedModel {
+        startedModel = false
+        dictation.unload()
+      }
+      if status.phase != .permissions { status.phase = .permissions }
+      return
+    }
+    guard !startedModel else { return }
+    startedModel = true
+    if status.phase != .loading { status.phase = .loading }
+    dictation.load { [weak self] _ in self?.checkPermissions() }
+  }
+  private func watchInputs() {
+    guard inputs == nil, !suspended else { return }
+    inputs = MicrophoneMonitor { [weak self] devices in
+      self?.studio.updateInputs(devices)
+    }
+  }
   private func scheduleChecks() {
+    let configuring = !status.permissions && studio.showingDictation
+    let interval: TimeInterval? = suspended ? nil : (configuring ? 1 : 5)
+    guard permissionCheck?.timeInterval != interval else { return }
     permissionCheck?.invalidate()
-    let timer = Timer(timeInterval: monitoring || !studio.showingDictation ? 5 : 1, repeats: true) {
+    permissionCheck = nil
+    guard let interval else { return }
+    let timer = Timer(fire: Date(timeIntervalSinceNow: interval), interval: interval, repeats: true) {
       [weak self] _ in Task { @MainActor in self?.checkPermissions() }
     }
     timer.tolerance = 0.25
@@ -122,42 +184,56 @@ import Core
   }
   private func checkPermissions() {
     status.refresh()
-    if studio.showingDictation {
-      let inputs = Microphone.available()
-      if status.inputs != inputs { status.inputs = inputs }
-    }
+    applyPermissions()
+  }
+  private func applyPermissions() {
+    prepareDictation()
     menu.refreshStatus()
-    let shouldMonitor = !suspended && PermissionManager.ready && dictation.loaded
+    scheduleChecks()
+    let shouldMonitor = !suspended && status.permissions && dictation.loaded
     guard shouldMonitor != monitoring else { return }
     monitoring = shouldMonitor
-    if monitoring { keys.install() }
-    else {
+    if monitoring {
+      dictation.prepareDisplay()
+      keys.install()
+    } else {
       keys.uninstall()
       dictation.cancel()
     }
-    scheduleChecks()
   }
-  @objc private func focusChanged(_ note: Notification) { dictation.invalidateTarget() }
+  @objc private func focusChanged(_ note: Notification) {
+    dictation.invalidateTarget()
+    // A user can grant permissions from Settings while our window is hidden.
+    if !suspended, !startedModel { checkPermissions() }
+  }
   @objc private func suspend(_ note: Notification) {
     guard let reason = StudioInterruption(note.name) else { return }
+    let wasSuspended = suspended
     studio.suspend(reason)
-    checkPermissions()
+    guard !wasSuspended else { return }
+    inputs = nil
+    monitoring = false
+    keys.uninstall()
     dictation.cancel()
   }
   @objc private func resume(_ note: Notification) {
     guard let reason = StudioInterruption(note.name) else { return }
     studio.resume(reason)
+    guard !suspended else { return }
+    watchInputs()
     checkPermissions()
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     studio.reopen()
     return true
   }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     studio.quit()
   }
   func applicationWillTerminate(_ notification: Notification) {
     permissionCheck?.invalidate()
+    inputs = nil
     keys.uninstall()
     dictation.shutdown()
   }

@@ -50,14 +50,15 @@ final class UpdateTests: XCTestCase {
   }
 
   func testStudioDoesNotOfferDictationOnlyReleases() throws {
-    let studio = "0.5.0-preview.1"
     XCTAssertNotNil(try release("v0.4", current: "0.3"))
-    for tag in ["v0.4", "v0.4.0", "v0.4.99"] {
-      XCTAssertNil(try release(tag, current: studio))
+    for studio in ["0.5.0-preview.1", "0.5.0-preview.2"] {
+      for tag in ["v0.4", "v0.4.0", "v0.4.99"] {
+        XCTAssertNil(try release(tag, current: studio))
+      }
+      XCTAssertNotNil(try release("v0.5", current: studio))
+      XCTAssertNotNil(try release("v0.5.1", current: studio))
+      XCTAssertThrowsError(try release("v0.5.0-preview.2", current: studio, prerelease: true))
     }
-    XCTAssertNotNil(try release("v0.5", current: studio))
-    XCTAssertNotNil(try release("v0.5.1", current: studio))
-    XCTAssertThrowsError(try release("v0.5.0-preview.2", current: studio, prerelease: true))
   }
 
   func testRejectsUnstableAndInvalidReleases() {

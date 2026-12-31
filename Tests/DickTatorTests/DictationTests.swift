@@ -8,6 +8,9 @@ private final class Fixture: DictationAudio, DictationDisplay {
   typealias Event = AudioCaptureService.Event
   var seconds = 100.0
   var modelAvailable = true
+  var deferredLoads = [(Bool) -> Void]()
+  var deferLoad = false
+  var unloads = 0
   var allowed = true
   var sessions = [(UUID, (Event) -> Void)]()
   var stops = [(UUID, Bool)]()
@@ -26,7 +29,11 @@ private final class Fixture: DictationAudio, DictationDisplay {
     c.load { XCTAssertEqual($0, self.modelAvailable) }
     return c
   }
-  func load(completion: @escaping (Bool) -> Void) { completion(modelAvailable) }
+  func load(completion: @escaping (Bool) -> Void) {
+    if deferLoad { deferredLoads.append(completion) }
+    else { completion(modelAvailable) }
+  }
+  func unload() { unloads += 1 }
   func start(_ id: UUID, device: String, language: Language, event: @escaping (Event) -> Void) {
     sessions.append((id, event))
   }
@@ -158,6 +165,49 @@ final class DictationTests: XCTestCase {
     XCTAssertEqual(f.status.last, .ready)
     XCTAssertTrue(f.manualText.isEmpty)
     XCTAssertFalse(f.visible)
+  }
+
+  func testUnloadingCancelsProcessingAndRejectsLateResultsAfterReload() throws {
+    let f = Fixture()
+    let c = f.makeController()
+    defer { c.shutdown() }
+    f.release(c)
+    let stale = try XCTUnwrap(f.sessions.first?.1)
+    c.unload()
+    c.unload()
+    XCTAssertEqual(f.unloads, 1)
+    XCTAssertFalse(c.loaded)
+    XCTAssertFalse(f.visible)
+    XCTAssertFalse(c.handle(.start))
+    c.load { XCTAssertTrue($0) }
+    XCTAssertTrue(c.handle(.start))
+    stale(.final("Пропустить"))
+    XCTAssertTrue(f.manualText.isEmpty)
+    XCTAssertEqual(f.status.last, .listening)
+  }
+
+  func testRevokedInFlightLoadCannotReactivateTheShortcut() throws {
+    let f = Fixture()
+    f.deferLoad = true
+    let c = f.makeController()
+    defer {
+      f.deferredLoads.removeAll()
+      c.shutdown()
+    }
+    let stale = try XCTUnwrap(f.deferredLoads.first)
+    c.unload()
+    var completed = false
+    c.load { completed = $0 }
+    stale(true)
+    XCTAssertFalse(c.loaded)
+    XCTAssertFalse(c.handle(.start))
+    XCTAssertFalse(completed)
+    XCTAssertEqual(f.unloads, 1)
+    let current = try XCTUnwrap(f.deferredLoads.last)
+    current(true)
+    XCTAssertTrue(c.loaded)
+    XCTAssertTrue(completed)
+    XCTAssertTrue(c.handle(.start))
   }
 
   func testExplicitCancellationStillDiscardsProcessingOnSleep() throws {

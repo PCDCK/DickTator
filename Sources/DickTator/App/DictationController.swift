@@ -3,6 +3,7 @@ import Core
 
 protocol DictationAudio: AnyObject {
   func load(completion: @escaping (Bool) -> Void)
+  func unload()
   func start(
     _ id: UUID, device: String, language: Language,
     event: @escaping (AudioCaptureService.Event) -> Void)
@@ -28,7 +29,13 @@ extension OverlayController: DictationDisplay {}
 
 final class DictationController {
   private let settings: SettingsStore
-  private let overlay: DictationDisplay
+  private var display: DictationDisplay?
+  private var overlay: DictationDisplay {
+    if let display { return display }
+    let panel = OverlayController()
+    display = panel
+    return panel
+  }
   private let audio: DictationAudio
   private let permissionsReady: () -> Bool
   private let captureTarget: () -> FocusedTarget?
@@ -39,25 +46,32 @@ final class DictationController {
   private var localSelection: NSRange?
   private var state = DictationState()
   private var timeout: Timer?
+  private var loadToken: UUID?
   private(set) var loaded = false
   var update: (PulseStatus) -> Void = { _ in }
   init(
     _ settings: SettingsStore, audio: DictationAudio = AudioCaptureService(),
-    overlay: DictationDisplay = OverlayController(),
+    overlay: DictationDisplay? = nil,
     permissionsReady: @escaping () -> Bool = { PermissionManager.ready },
     captureTarget: @escaping () -> FocusedTarget? = FocusedTarget.capture,
     now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
   ) {
     self.settings = settings
     self.audio = audio
-    self.overlay = overlay
+    self.display = overlay
     self.permissionsReady = permissionsReady
     self.captureTarget = captureTarget
     self.now = now
   }
+  // Only build the panel when the shortcut is about to be enabled, so the
+  // first key press doesn't have to allocate a window or initialize SwiftUI.
+  func prepareDisplay() { _ = overlay }
   func load(_ completion: @escaping (Bool) -> Void) {
+    let token = UUID()
+    loadToken = token
     audio.load { [weak self] success in
-      guard let self else { return }
+      guard let self, self.loadToken == token else { return }
+      self.loadToken = nil
       self.loaded = success
       if success {
         self.reset()
@@ -67,6 +81,14 @@ final class DictationController {
       }
       completion(success)
     }
+  }
+
+  func unload() {
+    guard loaded || loadToken != nil else { return }
+    loadToken = nil
+    cancel()
+    loaded = false
+    audio.unload()
   }
 
   /// A refused start must not arm cancellation for another session.
@@ -203,11 +225,13 @@ final class DictationController {
     timeout?.invalidate()
     clearTarget()
     state.ready()
-    overlay.hide(immediate: immediate)
+    display?.hide(immediate: immediate)
     update(.ready)
   }
   func shutdown() {
+    loadToken = nil
     cancel()
+    loaded = false
     audio.shutdown()
   }
 }

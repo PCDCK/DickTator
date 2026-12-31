@@ -1,6 +1,8 @@
 //! One set of read-only weights per model. Each caller verifies its own
 //! resources before asking for a shared instance. No file paths, user input,
 //! decoder state or translation results belong here.
+mod bytes;
+pub(crate) use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -22,25 +24,29 @@ pub(crate) fn verified_file(
     retain: bool,
     missing: &'static str,
     corrupt: &'static str,
-) -> Result<Vec<u8>, &'static str> {
-    let mut file = File::open(path).map_err(|_| missing)?;
+) -> Result<Bytes, &'static str> {
+    let file = File::open(path).map_err(|_| missing)?;
     let metadata = file.metadata().map_err(|_| corrupt)?;
     let size = metadata.len();
-    if !metadata.is_file() || !(1..=48 * 1024 * 1024).contains(&size) {
+    if !metadata.is_file() || !(1..=bytes::MAX).contains(&size) {
         return Err(corrupt);
     }
-    let mut data = Vec::new();
     let mut digest = Sha256::new();
-    let mut input = (&mut file).take(size + 1);
-    let length = if retain {
-        data.reserve_exact(size as usize);
-        input.read_to_end(&mut data).map_err(|_| corrupt)?;
-        digest.update(&data);
-        data.len() as u64
+    let data = if retain {
+        let bytes = Bytes::read(file, size, corrupt)?;
+        digest.update(bytes.as_slice());
+        bytes
     } else {
-        std::io::copy(&mut input, &mut digest).map_err(|_| corrupt)?
+        // Batch imports recheck large files. Read in larger blocks only
+        // during this request, keeping the same size bound and digest.
+        let mut input = std::io::BufReader::with_capacity(128 * 1024, file.take(size + 1));
+        let count = std::io::copy(&mut input, &mut digest).map_err(|_| corrupt)?;
+        if count != size {
+            return Err(corrupt);
+        }
+        Bytes::Borrowed(&[])
     };
-    if length != size || format!("{:x}", digest.finalize()) != expected {
+    if format!("{:x}", digest.finalize()) != expected {
         return Err(corrupt);
     }
     Ok(data)
@@ -61,29 +67,33 @@ impl<T: Send + Sync + 'static> Weights<T> {
         }))
     }
 
-    /// Hold a strong reference while checking the files. Even if the idle
-    /// interval elapses during I/O a cold load won't be needed for this call.
-    pub(crate) fn current(&'static self) -> Option<Arc<T>> {
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let value = slot.current.upgrade()?;
-        self.renew(&mut slot, &value);
-        Some(value)
-    }
-
-    pub(crate) fn get(
+    /// Only the caller building a cold model retains the verified input. Concurrent
+    /// requests stream their own checks while it initializes, even if the callers
+    /// use different directories. A failed initialization never poisons the cache.
+    pub(crate) fn get<V>(
         &'static self,
-        build: impl FnOnce() -> Result<T, &'static str>,
+        verify: impl Fn(bool) -> Result<V, &'static str>,
+        build: impl FnOnce(V) -> Result<T, &'static str>,
     ) -> Result<Arc<T>, &'static str> {
-        // Serialize initialization only within one direction. A failed load
-        // leaves the slot empty, and the next attempt can try again.
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let value = if let Some(cached) = slot.current.upgrade() {
-            cached
-        } else {
-            let value = Arc::new(build()?);
-            slot.current = Arc::downgrade(&value);
-            value
+        let mut slot = match self.0.try_lock() {
+            Ok(slot) if slot.current.strong_count() == 0 => slot,
+            attempt => {
+                // Hold any available model through the check, without holding
+                // its lock. Only successful checks renew the idle timer.
+                let current = attempt.ok().and_then(|s| s.current.upgrade());
+                verify(false)?;
+                let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(value) = current.or_else(|| slot.current.upgrade()) {
+                    self.renew(&mut slot, &value);
+                    return Ok(value);
+                }
+                // A competing load failed or expired. Recheck and retain the
+                // exact bytes we decode instead of trusting the earlier read.
+                slot
+            }
         };
+        let value = Arc::new(build(verify(true)?)?);
+        slot.current = Arc::downgrade(&value);
         self.renew(&mut slot, &value);
         Ok(value)
     }
@@ -131,35 +141,52 @@ mod tests {
     #[test]
     fn warm_and_cold_reads_check_the_same_contents() {
         let path = std::env::temp_dir().join(format!("dicktator-weights-{}", std::process::id()));
-        let sample = vec![123; 200_003];
+        let sample = vec![123; 1_048_579];
         let hash = format!("{:x}", Sha256::digest(&sample));
         let read = |keep| verified_file(&path, &hash, keep, "missing", "changed");
         std::fs::write(&path, &sample).unwrap();
-        assert_eq!(read(true).unwrap(), sample);
-        assert!(read(false).unwrap().is_empty());
-        let mut changed = sample;
+        let snapshot = read(true).unwrap();
+        assert_eq!(snapshot.as_slice(), sample);
+        assert!(read(false).unwrap().as_slice().is_empty());
+        let mut changed = sample.clone();
         changed[100_000] ^= 1;
         std::fs::write(&path, &changed).unwrap();
-        assert_eq!(read(false), Err("changed"));
-        assert_eq!(read(true), Err("changed"));
+        assert_eq!(snapshot.as_slice(), sample);
+        assert_eq!(read(false).err(), Some("changed"));
+        assert_eq!(read(true).err(), Some("changed"));
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(read(false), Err("missing"));
+        assert_eq!(read(false).err(), Some("missing"));
     }
 
     #[test]
-    fn failed_load_can_retry_and_concurrent_workers_share_one_model() {
+    fn failed_load_can_retry_and_concurrent_workers_retain_only_one_input() {
         static CACHE: Weights<u32> = Weights::new();
+        let checked = AtomicUsize::new(0);
+        let retained = AtomicUsize::new(0);
         let count = AtomicUsize::new(0);
-        assert_eq!(CACHE.get(|| Err("missing")).unwrap_err(), "missing");
+        assert_eq!(CACHE.get(|_| Err("missing"), Ok).unwrap_err(), "missing");
+        assert_eq!(
+            CACHE.get(|_| Ok(()), |_| Err("decode")).unwrap_err(),
+            "decode"
+        );
         let results = thread::scope(|s| {
             let workers: Vec<_> = (0..8)
                 .map(|_| {
                     s.spawn(|| {
                         CACHE
-                            .get(|| {
-                                count.fetch_add(1, Ordering::Relaxed);
-                                Ok(42)
-                            })
+                            .get(
+                                |retain| {
+                                    checked.fetch_add(1, Ordering::Relaxed);
+                                    if retain {
+                                        retained.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Ok(retain.then_some(42))
+                                },
+                                |value| {
+                                    count.fetch_add(1, Ordering::Relaxed);
+                                    value.ok_or("input required")
+                                },
+                            )
                             .unwrap()
                     })
                 })
@@ -169,9 +196,45 @@ mod tests {
                 .map(|w| w.join().unwrap())
                 .collect::<Vec<_>>()
         });
+        assert_eq!(checked.load(Ordering::Relaxed), 8);
+        assert_eq!(retained.load(Ordering::Relaxed), 1);
         assert_eq!(count.load(Ordering::Relaxed), 1);
         assert!(results.iter().all(|w| Arc::ptr_eq(w, &results[0])));
         drop(results);
-        assert_eq!(*CACHE.get(|| Err("unnecessary reload")).unwrap(), 42);
+        let deadline = CACHE.0.lock().unwrap().until;
+        assert_eq!(CACHE.get(|_| Err("missing"), Ok).unwrap_err(), "missing");
+        assert_eq!(CACHE.0.lock().unwrap().until, deadline);
+        assert_eq!(
+            *CACHE
+                .get(|_| Ok(()), |_| Err("unnecessary reload"))
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn concurrent_failure_rechecks_before_decoding() {
+        static CACHE: Weights<u32> = Weights::new();
+        // A contender checks while the slot is occupied, but if it ends up
+        // building the model, a later change to the file must be detected too.
+        for retry in [Err("changed"), Ok(17)] {
+            let guard = CACHE.0.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    CACHE.get(
+                        |retain| {
+                            tx.send(retain).unwrap();
+                            if retain { retry.map(Some) } else { Ok(None) }
+                        },
+                        |v| v.ok_or("unverified"),
+                    )
+                });
+                assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                drop(guard);
+                assert_eq!(worker.join().unwrap().map(|value| *value), retry);
+                assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            });
+        }
     }
 }

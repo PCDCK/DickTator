@@ -15,6 +15,7 @@ use windows::{
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
+#[derive(Clone, Eq, PartialEq)]
 pub struct Device {
     pub id: String,
     pub name: String,

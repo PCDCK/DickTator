@@ -110,9 +110,14 @@ impl Window {
         String::from_utf16_lossy(&buffer[..n])
     }
     fn click(&self, id: i32) {
-        let h = self.child(id);
-        wait("an enabled button", || unsafe {
-            IsWindowVisible(h) != 0 && IsWindowEnabled(h) != 0
+        // Opening a project can still be reading cues when the file
+        // window appears. Wait for the actual button, including creation.
+        wait(&format!("enabled button {id}"), || unsafe {
+            let h = GetDlgItem(self.handle, id);
+            !h.is_null()
+                && owner(h) == self.pid
+                && IsWindowVisible(h) != 0
+                && IsWindowEnabled(h) != 0
         });
         self.send(id, BM_CLICK, 0, 0);
     }
@@ -133,7 +138,7 @@ impl Window {
         assert_ne!(ok, 0, "Unresponsive window");
     }
     fn exit(&self, child: &mut Instance) {
-        self.click(QUIT);
+        self.notify(WM_COMMAND, QUIT as u32);
         wait("clean exit", || child.0.try_wait().unwrap().is_some());
         assert!(child.0.wait().unwrap().success());
     }
@@ -162,6 +167,46 @@ fn packaged_ui() {
     assert!(app.is_absolute() && app.file_name().unwrap() == "DickTator.exe");
     let mut child = Instance(Command::new(&app).spawn().unwrap());
     let ui = Window::open(&mut child.0);
+    // Exercise the same commands that a close button, the native minimize
+    // button and the notification icon send. No interaction with Explorer.
+    let shown = |id| unsafe { IsWindowVisible(GetDlgItem(ui.handle, id)) != 0 };
+    wait("compact dictation", || shown(OPEN_STUDIO) && shown(115));
+    assert!(!shown(RECORD) && !shown(INPUT) && !shown(OPEN_COMPACT));
+    assert_eq!(ui.text(OPEN_STUDIO), "Открыть студию");
+    for id in [RESULT, INPUT, TYPED, QUERY, SEEK] {
+        assert!(
+            unsafe { GetDlgItem(ui.handle, id).is_null() },
+            "early Studio control {id}"
+        );
+    }
+    for (message, command) in [(WM_CLOSE, 0), (WM_SYSCOMMAND, SC_MINIMIZE)] {
+        ui.notify(message, command);
+        wait("hidden in notification area", || unsafe {
+            IsWindowVisible(ui.handle) == 0 || IsIconic(ui.handle) != 0
+        });
+        assert!(child.0.try_wait().unwrap().is_none());
+        ui.notify(WM_COMMAND, super::ui::SHOW as u32);
+        wait("same compact window back", || {
+            shown(OPEN_STUDIO) && unsafe { IsIconic(ui.handle) == 0 }
+        });
+    }
+    ui.click(OPEN_STUDIO);
+    wait("Studio", || shown(OPEN_COMPACT) && shown(INPUT));
+    for id in [TYPED, QUERY, SEEK] {
+        assert!(
+            unsafe { GetDlgItem(ui.handle, id).is_null() },
+            "unused tool {id}"
+        );
+    }
+    ui.click(TEXT);
+    wait("translation input", || shown(TYPED));
+    ui.enter_text("Keep this temporary text");
+    ui.click(OPEN_COMPACT);
+    wait("back to dictation", || shown(OPEN_STUDIO) && !shown(TYPED));
+    ui.notify(WM_COMMAND, OPEN_STUDIO as u32);
+    wait("previous workspace restored", || shown(TYPED));
+    assert_eq!(ui.text(TYPED), "Keep this temporary text");
+    println!("Compact launch, close and minimize, notification commands and previous workspace OK");
     for (page, title) in [
         (RECORD, "Запись"),
         (LIVE, "Субтитры"),
@@ -206,7 +251,11 @@ fn packaged_ui() {
 
 fn files(app: &std::path::Path) {
     use std::fs;
-    let root = std::env::temp_dir().join(format!("DickTator тест {}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("DickTator тест {}-{stamp}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let subtitles = root.join("Проверка субтитров.srt");
     let source = "1\r\n00:00:00,100 --> 00:00:00,900\r\nThe weather is nice today.\r\n";
