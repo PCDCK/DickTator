@@ -16,9 +16,13 @@
 
 <p align="center">Version 0.4 · macOS 14+ · Apple silicon (M1 or later)</p>
 
+[Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
+
+GitVerse pulls branches and tags from GitHub every hour. I publish the Mac installer and checksum on [GitHub Releases](https://github.com/elaylama/DickTator/releases/latest). DickTator checks the same page for updates when you ask it to.
+
 ## Windows x64
 
-The [Rust preview for Windows 10 and 11](Windows/README.txt) includes both models, has a Russian interface and runs offline. Updates are manual.
+The [Rust preview for Windows 10 and 11](Windows/README.txt) includes both models, has a Russian interface and runs offline. Updates are manual. [Build the ZIP from source](CONTRIBUTING.md#windows-x64).
 
 1. Extract `DickTator-windows-x64.zip` and run **DickTator.exe**. Wait for **Можно диктовать** (Ready).
 2. Choose **Английский** for English. Click the test field, hold **F8**, wait for **Слушаю** (Listening) and speak. Release F8 to insert the text. **Esc** cancels.
