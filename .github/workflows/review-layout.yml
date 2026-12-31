@@ -1,30 +1,54 @@
-name: Check both languages of the Windows 0.5 preview on Google FLEURS
+name: Verify native windows, startup, memory and idle CPU
 on:
   push:
     branches: ['qa/studio-ui-0.5']
     paths: ['.github/workflows/review-layout.yml', '.github/review-check/**']
 permissions:
   contents: read
+  actions: read
 jobs:
-  measure:
+  review:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 12
+    env:
+      DICKTATOR_UI_LANGUAGE: 'ru'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify the exact portable executable from the fork
+      - name: Check both exact portable archives
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          curl.exe --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --max-time 180 --output dist/DickTator-windows-x64.zip "https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          gh run download 52988149524 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'Preview download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne '67509dd8458693b37a1096cea01c0726a35cc5d0cd6aedec73e216d2b41740a7') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
-      - name: Measure the unmodified EXE on both FLEURS test sets using the file window
+          New-Item -ItemType Directory old | Out-Null
+          $zip = 'old/DickTator-windows-x64.zip'
+          curl.exe --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --max-time 180 --output $zip "https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Published archive download failed' }
+          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Published hash failed' }
+          Expand-Archive $zip -DestinationPath old/preview
+      - name: Draw both themes on native Win32 controls with synthetic project data
         shell: pwsh
         run: |
-          python -u .github/review-check/fleurs_ui.py
-          if ($LASTEXITCODE -ne 0) { throw "Windows speech check failed" }
+          python -u .github/review-check/layout.py
+          if ($LASTEXITCODE -ne 0) { throw 'UI review failed' }
+      - name: Save synthetic client-area snapshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Studio-screens
+          path: shots/*.png
+          if-no-files-found: error
+          retention-days: 12
+      - name: Compare startup, resource use and tray behavior
+        if: always()
+        shell: pwsh
+        run: |
+          python -u .github/review-check/startup.py
+          if ($LASTEXITCODE -ne 0) { throw 'Launch review failed' }
