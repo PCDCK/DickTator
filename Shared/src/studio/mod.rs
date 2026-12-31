@@ -17,6 +17,7 @@ mod suggestions;
 mod waveform;
 
 pub use archive::{Restored, is_project};
+pub use audio::stereo::StereoSpeech;
 pub use audio::{MediaTrack, audio_tracks};
 pub use export::AudioExport;
 pub use models::SpeechModel;

@@ -121,6 +121,60 @@ unsafe extern "C" fn dictation_free(live: *mut Live) {
     }
 }
 
+// AVAudioConverter supplies planar stereo at 16 kHz. Leave the channel
+// decision to the same mixer as Studio instead of discarding channel two.
+#[derive(Default)]
+struct StereoInput {
+    mixer: crate::studio::StereoSpeech,
+    mono: Vec<f32>,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn dictation_stereo_new() -> *mut StereoInput {
+    Box::into_raw(Box::default())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dictation_stereo_push(
+    input: *mut StereoInput,
+    left: *const f32,
+    right: *const f32,
+    count: usize,
+    written: *mut usize,
+) -> *const f32 {
+    // SAFETY: PCMConverter owns the handle, calls on a serial queue and
+    // keeps both planes and the output count alive throughout the call.
+    let Some(written) = (unsafe { written.as_mut() }) else {
+        return ptr::null();
+    };
+    *written = 0;
+    let Some(input) = (unsafe { input.as_mut() }) else {
+        return ptr::null();
+    };
+    input.mono.clear();
+    if count == 0 {
+        input.mixer.push(&[], true, &mut input.mono);
+    } else {
+        if left.is_null() || right.is_null() || count > 4096 {
+            return ptr::null();
+        }
+        let left = unsafe { slice::from_raw_parts(left, count) };
+        let right = unsafe { slice::from_raw_parts(right, count) };
+        let pairs = left.iter().zip(right).map(|(&l, &r)| [l, r]);
+        input.mixer.push_pairs(pairs, false, &mut input.mono);
+    }
+    *written = input.mono.len();
+    input.mono.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dictation_stereo_free(input: *mut StereoInput) {
+    if !input.is_null() {
+        // SAFETY: the owner releases this unique handle exactly once.
+        drop(unsafe { Box::from_raw(input) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +196,29 @@ mod tests {
             assert!(draft.is_null());
             assert!(dictation_finish(ptr::null_mut()).is_null());
             dictation_free(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn planar_speech_mixes_both_inputs_rejects_invalid_buffers_and_drains_once() {
+        let mixer = dictation_stereo_new();
+        let samples = [0.5; 200];
+        let reversed = [-0.5; 200];
+        let mut n = 0;
+        unsafe {
+            let left = samples.as_ptr();
+            let right = reversed.as_ptr();
+            assert!(dictation_stereo_push(mixer, left, ptr::null(), 1, &mut n).is_null());
+            assert!(dictation_stereo_push(mixer, left, right, 4097, &mut n).is_null());
+            let mixed = dictation_stereo_push(mixer, left, right, 200, &mut n);
+            assert_eq!(n, 160);
+            assert_eq!(slice::from_raw_parts(mixed, n), &[0.5; 160]);
+            let end = dictation_stereo_push(mixer, ptr::null(), ptr::null(), 0, &mut n);
+            assert_eq!(n, 40);
+            assert_eq!(slice::from_raw_parts(end, n), &[0.5; 40]);
+            dictation_stereo_push(mixer, ptr::null(), ptr::null(), 0, &mut n);
+            assert_eq!(n, 0);
+            dictation_stereo_free(mixer);
         }
     }
 }
