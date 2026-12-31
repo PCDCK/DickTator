@@ -1,0 +1,47 @@
+name: Sync DickTator from GitHub
+
+on:
+  push:
+    branches: [sync/gitverse]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    if: gitverse.repository == 'elay/DickTator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Set up GitVerse access
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - name: Mirror public branches and tags without rewriting history
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          git fetch --no-tags https://github.com/elaylama/DickTator.git \
+            'refs/heads/*:refs/upstream/heads/*' \
+            'refs/tags/*:refs/upstream/tags/*'
+          git rev-parse --verify 'refs/upstream/heads/main^{commit}'
+          git push --dry-run --atomic origin \
+            'refs/upstream/heads/*:refs/heads/*' \
+            'refs/upstream/tags/*:refs/tags/*'
+
+          # Compare the fetched snapshot. Preserve refs unique to GitVerse.
+          report=$(mktemp -d)
+          git for-each-ref --format='%(objectname) %(refname:strip=2)' refs/upstream | sort > "$report/expected"
+          git ls-remote --refs --heads --tags origin | sed 's@[[:space:]]refs/@ @' | sort > "$report/actual"
+          comm -23 "$report/expected" "$report/actual" > "$report/missing"
+          if test -s "$report/missing"; then
+            echo "GitVerse is missing the following GitHub refs"
+            cat "$report/missing"
+            exit 1
+          fi
