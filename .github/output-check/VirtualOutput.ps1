@@ -29,7 +29,12 @@ foreach ($file in 'StreamToSpeaker.cat','StreamToSpeaker.sys') {
     if ($cert.Status -ne 'Valid' -or $cert.SignerCertificate.Subject -notlike 'CN=Microsoft Windows Hardware Compatibility Publisher,*') {
         throw "Invalid driver signature on $file ($($cert.Status))"
     }
-    & $tool.FullName verify /kp $file
+    # The WHQL .sys is dual-signed. Index 1 is Microsoft's production signature.
+    if ($file -eq 'StreamToSpeaker.sys') {
+        & $tool.FullName verify /kp /ds 1 /v $file
+    } else {
+        & $tool.FullName verify /kp /v $file
+    }
     if ($LASTEXITCODE -ne 0) { throw "Kernel signature failed on $file" }
 }
 foreach ($file in 'StreamToSpeaker.inf','StreamToSpeaker.sys') {
