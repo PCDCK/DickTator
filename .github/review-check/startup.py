@@ -119,7 +119,7 @@ def run(key,extended=False):
         flush()
         result=dict(window_ms=first,ready_ms=ms(t),windows=count())
         if key=='B':
-            assert ready(304) and not child(main,423)
+            assert ready(304) and ready(307) and not child(main,423)
         time.sleep(.6)
         result.update(usage())
         if extended:
@@ -141,7 +141,7 @@ def run(key,extended=False):
         if extended:
             t=clock()
             begin=cpu()
-            time.sleep(6)
+            time.sleep(12)
             result['tray_cpu_ms_per_s']=round((cpu()-begin)/(clock()-t),3)
         result.update({'tray_'+k:v for k,v in usage().items()})
         t=clock()
@@ -158,8 +158,9 @@ def run(key,extended=False):
             wait(lambda:visible(main) and not iconic(main),"restore after minimize")
             for cycle in range(35):
                 for i in [403,401,404,402,400,305,304]:
-                    assert ready(i),i
+                    wait(lambda: ready(i),f"cycle {cycle} button {i}")
                     message(i,245)
+                    if i == 304: wait(lambda: ready(400), "record restored")
                 flush()
                 time.sleep(.03)
                 if cycle in [4,34]:

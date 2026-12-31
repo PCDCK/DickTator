@@ -22,10 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52988149524 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52993439409 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Preview download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '67509dd8458693b37a1096cea01c0726a35cc5d0cd6aedec73e216d2b41740a7') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne 'cdf1e59fac5c5dad4d4ccacc5f6b68e0519703d45704626cff0e4fc1e8d664a6') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
           New-Item -ItemType Directory old | Out-Null
           $zip = 'old/DickTator-windows-x64.zip'
@@ -38,6 +38,9 @@ jobs:
         run: |
           python -u .github/review-check/layout.py
           if ($LASTEXITCODE -ne 0) { throw 'UI review failed' }
+          $env:DICKTATOR_UI_LANGUAGE = 'en'
+          python -u .github/review-check/layout.py
+          if ($LASTEXITCODE -ne 0) { throw 'English review failed' }
       - name: Save synthetic client-area snapshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

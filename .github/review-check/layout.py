@@ -69,10 +69,12 @@ def choose(i,index):
     assert message(i,0x14e,index)==index
     message(0,0x111,i|(1<<16),control(i))
 
-test=Path(os.environ['RUNNER_TEMP'])/'Подготовка подкаста'
+en=os.getenv("DICKTATOR_UI_LANGUAGE")=="en"
+prefix="en-" if en else ""
+test=Path(os.environ['RUNNER_TEMP'])/(prefix+'Подготовка подкаста')
 test.mkdir(exist_ok=False)
 project=test/'session.dicktator'
-tracks=[dict(name="Микрофон",language="ru"),dict(name="Player",language="en")]
+tracks=[dict(name="Microphone" if en else "Микрофон",language="auto"),dict(name="Player",language="auto")]
 cues=[]
 for track,start,end,original,translated in [
     (0,2000,7100,"Проверим оба микрофона.","Let's check both microphones."),
@@ -80,8 +82,8 @@ for track,start,end,original,translated in [
     (0,20800,26100,"Сначала запишем вступление.","Let's record the introduction first."),
     (1,30000,35400,"I'll send you the script.","Я пришлю тебе сценарий."),
 ]:
-    cues.append(dict(track=track,start=start,end=end,original=original,translated=translated))
-text=json.dumps(dict(version=1,audio=True,duration_ms=37000,tracks=tracks,cues=cues),ensure_ascii=False)
+    cues.append(dict(track=track,language=("ru","en")[track],start=start,end=end,original=original,translated=translated))
+text=json.dumps(dict(version=2,audio=True,duration_ms=37000,tracks=tracks,cues=cues),ensure_ascii=False)
 project.write_text(text,encoding='utf8')
 # Deterministic test envelopes. No microphone, other windows or playback.
 rng=random.Random(507)
@@ -148,7 +150,7 @@ def snapshot(label):
         rows.extend(b'\0');rows.extend(rgb)
     result=b'\x89PNG\r\n\x1a\n'+png(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+png(b'IDAT',zlib.compress(rows,9))+png(b'IEND',b'')
     assert len(result)>9000
-    Path('shots',label+'.png').write_bytes(result)
+    Path('shots',prefix+label+'.png').write_bytes(result)
     print(label,width,height,len(result),len(set(data)))
     return data
 try:
@@ -158,8 +160,9 @@ try:
     app=subprocess.Popen([str(exe),str(project)])
     main=wait(find,'app')
     wait(lambda:ready(442) and ready(529) and "сценарий" in read(455),"waveforms")
-    Path("shots").mkdir()
+    Path("shots").mkdir(exist_ok=True)
     source=read(455)
+    assert "RU" in source and "EN" in source
     before=snapshot("initial")
     def scrub(percent):
         box=W.RECT()
@@ -236,7 +239,7 @@ try:
                 pixels=current.count(bytes.fromhex("34211e" if not mode else "ffffff"))
                 print(color,'surface coverage',pixels)
                 assert pixels>8000
-                assert read(535)=="К фразе" and ready(535)
+                assert read(535)==("Locate" if en else "К фразе") and ready(535)
                 click(535)
                 wait(lambda:message(455,0xb0)&65535>40,"jump to third cue")
                 clicked=message(455,0xb0)
@@ -248,9 +251,13 @@ try:
                 for page in [400,401,403,404,402]:
                     click(page)
                     time.sleep(.65)
+                    if page in (400,401):
+                        assert ready(483) and read(483)==("Auto" if en else "Авто")
+                        click(483)
+                        wait(lambda:message(483,0xf0)==1,"Auto on source")
                     snapshot(f"view-{page}-{color}")
                     if page==404:
-                        assert "памяти" in read(119) and "WAV" in read(120)
+                        assert ("memory" if en else "памяти") in read(119) and "WAV" in read(120)
                         assert sizing(main,None,0,0,872+fw,636+fh,6)
                         time.sleep(.32)
                         snapshot("dictation-narrow-"+color)
@@ -259,6 +266,14 @@ try:
                 click(305)
                 wait(lambda:ready(304) and not ready(400),"compact mode")
                 time.sleep(.30)
+                assert read(308)==("Speech" if en else "Речь")
+                assert read(307)==("Auto" if en else "Авто")
+                for choice in (303,302,307):
+                    click(choice)
+                    wait(lambda:message(choice,0xf0)==1,"speech choice")
+                    assert sum(message(i,0xf0) for i in (302,303,307))==1
+                    assert read(308)==("Speech" if en else "Речь")
+                time.sleep(.25)
                 snapshot("compact-"+color)
                 click(304)
                 wait(lambda:ready(442) and read(455)==source,"project after navigation")
