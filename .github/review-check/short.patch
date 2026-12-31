@@ -100,7 +100,7 @@ index ddac5be..13b3c49 100644
      fn badge_uses_only_the_latest_phrase() {
          let both = "Какой сегодня день? Hello, how are you?";
 diff --git a/Shared/src/language/stream.rs b/Shared/src/language/stream.rs
-index 8faed32..88923a5 100644
+index 8faed32..6810cc6 100644
 --- a/Shared/src/language/stream.rs
 +++ b/Shared/src/language/stream.rs
 @@ -3,6 +3,9 @@ use crate::{LANGUAGES, Models, studio::MODEL};
@@ -184,7 +184,7 @@ index 8faed32..88923a5 100644
              self.phase = Phase::Ended;
          }
          Ok(())
-@@ -242,16 +272,47 @@ impl<'a> StreamingDetector<'a> {
+@@ -242,16 +272,63 @@ impl<'a> StreamingDetector<'a> {
          ready && self.pending[n - FRAME..].iter().map(|x| x * x).sum::<f32>() < FRAME as f32 * 1e-5
      }
  
@@ -199,6 +199,22 @@ index 8faed32..88923a5 100644
 +        let grouped = self.pair(&self.lid.restrict(&raw, &LANGUAGES));
 +        (direct.language == grouped.language && grouped.strong(0.35, 0.95))
 +            .then_some(direct.language)
++    }
++
++    // A long trailing silence can let an onset vote or the pause itself
++    // commit two opening replies as one. Use the same evidence as finish()
++    // immediately before a decision, without polling on every quiet frame.
++    fn split_opening(&mut self, emit: &mut Emit<'_>) -> Result<Option<&'static str>> {
++        if self.active.is_none()
++            && self.silent >= FRAME
++            && let Some((split, first, second)) = self.final_pair()
++        {
++            self.send(split, first, emit)?;
++            self.active = Some(first);
++            self.rapid = Rapid::First;
++            return Ok(Some(second));
++        }
++        Ok(None)
 +    }
 +
      fn advance(&mut self, emit: &mut Emit<'_>) -> Result<()> {
@@ -233,7 +249,7 @@ index 8faed32..88923a5 100644
                  // Avoid creating a throwaway decoder for leading silence.
                  // Once started, stream silence in the same steps as speech.
                  let lead = if self.start_sample == 0 {
-@@ -260,13 +321,25 @@ impl<'a> StreamingDetector<'a> {
+@@ -260,14 +337,31 @@ impl<'a> StreamingDetector<'a> {
                      STEP
                  };
                  if n >= PAD + lead {
@@ -243,6 +259,7 @@ index 8faed32..88923a5 100644
                  }
              }
              _ if pause || early => {
++                let short = self.split_opening(emit)?.or(short);
 +                self.rapid = match (short, self.active, self.rapid) {
 +                    (None, _, _) => Rapid::Off,
 +                    (Some(_), None, _) => Rapid::First,
@@ -254,13 +271,20 @@ index 8faed32..88923a5 100644
 +                    self.active = Some(language);
 +                }
                  let keep = (self.quiet / (2 * FRAME) * FRAME).min(PAD);
-                 if early {
+-                if early {
 -                    // digital_boundary already checked this window.
+-                    self.send(n.saturating_sub(keep), self.current(), emit)?;
++                if early || short.is_some() {
 +                    // The detected boundary already established its language.
-                     self.send(n.saturating_sub(keep), self.current(), emit)?;
++                    self.send(
++                        self.pending.len().saturating_sub(keep),
++                        self.current(),
++                        emit,
++                    )?;
                  } else {
                      self.resolve(keep, emit)?;
-@@ -278,8 +351,14 @@ impl<'a> StreamingDetector<'a> {
+                 }
+@@ -278,20 +372,32 @@ impl<'a> StreamingDetector<'a> {
                  }
              }
              Phase::Onset(start) => {
@@ -275,8 +299,10 @@ index 8faed32..88923a5 100644
 +                } else if ONSET_PROBES.contains(&frames) {
                      let score = self.score(&self.pending[start..]);
                      if score.accept_onset(frames, self.active, self.changing) {
-                         self.active = Some(score.language);
-@@ -288,10 +367,16 @@ impl<'a> StreamingDetector<'a> {
+-                        self.active = Some(score.language);
++                        self.active = Some(self.split_opening(emit)?.unwrap_or(score.language));
+                     } else if frames < MAX_ONSET {
+                         self.changing = self.active.is_some_and(|lang| score.language != lang)
                              && score.strong(0.20, 0.80);
                          return Ok(());
                      }
@@ -285,18 +311,18 @@ index 8faed32..88923a5 100644
 -                    self.phase = Phase::Speech;
 +                } else {
 +                    return Ok(());
-+                }
+                 }
 +                self.changing = false;
 +                self.previous_short = false;
-+                self.send(n, self.current(), emit)?;
++                self.send(self.pending.len(), self.current(), emit)?;
 +                if prior != self.active || !matches!(self.rapid, Rapid::Follow) {
 +                    self.rapid = Rapid::Off;
-                 }
++                }
 +                self.phase = Phase::Speech;
              }
              Phase::Speech => self.monitor(emit)?,
              Phase::Ended => unreachable!(),
-@@ -353,6 +438,11 @@ impl<'a> StreamingDetector<'a> {
+@@ -353,6 +459,11 @@ impl<'a> StreamingDetector<'a> {
          let end = self.pending.len().saturating_sub(self.quiet);
          match self.phase {
              Phase::Onset(start) if end >= start + MIN_EVIDENCE => {
@@ -308,7 +334,7 @@ index 8faed32..88923a5 100644
                  let duration = end - start;
                  let score = self.score(&self.pending[start..end]);
                  if score.enough(duration / FRAME)
-@@ -364,6 +454,8 @@ impl<'a> StreamingDetector<'a> {
+@@ -364,6 +475,8 @@ impl<'a> StreamingDetector<'a> {
                          && score.strong(0.20, 0.985))
                  {
                      self.active = Some(score.language);
@@ -317,7 +343,7 @@ index 8faed32..88923a5 100644
                  }
              }
              Phase::Speech if end >= 24 * FRAME => {
-@@ -392,7 +484,10 @@ impl<'a> StreamingDetector<'a> {
+@@ -392,7 +505,10 @@ impl<'a> StreamingDetector<'a> {
  
      fn score(&self, audio: &[f32]) -> Score {
          let raw = self.models.language_probabilities(&self.lid, audio);
@@ -329,7 +355,7 @@ index 8faed32..88923a5 100644
          let [a, b] = self.indices.map(|i| probabilities[i]);
          let probability = a.max(b);
          Score {
-@@ -536,6 +631,44 @@ mod tests {
+@@ -536,6 +652,44 @@ mod tests {
          }
      }
  
@@ -376,7 +402,7 @@ index 8faed32..88923a5 100644
          let previous = Score {
 diff --git a/Shared/src/language/stream/replies.rs b/Shared/src/language/stream/replies.rs
 new file mode 100644
-index 0000000..71cd9e7
+index 0000000..cfeb256
 --- /dev/null
 +++ b/Shared/src/language/stream/replies.rs
 @@ -0,0 +1,499 @@
@@ -483,9 +509,9 @@ index 0000000..71cd9e7
 +        Some(self.pair(&self.models.language_probabilities(&self.lid, &window)))
 +    }
 +
-+    // On stop we no longer have to wait for a third voice. The first
-+    // word might still be buffered, or its language may already have been
-+    // emitted by a normal onset probe. Only check the opening two turns.
++    // Check only the opening two turns, at stop or before committing a
++    // buffer that ends in silence. A normal onset probe may already have
++    // emitted the first word when we stop.
 +    pub(super) fn final_pair(&self) -> Option<(usize, &'static str, &'static str)> {
 +        let n = self.pending.len();
 +        let end = n.saturating_sub(self.quiet);
@@ -527,7 +553,7 @@ index 0000000..71cd9e7
 +        self.word_vote(start, end, true, SHORT_CONTEXT / 2)
 +    }
 +
-+    // Both words need independent evidence. On stop, a distinct pause
++    // Both words need independent evidence. At a final boundary, a pause
 +    // below −70 dBFS lets us use the same gate as a digitally isolated
 +    // word. A less distinct dip needs two strong votes, as in live audio.
 +    fn opening_pair(
@@ -1529,6 +1555,35 @@ index e676d49..0cc8597 100644
              if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                  heard_until(w, t);
              }
+diff --git a/Vendor/tinyasr/src/kernels.rs b/Vendor/tinyasr/src/kernels.rs
+index d6d0e0c..b1f2582 100644
+--- a/Vendor/tinyasr/src/kernels.rs
++++ b/Vendor/tinyasr/src/kernels.rs
+@@ -1874,20 +1874,21 @@ impl Quant {
+         #[allow(unsafe_code)]
+         if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
+             let pairs = p1 - p0;
+-            let o0 = (2 * p0 - r0) * stride - c0;
+             assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
+             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
+                 let j0 = jp * 8;
++                // DickTator: a column shard can start at row zero and a nonzero c0.
++                let o0 = (2 * p0 - r0) * stride + (j0 - c0);
+                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
+                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
+                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
+                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
+-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
++                assert!(o0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
+                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
+                 // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
+                 unsafe {
+-                    let op = out[o0 + j0..].as_mut_ptr();
++                    let op = out[o0..].as_mut_ptr();
+                     let bp = bias[j0..].as_ptr();
+                     for pp in 0..pairs {
+                         let qa = act.q.as_ptr().add(pp * 2 * k);
 diff --git a/Vendor/tinyasr/src/model.rs b/Vendor/tinyasr/src/model.rs
 index 984b800..103e615 100644
 --- a/Vendor/tinyasr/src/model.rs
@@ -1643,10 +1698,10 @@ index 984b800..103e615 100644
          let m = self.m;
          let win = self.window();
 diff --git a/Vendor/tinyasr/src/session.rs b/Vendor/tinyasr/src/session.rs
-index 9606f57..4572eba 100644
+index 9606f57..a0bdd07 100644
 --- a/Vendor/tinyasr/src/session.rs
 +++ b/Vendor/tinyasr/src/session.rs
-@@ -45,6 +45,14 @@ pub(crate) const CAP: i64 = 20 * SR;
+@@ -45,6 +45,50 @@ pub(crate) const CAP: i64 = 20 * SR;
  /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
  pub(crate) const TAIL: usize = 12800;
  
@@ -1658,10 +1713,46 @@ index 9606f57..4572eba 100644
 +    tokens: Vec<Token>,
 +}
 +
++// DickTator: a muted input need never reach end_sentence or freeze.
++// Keep every sample the longest end-of-turn probe can still request.
++// compress() also keeps the first 20 frames until the first voiced one.
++const EOU_WINDOW: i64 = 30 * SR;
++const QUIET_HEAD: usize = 20;
++#[derive(Default)]
++struct QuietLead(Vec<f32>);
++
++impl QuietLead {
++    fn trim(&mut self, aud: &mut Vec<f32>, vf: &mut Vec<bool>, aud0: &mut i64, open0: i64) {
++        // Move the window in 8 s steps, not once per 40 ms frame.
++        let drop = aud.len() as i64 - EOU_WINDOW;
++        if drop < 8 * SR {
++            return;
++        }
++        if self.0.is_empty() {
++            // The first shift can still include CTX from the previous turn.
++            let Ok(start) = usize::try_from(open0 - *aud0) else { return };
++            let Some(head) = aud.get(start..start + QUIET_HEAD * FR as usize) else { return };
++            self.0.extend_from_slice(head);
++        }
++        aud.drain(..drop as usize);
++        vf.drain(..(drop / FR) as usize);
++        *aud0 += drop;
++    }
++
++    fn restore(&self, x: &mut [f32], map: &mut [i64], open0: i64) {
++        if !self.0.is_empty() {
++            x[..self.0.len()].copy_from_slice(&self.0);
++            for (i, f) in map[..QUIET_HEAD].iter_mut().enumerate() {
++                *f = open0 / FR + i as i64;
++            }
++        }
++    }
++}
++
  pub struct Session<'m> {
      m: &'m Models,
      opt: Options,
-@@ -53,6 +61,8 @@ pub struct Session<'m> {
+@@ -53,11 +97,14 @@ pub struct Session<'m> {
      lang: usize, // its place among the model's languages
      stream: crate::model::Stream<'m>,
      stoks: Vec<Token>,
@@ -1670,7 +1761,13 @@ index 9606f57..4572eba 100644
      pending: Vec<f32>, // input not making a whole frame yet
      aud: Vec<f32>,     // kept audio, whole frames
      vf: Vec<bool>,     // their voiced flags
-@@ -105,6 +115,8 @@ impl<'m> Session<'m> {
+     last_end: f64,     // end of the last committed word (s)
+     aud0: i64,         // sample of aud[0]
++    quiet_lead: QuietLead,
+     pos: i64,          // samples received (whole frames)
+     open0: i64,
+     open: Vec<W>,
+@@ -105,11 +152,14 @@ impl<'m> Session<'m> {
              lang,
              stream: m.asr.stream(lang),
              stoks: Vec::new(),
@@ -1679,7 +1776,13 @@ index 9606f57..4572eba 100644
              pending: Vec::new(),
              aud: Vec::new(),
              vf: Vec::new(),
-@@ -147,6 +159,7 @@ impl<'m> Session<'m> {
+             last_end: 0.0,
+             aud0: 0,
++            quiet_lead: QuietLead::default(),
+             pos: 0,
+             open0: 0,
+             open: Vec::new(),
+@@ -147,6 +197,7 @@ impl<'m> Session<'m> {
      /// Bias full-context re-decodes toward rare / OOV words automatically extracted from prioritized raw text sources
      /// `(text, weight)`. Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear.
      pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
@@ -1687,7 +1790,7 @@ index 9606f57..4572eba 100644
          if sources.is_empty() || sources.iter().all(|(s, w)| s.trim().is_empty() || *w <= 0.0) {
              self.ctx_graph = None;
              return;
-@@ -156,6 +169,7 @@ impl<'m> Session<'m> {
+@@ -156,6 +207,7 @@ impl<'m> Session<'m> {
  
      /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
      pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
@@ -1695,7 +1798,7 @@ index 9606f57..4572eba 100644
          if phrases.is_empty() {
              self.ctx_graph = None;
              return;
-@@ -203,11 +217,12 @@ impl<'m> Session<'m> {
+@@ -203,11 +255,12 @@ impl<'m> Session<'m> {
              self.frame(&rest);
          }
          self.finished = true;
@@ -1711,7 +1814,41 @@ index 9606f57..4572eba 100644
          self.commit(true);
          self.stoks.clear();
          self.display();
-@@ -364,7 +379,14 @@ impl<'m> Session<'m> {
+@@ -239,7 +292,11 @@ impl<'m> Session<'m> {
+         // the given texts (capitals) on the words; Khmer words cut into timed syllables, Chinese into characters
+         let mut ws: Vec<W> = ws.iter().zip(texts).map(|(w, text)| W { w: text, ..w.clone() }).collect();
+         ws = units(ws, self.m.asr.langs[self.lang].units);
+-        let sp = spans(&ws, from, |f| usize::try_from(f - f0).ok().and_then(|i| self.vf.get(i).copied()));
++        let sp = spans(&ws, from, |f| {
++            // The removed part of an open turn was entirely unvoiced.
++            if (self.open0 / FR..f0).contains(&f) { return Some(false); }
++            usize::try_from(f - f0).ok().and_then(|i| self.vf.get(i).copied())
++        });
+         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
+     }
+ 
+@@ -265,6 +322,7 @@ impl<'m> Session<'m> {
+ 
+     /// Keep only the audio a re-decode can still need (open region + left context).
+     fn trim(&mut self) {
++        self.quiet_lead.0.clear();
+         let keep = (self.open0 - CTX).max(0);
+         let k = ((keep - self.aud0) / FR).max(0) as usize;
+         let k = k.min(self.aud.len() / FR as usize);
+@@ -352,10 +410,11 @@ impl<'m> Session<'m> {
+         if b * FR - self.open0 < SR / 5 {
+             return;
+         }
+-        let (x, map) = {
++        let (mut x, mut map) = {
+             let (fr, v) = self.frames(a, b);
+             compress(fr, v, a)
+         };
++        self.quiet_lead.restore(&mut x, &mut map, self.open0);
+         self.dec_len = map.len() as i64 * FR;
+         if map.is_empty() {
+             return;
+@@ -364,7 +423,14 @@ impl<'m> Session<'m> {
          // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
          // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
          let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
@@ -1727,7 +1864,7 @@ index 9606f57..4572eba 100644
          let secs = match (t0, self.now()) {
              (Some(a), Some(b)) => b - a,
              _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
-@@ -379,8 +401,11 @@ impl<'m> Session<'m> {
+@@ -379,8 +445,11 @@ impl<'m> Session<'m> {
          let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
          self.gap = mult * secs * SR as f64;
          // output frames are 40 ms = one input frame: back to the original timeline
@@ -1741,7 +1878,7 @@ index 9606f57..4572eba 100644
          let prev = core::mem::take(&mut self.open);
          // the left context's own words are dropped
          let o0 = self.open0 as f64 / SR as f64 - 0.02;
-@@ -398,6 +423,12 @@ impl<'m> Session<'m> {
+@@ -398,6 +467,12 @@ impl<'m> Session<'m> {
              keep.extend(open);
              open = keep;
          }
@@ -1754,7 +1891,7 @@ index 9606f57..4572eba 100644
          if wrote {
              self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
          }
-@@ -477,8 +508,10 @@ impl<'m> Session<'m> {
+@@ -477,8 +552,10 @@ impl<'m> Session<'m> {
          let o0 = self.open0 as f64 / SR as f64;
          let after = self.open.last().map_or(o0, |w| w.te + 0.04);
          let lim = p0 as f64 / SR as f64 + 0.5;
@@ -1767,9 +1904,12 @@ index 9606f57..4572eba 100644
          self.spoke = false;
          self.unfinished = false;
          self.turn0 = self.pos;
-@@ -507,9 +540,19 @@ impl<'m> Session<'m> {
+@@ -505,11 +582,21 @@ impl<'m> Session<'m> {
+         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
+             return;
          }
-         let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
+-        let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
++        let eou_win = if self.opt.low_cpu { 10 * SR } else { EOU_WINDOW };
          let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
 -        let mut turn = self.audio(from, self.pos).to_vec();
 -        turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
@@ -1790,7 +1930,7 @@ index 9606f57..4572eba 100644
          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
          if let Some(last) = self.open.last_mut() {
              last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
-@@ -518,6 +561,8 @@ impl<'m> Session<'m> {
+@@ -518,6 +605,8 @@ impl<'m> Session<'m> {
  
      /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
      fn frame(&mut self, fr: &[f32]) {
@@ -1799,7 +1939,12 @@ index 9606f57..4572eba 100644
          let mut f = vec![0.0; FR as usize];
          f[..fr.len()].copy_from_slice(fr);
          self.aud.extend_from_slice(&f);
-@@ -562,6 +607,7 @@ impl<'m> Session<'m> {
+@@ -558,10 +647,11 @@ impl<'m> Session<'m> {
+             let q = self.quiet + 1;
+             self.quiet = q; // end_sentence reads where the pause began
+             let head = self.m.asr.has_head();
+-            let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
++            let eou_win = if self.opt.low_cpu { 10 * SR } else { EOU_WINDOW };
              if head && !self.opt.low_cpu && q == 6 {
                  let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
                  if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
@@ -1807,7 +1952,7 @@ index 9606f57..4572eba 100644
                      self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                      if p > 0.5 {
                          self.eou = true;
-@@ -585,6 +631,7 @@ impl<'m> Session<'m> {
+@@ -585,6 +675,7 @@ impl<'m> Session<'m> {
                              };
                              self.gap += 3.0 * secs * SR as f64;
                          }
@@ -1815,7 +1960,21 @@ index 9606f57..4572eba 100644
                          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                          end = p > 0.5;
                          self.unfinished = !end;
-@@ -622,6 +669,33 @@ impl<'m> Session<'m> {
+@@ -602,7 +693,13 @@ impl<'m> Session<'m> {
+         self.quiet = if voiced { 0 } else { self.quiet + 1 };
+         self.vf.push(voiced);
+         if voiced {
++            // Once speech starts, compress() keeps only its last second of lead.
++            self.quiet_lead.0.clear();
+             self.full_dirty = true;
++        } else if !self.spoke && self.ctx_len == 0 && self.open.is_empty()
++            && self.quiet * FR >= self.pos - self.open0
++        {
++            self.quiet_lead.trim(&mut self.aud, &mut self.vf, &mut self.aud0, self.open0);
+         }
+         if self.stoks.len() > self.ntok {
+             self.full_dirty = true; // the stream heard something even if the VAD did not say so
+@@ -622,6 +719,33 @@ impl<'m> Session<'m> {
      }
  }
  
@@ -1849,7 +2008,16 @@ index 9606f57..4572eba 100644
  /// What a full pass sees of frames starting at frame `a`: silence before the first speech cut to 1 s, pauses over
  /// 1.6 s to 0.8 + 0.8 s (Silero can mark speech ~0.5 s late; ~2 s of leading silence made the model write nothing for a
  /// whole sentence), and 0.8 s of silence after. Returns the audio and the original frame of each kept frame.
-@@ -672,6 +746,26 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
+@@ -644,7 +768,7 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
+         let lead = first.is_none_or(|f| i < f);
+         for k in i..j {
+             let ok = if lead { j - k <= 25 } else { j - i <= 40 || k - i < 20 || j - k <= 20 };
+-            if ok || (j == n && k - i < 20) {
++            if ok || (j == n && k - i < QUIET_HEAD) {
+                 keep.push(k);
+             }
+         }
+@@ -672,6 +796,26 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
      best
  }
  
@@ -1876,10 +2044,44 @@ index 9606f57..4572eba 100644
  /// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
  /// style has no mark at the end of a message (and no "...").
  pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
-@@ -690,6 +784,61 @@ mod tests {
+@@ -690,6 +834,95 @@ mod tests {
      use super::*;
      use crate::model::LangInfo;
  
++    #[test]
++    fn idle_audio_keeps_exact_compression_and_absolute_frames_before_and_after_speech() {
++        let frame = FR as usize;
++        let mut head = QuietLead::default();
++        let mut aud = Vec::new();
++        let mut flags = Vec::new();
++        // Include a finished phrase in left context, then two window shifts.
++        let mut origin = 10 * SR;
++        let open = origin + CTX;
++        let mut full = Vec::new();
++        for i in 0..1251 {
++            let chunk = [i as f32 / 2048.; FR as usize];
++            aud.extend_from_slice(&chunk);
++            flags.push(i < 100);
++            if i >= 100 {
++                full.extend_from_slice(&chunk);
++                head.trim(&mut aud, &mut flags, &mut origin, open);
++            }
++            assert_eq!(origin + aud.len() as i64, 10 * SR + (i + 1) * FR);
++            assert_eq!(flags.len() * frame, aud.len());
++            assert!(aud.len() < (EOU_WINDOW + 8 * SR) as usize);
++        }
++        assert_eq!(origin, 26 * SR);
++        assert_eq!(&aud[aud.len() - EOU_WINDOW as usize..], &full[full.len() - EOU_WINDOW as usize..]);
++        let mut original_flags = vec![false; full.len() / frame];
++        let (mut x, mut map) = compress(&aud, &flags, origin / FR);
++        head.restore(&mut x, &mut map, open);
++        assert_eq!((x, map), compress(&full, &original_flags, open / FR));
++        // The first voiced frame makes the old head irrelevant.
++        *original_flags.last_mut().unwrap() = true;
++        *flags.last_mut().unwrap() = true;
++        assert_eq!(compress(&aud, &flags, origin / FR), compress(&full, &original_flags, open / FR));
++    }
++
 +    #[test]
 +    fn short_recovery_requires_continuous_voice_and_a_bounded_window() {
 +        let check = |frames: usize, voice: &[bool]| {
