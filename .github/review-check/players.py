@@ -385,6 +385,10 @@ try:
     counts=[measure(project.parent/f"track-0{i+1}.wav",freq[i],freq[1-i]) for i in range(2)]
     assert counts[0]==counts[1]
     print("Isolated two simultaneous process signals in both channels of both WAV files")
+    # Match only the known SAPI test tokens. Never print untrusted audio content.
+    script = [s.split() for s in (
+        'hello how are you the weather is nice today this is a test of local voice recognition',
+        'please send me a message i will travel to london by train tomorrow thank you for your help')]
     for lane in range(2):
         for c in state['cues']:
             if c['track'] != lane:
@@ -395,7 +399,8 @@ try:
             print("Cue", lane, c["language"], c["start"], c["end"],
                   "words", len(words), "latin", sum("a"<=x<="z" for x in text),
                   "cyrillic", sum("а"<=x<="я" for x in text), "ru_ref", len(set(words).intersection(refs[lane])),
-                  "sapi_words", [x for x in ["hello","weather","recognition","london","train","message"] if x in text])
+                  "sapi", [script[lane].index(x) if x in script[lane] else -1
+                           for x in (w.strip('".,!?') for w in words)])
     for i in range(2):
         track=state["tracks"][i]
         assert track["name"].endswith(" · "+str(players[i].pid)) and track["language"]=="auto",track
