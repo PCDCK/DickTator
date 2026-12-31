@@ -31,11 +31,13 @@ foreach ($file in 'StreamToSpeaker.cat','StreamToSpeaker.sys') {
     }
     # The WHQL .sys is dual-signed. Index 1 is Microsoft's production signature.
     if ($file -eq 'StreamToSpeaker.sys') {
-        & $tool.FullName verify /kp /ds 1 /v $file
+        # SignTool does not accept /ds with /kp. Verify the embedded production
+        # signature by index and both files under kernel policy using the WHQL catalog below.
+        & $tool.FullName verify /pa /ds 1 /v $file
     } else {
         & $tool.FullName verify /kp /v $file
     }
-    if ($LASTEXITCODE -ne 0) { throw "Kernel signature failed on $file" }
+    if ($LASTEXITCODE -ne 0) { throw "Microsoft signature failed on $file" }
 }
 foreach ($file in 'StreamToSpeaker.inf','StreamToSpeaker.sys') {
     & $tool.FullName verify /kp /c StreamToSpeaker.cat $file
