@@ -402,6 +402,16 @@ impl Workspace {
                     job.show_page(page);
                 }
             }
+            LOCATE if job.search.expanded && job.reviewable() => {
+                let row = job.locate();
+                self.render(ui, true);
+                if let Some(row) = row {
+                    ui.reveal(&self.jobs[i].result, row);
+                } else {
+                    ui.title(MATCHES, "Нет фраз");
+                }
+                return;
+            }
             EDIT => {
                 let selected = ui.selected_phrase(&job.result);
                 if job.enter_editor(selected) {
@@ -747,10 +757,15 @@ impl Workspace {
         }
     }
 
-    pub fn restyle(&mut self, ui: &Ui) {
+    pub fn restyle(&mut self, ui: &mut Ui) {
         self.read_editor(ui);
+        let view = (!self.rendered.text.is_empty()).then(|| ui.transcript_view());
+        ui.style();
         self.rendered.text.clear();
         self.render(ui, true);
+        if let Some(view) = view {
+            ui.restore_transcript_view(view);
+        }
     }
 
     fn render(&mut self, ui: &Ui, full: bool) {
@@ -1053,6 +1068,7 @@ fn controls(ui: &Ui, job: &Project) {
             ),
         );
         ui.enable(RESET_QUERY, !job.search.query.is_empty());
+        ui.enable(LOCATE, job.search.count(job.state.count) > 0);
         ui.enable(EDIT, idle && job.search.count(job.state.count) > 0);
     }
     if job.reviewable() {

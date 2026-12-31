@@ -164,6 +164,37 @@ fn matching_indices(cues: &[Cue], query: &str) -> Vec<usize> {
         .collect()
 }
 
+// A user-triggered jump returns a row in the current search results. There
+// is no text cloning or per-playback-tick scan. Cues can overlap, start at
+// the same time, or be imported out of order.
+fn nearest_row(
+    cues: &[Cue],
+    at: u64,
+    solo: Option<usize>,
+    matches: Option<&[usize]>,
+) -> Option<usize> {
+    let count = matches.map_or(cues.len(), <[usize]>::len);
+    (0..count)
+        .filter_map(|row| {
+            let cue = cues.get(matches.map_or(row, |indices| indices[row]))?;
+            if solo.is_some_and(|track| track != cue.track) {
+                return None;
+            }
+            // Prefer a voice still speaking over one that just ended. During
+            // a gap, break equal distances in favour of the upcoming cue.
+            let rank = if at < cue.start {
+                (1, cue.start - at, false, 0)
+            } else if at < cue.end {
+                (0, at - cue.start, false, 0)
+            } else {
+                (1, at - cue.end, true, at - cue.start)
+            };
+            Some((rank, row))
+        })
+        .min()
+        .map(|(_, row)| row)
+}
+
 fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
     if query.trim().is_empty() {
         return cues.to_vec();
@@ -585,6 +616,15 @@ impl Studio {
     pub fn cue_indices(&self, query: &str) -> Vec<usize> {
         matching_indices(&self.control.lock().cues, query)
     }
+    /// Locate a row relative to the optional search result, before pagination.
+    pub fn nearest_row(
+        &self,
+        at: u64,
+        solo: Option<usize>,
+        matches: Option<&[usize]>,
+    ) -> Option<usize> {
+        nearest_row(&self.control.lock().cues, at, solo, matches)
+    }
     /// Read just the visible rows of a finished transcript.
     pub fn cues_at(&self, indices: impl IntoIterator<Item = usize>) -> Vec<Cue> {
         let state = self.control.lock();
@@ -623,6 +663,37 @@ impl Drop for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locate_respects_overlaps_boundaries_silences_tracks_and_filtered_row_numbers() {
+        let cue = |track, start, end| Cue {
+            track,
+            start,
+            end,
+            ..Cue::default()
+        };
+        let cues = [
+            cue(0, 5_000, 12_000),
+            cue(1, 7_000, 8_000),
+            cue(1, 7_000, 8_000),
+            cue(1, 16_000, 17_000),
+            cue(0, 1_000, 2_000),
+        ];
+        let row = |ms, solo, matches: Option<&[usize]>| nearest_row(&cues, ms, solo, matches);
+        assert_eq!(row(0, None, None), Some(4));
+        assert_eq!(row(7_000, None, None), Some(1));
+        assert_eq!(row(7_200, Some(0), None), Some(0));
+        assert_eq!(row(8_000, None, None), Some(0));
+        assert_eq!(row(12_300, None, None), Some(0));
+        assert_eq!(row(14_000, None, None), Some(3));
+        assert_eq!(row(u64::MAX, None, None), Some(3));
+        assert_eq!(row(7_500, Some(1), Some(&[0, 2, 4])), Some(1));
+        assert_eq!(row(16_300, None, Some(&[0, 1, 3])), Some(2));
+        assert_eq!(row(16_300, Some(1), Some(&[0, 4])), None);
+        assert_eq!(row(7_300, None, Some(&[])), None);
+        assert_eq!(row(7_300, None, Some(&[usize::MAX])), None);
+        assert_eq!(nearest_row(&[], 0, None, None), None);
+    }
 
     #[test]
     fn search_keeps_original_timeline_and_accepts_both_languages() {
