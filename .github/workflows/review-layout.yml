@@ -1,57 +1,30 @@
-name: Time local import and translation in the Windows client
+name: Check both languages of the Windows 0.5 preview on Google FLEURS
 on:
   push:
     branches: ['qa/studio-ui-0.5']
     paths: ['.github/workflows/review-layout.yml', '.github/review-check/**']
 permissions:
   contents: read
-  actions: read
 jobs:
-  render:
+  measure:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
     runs-on: windows-2025
-    timeout-minutes: 16
-    env:
-      RUSTUP_TOOLCHAIN: '1.101.0'
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Verify the exact portable executable from the fork
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52969174102 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          New-Item -ItemType Directory dist | Out-Null
+          curl.exe --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --max-time 180 --output dist/DickTator-windows-x64.zip "https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
           if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
-          gh run download 52886593413 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir old
-          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-          $zip = 'old/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f') { throw 'Archive hash failed' }
-          Expand-Archive $zip -DestinationPath old/preview
-      - name: Compare 0.4 and 0.5 on the same two English speech fixtures
-        shell: powershell
+      - name: Measure the unmodified EXE on both FLEURS test sets using the file window
+        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $out = Join-Path $env:RUNNER_TEMP 'two-signals'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          Add-Type -AssemblyName System.Speech
-          $speech = @(
-            'Hello, how are you? The weather is nice today. This is a test of local voice recognition.',
-            'Please send me a message. I will travel to London by train tomorrow. Thank you for your help.'
-          )
-          for ($i=0; $i -lt 2; $i++) {
-            $tts=New-Object System.Speech.Synthesis.SpeechSynthesizer
-            try {
-              $voices = @($tts.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'en' })
-              $tts.SelectVoice($voices[$i % $voices.Count].VoiceInfo.Name)
-              $tts.SetOutputToWaveFile((Join-Path $out "speech-$i.wav"))
-              $tts.Speak($speech[$i])
-              $tts.SetOutputToNull()
-            } finally { $tts.Dispose() }
-          }
-          python -u .github/review-check/layout.py
-          if ($LASTEXITCODE -ne 0) { throw "Windows import measurement failed" }
+          python -u .github/review-check/fleurs_ui.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows speech check failed" }
