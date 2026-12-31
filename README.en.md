@@ -15,17 +15,21 @@
 
 The models ship with the app. Recording, speech recognition and translation run on your computer without a connection, account or subscription. The interface is in Russian. Both apps use a shared Rust engine. The Windows client is written in Rust and the Mac client uses SwiftUI and AppKit for native windows, menus and permissions.
 
-> This guide covers **0.5.0-preview.1**. The [stable 0.4 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.4) provides dictation with a microphone test and manual copy. Choose a Studio preview for recording, captions, file import and translation. On Mac, upgrade from 0.4.0-preview.1 by installing the new DMG manually. Updating to stable 0.4 would take you back to dictation only.
+> This guide covers **0.5.0-preview.1**. The [stable 0.4 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.4) provides dictation with a microphone test and manual copy. The [description of PR #4](https://github.com/elaylama/DickTator/pull/4) links to the Studio preview ZIP and DMG. On Mac, upgrade from 0.4.0-preview.1 by installing the new DMG manually.
 
 ![Recording a microphone and an app with live translation on macOS](Design/Studio-macOS.png)
 
+[Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
+
+GitVerse mirrors branches, tags and [Mac releases](https://gitverse.ru/elay/DickTator/releases) from GitHub every hour. The in-app update check still uses GitHub.
+
 ## Installation
 
-Download the package and matching `.sha256` from the **same release**. Check the digest before opening the app. If it differs, stop and download both files again. The checksum checks file integrity. It cannot establish the publisher's identity.
+Download the package and its checksum from the **same release on the same site**. Check the digest before opening the app. If it differs, stop and download both files again. The checksum checks file integrity. It cannot establish the publisher's identity.
 
 ### Windows x64
 
-Windows 10 or 11. Isolating applications requires [Windows build 20348 or later](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). Run `winver` to check. On earlier builds you can still use the microphone, explicitly select the whole default output device, import media, translate and dictate.
+Windows 10 or 11. [Build the ZIP from source](CONTRIBUTING.md#windows-x64). Isolating applications requires [Windows build 20348 or later](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). Run `winver` to check. On earlier builds you can still use the microphone, explicitly select the whole default output device, import media, translate and dictate.
 
 Run in PowerShell in the download folder
 
@@ -41,8 +45,20 @@ Open the extracted `DickTator.exe`. Keep the `Translations` and `Licenses` folde
 
 Apple silicon and macOS 14 or newer. [Capturing app or system audio](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps) requires macOS 14.2 or newer.
 
+**Stable Mac dictation 0.4** — [GitHub](https://github.com/elaylama/DickTator/releases/tag/v0.4) · [GitVerse DMG](https://gitverse.ru/elay/DickTator/releases/download/v0.4/DickTator.dmg) · [GitVerse SHA-256](https://gitverse.ru/elay/DickTator/releases/download/v0.4/SHA256SUMS.txt).
+
+For Studio 0.5 Preview, use the build linked from [PR #4](https://github.com/elaylama/DickTator/pull/4). Installing stable 0.4 over Studio removes the Studio features.
+
+**Verify a GitHub download**
+
 ```sh
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
+```
+
+**Verify a GitVerse download**
+
+```sh
+cd ~/Downloads && shasum -a 256 -c SHA256SUMS.txt
 ```
 
 1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
@@ -90,7 +106,7 @@ In Finder, open a project with DickTator. In Windows Explorer, choose **Open wit
 | `transcript.*`, `translation.*` | Plain text, SRT and WebVTT for recognized phrases and their translations |
 | `ru.*`, `en.*` | The entire conversation in one language when there are RU and EN tracks and all phrases have translations |
 
-After an interruption, look for `recovery-….dicktator` in the recording folder. Open the most recent complete copy under Files. Audio may extend beyond the last transcript entry. If a track ended early, playback and export pad it with silence to match the longest recovered track. The original WAVs stay unchanged. Some final seconds and unfinished phrases may be missing. Remaining WAV files can also be transcribed individually.
+After an interruption, look for `recovery-….dicktator` in the recording folder. If the drive filled up, copy the entire recording folder to a drive with free space. Open the most recent complete copy under Files. Audio may extend beyond the last transcript entry. If a track ended early, playback and export pad it with silence to match the longest recovered track. The original WAVs stay unchanged. Some final seconds and unfinished phrases may be missing. Remaining WAV files can also be transcribed individually.
 
 ## Media, subtitles and text
 
@@ -126,7 +142,7 @@ Automatic insertion is optional. If you see **Текст готов** (Text read
 - Only **Record** writes audio and a transcript automatically. Dictation and live captions keep audio in memory. Save other results explicitly.
 - Lock and sleep stop capture and playback. Unsaved cue edits stay in memory until unlock. Reopen Studio in the same section to continue. The dictation test field and text translation input are cleared. Save a copy before quitting.
 - OS services can sync recording folders. Pick a local folder for sensitive material. Projects and subtitles can contain app names and conversation text. Clipboard history or sync may keep copied text. On macOS, insertion in some editors temporarily uses the clipboard.
-- On Mac **Проверить обновления…** (Check for updates) contacts GitHub only on request. No audio or text is sent. For stable releases the app can download a verified DMG for manual replacement. Get previews and Windows updates manually from [Releases](https://github.com/elaylama/DickTator/releases).
+- On Mac **Проверить обновления…** (Check for updates) contacts GitHub only on request. No audio or text is sent. For stable releases the app can download a verified DMG for manual replacement. If GitHub is unavailable, check the version number on [GitVerse](https://gitverse.ru/elay/DickTator/releases) before installing an update manually. Install Windows and preview updates manually.
 - Before moving or removing the app, turn off launch at login and quit through the menu. Your projects stay in the chosen folders.
 
 ## Source and licensing

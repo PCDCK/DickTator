@@ -37,6 +37,10 @@ Translations и Licenses. Интернет, установщик и права �
   Оставь WAV рядом для прослушивания. После аварийного закрытия ищи в папке
   записи последний полный recovery-….dicktator. Последние секунды и фразы
   могут отсутствовать. Дорожки WAV можно распознать и по отдельности.
+  Если закончилось место, скопируй всю папку на диск со свободным местом.
+  Открой копию и проверь каждую дорожку до удаления исходных файлов.
+  Звук может быть длиннее расшифровки. При прослушивании и экспорте
+  короткая дорожка дополняется тишиной до конца восстановленной записи.
 • Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
   реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
   дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
@@ -125,6 +129,10 @@ This unsigned preview runs locally without an installer or administrator rights.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
+  If the drive filled up, copy the entire folder to a drive with free
+  space. Check all tracks there before deleting any originals. Recovered
+  audio may extend beyond the transcript. During playback and export
+  shorter tracks are padded with silence to match the longest one.
   Explorer's Open with command restores the running copy from the tray.
   Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Active
