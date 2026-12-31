@@ -175,10 +175,10 @@ def snapshot(label):
     # Dedicated hosted client with just the two selected test programmes.
     # Capture the real dark timer strip and source controls only.
     assert width==990 and height>=636,(width,height)
-    x0=210
-    y0=64
+    x0=216
+    y0=72
     stride=4*width
-    width,height=772,272
+    width,height=760,258
     rows=bytearray()
     for i in range(y0,y0+height):
         rgb=bytearray(width*3)
@@ -226,7 +226,18 @@ def check_spoken_turns():
 
 from bilingual import prepare, verify
 refs = prepare(temp)
+# The hosted VM starts with animations disabled. Test the ordinary animated
+# path as well, using only a temporary setting on this disposable VM.
+spi=func('SystemParametersInfoW',W.BOOL,W.UINT,W.UINT,C.c_void_p,W.UINT)
+def animations():
+    state=W.BOOL()
+    assert spi(0x1042,0,C.byref(state),0)
+    return int(bool(state.value))
+prior=animations()
 try:
+    if not prior:
+        assert spi(0x1043,0,1,0)
+    print("Hosted render path. Animated meters enabled",animations(),"previous",prior)
     for i in range(2):
         assert (temp/f"speech-{i}.wav").stat().st_size>20000
         players.append(subprocess.Popen([sys.executable,__file__,"tone",str(i)]))
@@ -470,6 +481,8 @@ try:
     print("Both monolingual transcript and subtitle exports verified")
     print("Isolated the two speakers and translated their speech in the unmodified Windows ZIP")
 finally:
+    if not prior:
+        assert spi(0x1043,0,0,0) and animations()==prior
     (temp/"done").touch()
     for p in players+[app]:
         if p and p.poll() is None:
