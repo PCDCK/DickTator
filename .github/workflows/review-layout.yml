@@ -22,10 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52953033349 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52954821362 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '40809d64c14784058dade369b9e602b5fc29cf226fd63747af4f44b2c5cf7a66') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne 'c0d9e6316f279c59806b77bad7154bc7c9a4740cbd590230ccc1ca00c33b69c7') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
       - name: Check playhead, selection and sizing inside this app only
         shell: pwsh

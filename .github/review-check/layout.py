@@ -75,26 +75,24 @@ project=test/'session.dicktator'
 tracks=[dict(name="Микрофон",language="ru"),dict(name="Player",language="en")]
 cues=[]
 for track,start,end,original,translated in [
-    (0,900,4200,"Проверим оба микрофона.","Let's check both microphones."),
-    (1,4780,7400,"I can hear you clearly.","Я тебя хорошо слышу."),
-    (0,7920,11800,"Сначала запишем вступление.","Let's record the introduction first."),
-    (1,12880,15540,"I'll send you the script.","Я пришлю тебе сценарий."),
-    (0,16440,18950,"Когда начнём запись?","When do we start recording?"),
-    (1,19400,22720,"Let's start after the break.","Давай начнём после перерыва."),
+    (0,2000,7100,"Проверим оба микрофона.","Let's check both microphones."),
+    (1,11200,16000,"I can hear you clearly.","Я тебя хорошо слышу."),
+    (0,20800,26100,"Сначала запишем вступление.","Let's record the introduction first."),
+    (1,30000,35400,"I'll send you the script.","Я пришлю тебе сценарий."),
 ]:
     cues.append(dict(track=track,start=start,end=end,original=original,translated=translated))
-text=json.dumps(dict(version=1,audio=True,duration_ms=24000,tracks=tracks,cues=cues),ensure_ascii=False)
+text=json.dumps(dict(version=1,audio=True,duration_ms=37000,tracks=tracks,cues=cues),ensure_ascii=False)
 project.write_text(text,encoding='utf8')
 # Deterministic test envelopes. No microphone, other windows or playback.
 rng=random.Random(507)
 for track in range(2):
-    samples=array.array('h',[0])*(24*16000)
+    samples=array.array('h',[0])*(37*16000)
     for cue in cues:
         if cue['track']!=track:continue
         start=cue['start']
         while start<cue['end']:
             n=min(cue['end']-start,rng.randint(145,440))
-            scale=rng.uniform(.14,.66)
+            scale=rng.uniform(.04,.70)
             for i in range(n*16):
                 t=i/(n*16)
                 s=math.sin(math.pi*t)**.6
@@ -173,9 +171,9 @@ try:
         message(442,0x202,0,(y<<16)|x)
         wait(lambda:abs(message(442,1024)-percent*100)<350,"seek")
         time.sleep(.45)
-    scrub(40)
+    scrub(64)
     print(read(443))
-    assert '00:00:09' in read(443) and read(455)==source
+    assert '00:00:23' in read(443) and read(455)==source
     focused=snapshot("review")
     assert before!=focused
     # The colored background is inside the native Rich Edit timestamp.
@@ -194,7 +192,7 @@ try:
     print('Changed pixels in timestamp gutter', delta)
     message(455,0xb1,12,19)
     assert message(455,0xb0)==(19<<16)|12
-    scrub(57)
+    scrub(87)
     assert message(455,0xb0)==(19<<16)|12 and read(455)==source
     message(455,0xb1,0,0)
     click(530)
@@ -210,6 +208,8 @@ try:
         time.sleep(.4)
         assert read(455)==source
         snapshot("review-"+str(width))
+    scrub(64)
+    snapshot("review-final")
     click(117)
     assert app.wait(timeout=12)==0
     assert project.read_text(encoding='utf8')==text
