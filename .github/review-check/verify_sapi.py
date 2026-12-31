@@ -7,7 +7,7 @@ for name,digest in files.items():
 print("Trial sources verified")
 
 source=Path("p2/Vendor/tinyasr/src/session.rs")
-s=source.read_text()
+s=source.read_text(encoding='utf-8')
 for line,trace in [
     ("        self.open.extend(extra);",'''        if let Some(first) = extra.first() {
             std::println!("Extension len={} last={:?} extra={:?} first={:?} gap={:?}",extra.len(), self.open.last().map(|w| (&w.w,w.t,w.tw,w.te,&w.ts)), extra.iter().map(|w|(&w.w,w.t,w.tw,w.te,&w.ts)).collect::<Vec<_>>(),first.join,self.open.last().map(|w|first.t - w.te));
@@ -19,4 +19,4 @@ for line,trace in [
 ''')]:
     assert s.count(line)==1
     s=s.replace(line,trace+line)
-source.write_text(s)
+source.write_text(s,encoding='utf-8')
