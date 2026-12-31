@@ -11,7 +11,7 @@ use std::{fmt::Write, ptr, sync::OnceLock};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows_core::{IUnknown, Interface};
 use windows_sys::Win32::UI::{
-    Controls::EM_GETSEL,
+    Controls::{EM_GETSEL, EM_SETREADONLY},
     Shell::{DefSubclassProc, SetWindowSubclass},
 };
 use windows_sys::{
@@ -211,6 +211,17 @@ impl Transcript {
     }
 }
 
+// Native Rich Edit denies TOM formatting while ES_READONLY is set. This
+// guard lives only for the synchronous UI-thread formatting calls below,
+// never across input handling, a message pump or an asynchronous operation.
+struct ReadOnly(HWND);
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        unsafe { SendMessageW(self.0, EM_SETREADONLY, 1, 0) };
+    }
+}
+
 // Use a separate Text Object Model range for the timestamp. Changing the
 // control's selection would disrupt copying and could scroll a long result.
 // EM_GETOLEINTERFACE returns an owned reference. Release it on this thread.
@@ -221,6 +232,10 @@ pub fn highlight(edit: HWND, previous: &[Marker], active: &[Marker]) {
         let Some(document) = ole.and_then(|value| value.cast::<ITextDocument>().ok()) else {
             return;
         };
+        let _restore = ReadOnly(edit);
+        if SendMessageW(edit, EM_SETREADONLY, 0, 0) == 0 {
+            return;
+        }
         for (group, other, current) in [(previous, active, false), (active, previous, true)] {
             for m in group {
                 if other.contains(m) {
@@ -231,8 +246,11 @@ pub fn highlight(edit: HWND, previous: &[Marker], active: &[Marker]) {
                     && let Ok(font) = range.GetFont()
                 {
                     let (ink, fill) = timestamp_colors(m.track, current);
-                    let _ = font.SetBackColor(fill as i32);
-                    let _ = font.SetForeColor(ink as i32);
+                    if font.SetBackColor(fill as i32).is_ok()
+                        && font.SetForeColor(ink as i32).is_err()
+                    {
+                        let _ = font.SetBackColor(tomAutoColor.0);
+                    }
                 }
             }
         }

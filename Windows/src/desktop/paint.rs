@@ -519,6 +519,26 @@ pub fn background(hwnd: HWND) {
     }
 }
 
+// Composite the original transparent icon on the actual rail. SS_ICON
+// otherwise draws an opaque system-colored tile on some Windows themes.
+pub fn logo(draw: &DRAWITEMSTRUCT, icon: HICON) {
+    let area = draw.rcItem;
+    Canvas(draw.hDC).fill(area, colors().rail);
+    unsafe {
+        DrawIconEx(
+            draw.hDC,
+            area.left,
+            area.top,
+            icon,
+            area.right - area.left,
+            area.bottom - area.top,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+    }
+}
+
 pub fn meter(draw: &DRAWITEMSTRUCT) {
     let canvas = Canvas(draw.hDC);
     let g = layout::get();

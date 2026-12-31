@@ -337,6 +337,10 @@ fn files(app: &std::path::Path) {
     });
     assert_eq!(ui.send(RESULT, EM_GETSEL, 0, 0), selected);
     assert_eq!(ui.text(RESULT), transcript);
+    assert_ne!(
+        unsafe { GetWindowLongW(ui.child(RESULT), GWL_STYLE) } & ES_READONLY,
+        0
+    );
     eprintln!("Extracted app: playhead movement preserved the selection and transcript");
     // Hide only our own test window. A headless runner may not have a tray.
     ui.click(TEXT);

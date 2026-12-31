@@ -94,6 +94,8 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 - **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
 
+For text and subtitles, the app tries to keep URLs, email addresses and version numbers intact. Put commands or file names in backticks, such as `` `cargo test` ``, to keep them verbatim. Check names, numbers and negations before sharing.
+
 ## Dictation
 
 In **Диктовка** (Dictation), select a microphone, language and key. Click a blank test field. Hold **F8** on Windows or **right ⌥ Option** on Mac, wait for **Слушаю** (Listening), say a phrase and release. **Esc** cancels the phrase. Stop recording or live captions before using dictation.

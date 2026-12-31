@@ -6,6 +6,8 @@ use crate::translation::Translator;
 const LIMIT: usize = 768;
 
 fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
+    let mut literals = crate::translation::literal_ranges(input).peekable();
+    let mut offset = 0;
     std::iter::from_fn(move || {
         if input.is_empty() {
             return None;
@@ -37,7 +39,25 @@ fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
                 .next_back()
                 .unwrap_or(end)
         };
-        let (part, rest) = input.split_at(length);
+        // A URL or inline code may straddle the chunk boundary. Emit a
+        // single long literal verbatim, never split it into model input.
+        let mut cut = offset + length;
+        while let Some(span) = literals.peek() {
+            if span.start >= cut {
+                break;
+            }
+            if span.end > cut {
+                cut = if span.start > offset {
+                    span.start
+                } else {
+                    span.end
+                };
+                break;
+            }
+            literals.next();
+        }
+        let (part, rest) = input.split_at(cut - offset);
+        offset = cut;
         input = rest;
         Some(part)
     })
@@ -50,7 +70,7 @@ fn translate(piece: &str, translator: &Translator) -> String {
     }
     let start = piece.len() - piece.trim_start().len();
     let mut out = piece[..start].to_owned();
-    out.push_str(&translator.translate(content));
+    out.push_str(&translator.translate_document(content));
     out.push_str(&piece[start + content.len()..]);
     out
 }
@@ -106,6 +126,17 @@ pub(super) fn text(cues: &[Cue], translated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_literal_is_not_split_or_sent_to_the_model() {
+        let link = format!("https://example.org/{}", "любой".repeat(512));
+        let text = format!("До {link} после.");
+        assert_eq!(pieces(&text).collect::<Vec<_>>(), ["До ", &link, " после."]);
+        let code = format!("{}{}", "a".repeat(LIMIT - 6), " \x60app --example\x60 end");
+        let blocks = pieces(&code).collect::<Vec<_>>();
+        assert_eq!(blocks.concat(), code);
+        assert!(blocks.iter().any(|s| s.contains("\x60app --example\x60")));
+    }
 
     #[test]
     fn preserves_paragraphs_and_limits_single_long_lines() {

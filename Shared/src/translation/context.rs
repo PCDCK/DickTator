@@ -34,7 +34,15 @@ impl Translator {
         if start != tokens.len() {
             return None;
         }
-        divide(self.0.translate_aligned(&source), &ranges)
+        // Keep offsets in the model's original representation until the
+        // alignment has been applied. Decoding may shorten a byte sequence.
+        let lines = divide(self.0.translate_aligned(&source), &ranges)?;
+        Some(
+            lines
+                .into_iter()
+                .map(|s| super::literal::detokenize(s, &source))
+                .collect(),
+        )
     }
 }
 

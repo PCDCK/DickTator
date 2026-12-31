@@ -136,6 +136,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 1
             }
             WM_ERASEBKGND => 1,
+            WM_DRAWITEM if w == 101 && l != 0 => {
+                let draw = &*(l as *const DRAWITEMSTRUCT);
+                paint::logo(draw, icon(draw.rcItem.right - draw.rcItem.left));
+                1
+            }
             WM_DRAWITEM
                 if l != 0 && (w == WAVE as usize || (METER..=LAST_METER).contains(&(w as i32))) =>
             {
@@ -445,7 +450,6 @@ impl Ui {
 
     pub fn style(&mut self) {
         unsafe {
-            let dpi = layout::dpi(self.main);
             let fonts = paint::Fonts::apply(self.main);
             fonts.popup(self.overlay, self.caption);
             self.fonts = Some(fonts);
@@ -453,13 +457,7 @@ impl Ui {
                 transcript::style(self.main);
             }
             layout::apply(self.main, layout::get().screen, true);
-            SendDlgItemMessageW(
-                self.main,
-                101,
-                STM_SETICON,
-                icon(scale(40, dpi)) as usize,
-                0,
-            );
+            InvalidateRect(GetDlgItem(self.main, 101), null_mut(), 0);
             SendMessageW(self.main, WM_SETICON, ICON_BIG as usize, icon(32) as isize);
             SendMessageW(
                 self.main,
