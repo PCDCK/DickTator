@@ -1,4 +1,4 @@
-"""Windows layout and color check for the portable Windows build. Hosted VM only."""
+"""Import and translation timings for the portable Windows build. Hosted VM only."""
 from pathlib import Path
 import array, ctypes as C, json, math, os, subprocess, sys, time, wave
 from ctypes import wintypes as W
@@ -45,7 +45,7 @@ def wait(fn,label,limit=25):
         assert all(p.pid in ended or p.poll() is None for p in players),"player exited"
         result=fn()
         if result:return result
-        time.sleep(.07)
+        time.sleep(.012)
     if main:print("UI timeout",read(413),read(414),read(416),read(456))
     raise TimeoutError(label)
 def control(i):
@@ -69,207 +69,49 @@ def choose(i,index):
     assert message(i,0x14e,index)==index
     message(0,0x111,i|(1<<16),control(i))
 
-test=Path(os.environ['RUNNER_TEMP'])/'Подготовка подкаста'
-test.mkdir(exist_ok=False)
-project=test/'session.dicktator'
-tracks=[dict(name="Микрофон",language="ru"),dict(name="Player",language="en")]
-cues=[]
-for track,start,end,original,translated in [
-    (0,2000,7100,"Проверим оба микрофона.","Let's check both microphones."),
-    (1,11200,16000,"I can hear you clearly.","Я тебя хорошо слышу."),
-    (0,20800,26100,"Сначала запишем вступление.","Let's record the introduction first."),
-    (1,30000,35400,"I'll send you the script.","Я пришлю тебе сценарий."),
-]:
-    cues.append(dict(track=track,start=start,end=end,original=original,translated=translated))
-text=json.dumps(dict(version=1,audio=True,duration_ms=37000,tracks=tracks,cues=cues),ensure_ascii=False)
-project.write_text(text,encoding='utf8')
-# Deterministic test envelopes. No microphone, other windows or playback.
-rng=random.Random(507)
-for track in range(2):
-    samples=array.array('h',[0])*(37*16000)
-    for cue in cues:
-        if cue['track']!=track:continue
-        start=cue['start']
-        while start<cue['end']:
-            n=min(cue['end']-start,rng.randint(145,440))
-            scale=rng.uniform(.04,.70)
-            for i in range(n*16):
-                t=i/(n*16)
-                s=math.sin(math.pi*t)**.6
-                samples[start*16+i]=int(32000*scale*s*math.sin(2*math.pi*(175+track*90)*i/16000)*(.55+.45*math.cos(48*t)))
-            start+=n+rng.randint(0,50)
-    with wave.open(str(test/f'track-0{track+1}.wav'),'wb') as out:
-        out.setparams((1,2,16000,0,'NONE','NONE'))
-        out.writeframes(samples.tobytes())
-
-# Render only this process's client area. No desktop grab or screen DC.
-gdi=C.WinDLL('gdi32',use_last_error=True)
-def g(name,result,*args):
-    f=getattr(gdi,name)
-    f.argtypes=args
-    f.restype=result
-    return f
-rect=func('GetClientRect',W.BOOL,W.HWND,C.POINTER(W.RECT))
-wr=func('GetWindowRect',W.BOOL,W.HWND,C.POINTER(W.RECT))
-sizing=func('SetWindowPos',W.BOOL,W.HWND,W.HWND,W.INT,W.INT,W.INT,W.INT,W.UINT)
-copy=func('PrintWindow',W.BOOL,W.HWND,W.HDC,W.UINT)
-create_dc=g('CreateCompatibleDC',W.HDC,W.HDC)
-create_dib=g('CreateDIBSection',W.HANDLE,W.HDC,C.c_void_p,W.UINT,C.POINTER(C.c_void_p),W.HANDLE,W.DWORD)
-select=g('SelectObject',W.HANDLE,W.HDC,W.HANDLE)
-delete=g('DeleteObject',W.BOOL,W.HANDLE)
-release=g('DeleteDC',W.BOOL,W.HDC)
-def png(tag,body):
-    return struct.pack('>I',len(body))+tag+body+struct.pack('>I',zlib.crc32(tag+body)&0xffffffff)
-def snapshot(label):
-    h=control(0)
-    assert owned(h)
-    b=W.RECT()
-    assert rect(h,C.byref(b))
-    width,height=b.right,b.bottom
-    assert 800<=width<=2200 and 550<=height<=1600
-    dc=create_dc(None)
-    assert dc
-    bits=C.c_void_p()
-    header=struct.pack('<IiiHHIIiiII',40,width,-height,1,32,0,0,0,0,0,0)
-    handle=create_dib(dc,header,0,C.byref(bits),None,0)
-    assert handle and bits.value
-    old=select(dc,handle)
-    try:
-        assert copy(h,dc,3)
-        data=C.string_at(bits,width*height*4)
-    finally:
-        select(dc,old);delete(handle);release(dc)
-    stride=4*width
-    rows=bytearray()
-    for i in range(height):
-        rgb=bytearray(width*3)
-        src=data[i*stride:i*stride+stride]
-        for c in range(3):rgb[c::3]=src[2-c::4]
-        rows.extend(b'\0');rows.extend(rgb)
-    result=b'\x89PNG\r\n\x1a\n'+png(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+png(b'IDAT',zlib.compress(rows,9))+png(b'IEND',b'')
-    assert len(result)>9000
-    Path('shots',label+'.png').write_bytes(result)
-    print(label,width,height,len(result),len(set(data)))
-    return data
-try:
-    user.SetProcessDPIAware()
-    exe=Path("dist/preview/DickTator.exe").absolute()
+import re, statistics, shutil
+base=Path(os.environ['RUNNER_TEMP'])/'two-signals'
+labels=['old','dist','dist','old']
+data=[]
+n=12
+for run,version in enumerate(labels):
+    exe=Path(version,'preview','DickTator.exe').resolve()
     assert exe.is_file()
-    app=subprocess.Popen([str(exe),str(project)])
-    main=wait(find,'app')
-    wait(lambda:ready(442) and ready(529) and "сценарий" in read(455),"waveforms")
-    Path("shots").mkdir()
-    source=read(455)
-    before=snapshot("initial")
-    def scrub(percent):
-        box=W.RECT()
-        assert rect(control(442),C.byref(box))
-        x=box.right*percent//100
-        y=box.bottom//2
-        message(442,0x201,1,(y<<16)|(x//2))
-        message(442,0x200,1,(y<<16)|x)
-        message(442,0x202,0,(y<<16)|x)
-        wait(lambda:abs(message(442,1024)-percent*100)<350,"seek")
-        time.sleep(.45)
-    scrub(64)
-    print(read(443))
-    assert '00:00:23' in read(443) and read(455)==source
-    focused=snapshot("review")
-    assert before!=focused
-    # The colored background is inside the native Rich Edit timestamp.
-    # Query relative coordinates for that control, never sample the desktop.
-    c=W.RECT();r=W.RECT()
-    assert wr(control(455),C.byref(c)) and rect(main,C.byref(r))
-    mapper=func('MapWindowPoints',W.INT,W.HWND,W.HWND,C.c_void_p,W.UINT)
-    mapper(None,main,C.byref(c),2)
-    def stamp_pixels(raw):
-        def samples():
-            for y in range(max(0,c.top),min(c.bottom,r.bottom)):
-                for x in range(max(0,c.left),min(c.left+68,r.right)):
-                    yield raw[4*(y*r.right+x):4*(y*r.right+x)+3]
-        return list(samples())
-    delta=sum(a!=b for a,b in zip(stamp_pixels(before),stamp_pixels(focused)))
-    print('Changed pixels in timestamp gutter', delta)
-    message(455,0xb1,12,19)
-    assert message(455,0xb0)==(19<<16)|12
-    scrub(87)
-    assert message(455,0xb0)==(19<<16)|12 and read(455)==source
-    message(455,0xb1,0,0)
-    click(530)
-    wait(lambda:message(444,0x147)==2,"second track")
-    time.sleep(.3);snapshot("solo")
-    click(530)
-    win=W.RECT();r=W.RECT()
-    assert wr(main,C.byref(win)) and rect(main,C.byref(r))
-    fw=win.right-win.left-r.right
-    fh=win.bottom-win.top-r.bottom
-    for width,height in [(872,636),(884,650),(1120,768),(990,704)]:
-        assert sizing(main,None,0,0,width+fw,height+fh,6)
-        time.sleep(.4)
-        assert read(455)==source
-        snapshot("review-"+str(width))
-    scrub(64)
-    snapshot("review-final")
-    # This script refuses to run outside this single ephemeral GitHub-hosted job.
-    # Change HKCU only for the disposable account. Restore the original value even on failure.
-    import winreg
-    path=r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-    keyname="AppsUseLightTheme"
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,path,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as prefs:
-        try:
-            previous=winreg.QueryValueEx(prefs,keyname)
-        except FileNotFoundError:
-            previous=None
-        try:
-            for mode,color in [(0,'dark'),(1,'light')]:
-                message(455,0xb1,12,19)
-                assert message(455,0xb0)==(19<<16)|12
-                winreg.SetValueEx(prefs,keyname,0,winreg.REG_DWORD,mode)
-                message(0,0x31a)
-                time.sleep(.6)
-                active=message(455,0xb0)
-                print(color,'selection after theme change',active&65535,active>>16)
-                assert active==(19<<16)|12
-                assert read(455)==source
-                message(455,0xb1,0,0)
-                current=snapshot("timeline-"+color)
-                pixels=current.count(bytes.fromhex("2e1d20" if not mode else "fefafb"))
-                print(color,'surface coverage',pixels)
-                assert pixels>8000
-                assert read(535)=="К фразе" and ready(535)
-                click(535)
-                wait(lambda:message(455,0xb0)&65535>40,"jump to third cue")
-                clicked=message(455,0xb0)
-                assert (clicked>>16)-(clicked&65535)==8 and read(455)==source
-                assert "00:00:23" in read(443)
-                print(color, "located timestamp", clicked&65535, clicked>>16)
-                snapshot("located-"+color)
-                message(455,0xb1,0,0)
-                for page in [400,401,403,404,402]:
-                    click(page)
-                    time.sleep(.55)
-                    snapshot(f"view-{page}-{color}")
-                    if page==404:
-                        assert "памяти" in read(119) and "WAV" in read(120)
-                        assert sizing(main,None,0,0,872+fw,636+fh,6)
-                        time.sleep(.32)
-                        snapshot("dictation-narrow-"+color)
-                        assert sizing(main,None,0,0,990+fw,704+fh,6)
-                        time.sleep(.32)
-                wait(lambda:ready(442) and read(455)==source,"project after navigation")
-                scrub(64)
-            print("Both Windows themes, all five screens and intact project text OK")
-        finally:
-            if previous is None:
-                try:winreg.DeleteValue(prefs,keyname)
-                except FileNotFoundError:pass
+    durations=[]
+    latencies=[]
+    main=None
+    try:
+        for i in range(n):
+            wav=base/f'series-{run}-{i:02}.wav'
+            shutil.copyfile(base/f'speech-{i%2}.wav',wav)
+            with wave.open(str(wav),'rb') as w: durations.append(w.getnframes()/w.getframerate())
+            start=time.perf_counter()
+            if i==0:
+                app=subprocess.Popen([str(exe),str(wav)])
+                main=wait(find,"app")
             else:
-                winreg.SetValueEx(prefs,keyname,0,previous[1],previous[0])
-            message(0,0x31a)
-    click(117)
-    assert app.wait(timeout=12)==0
-    assert project.read_text(encoding='utf8')==text
-    assert delta>180
-    print('Native Win32 selections, active timestamps, single-track view and resizing OK')
-finally:
-    if app is not None and app.poll() is None:app.terminate();app.wait(timeout=10)
+                subprocess.run([str(exe),str(wav)],timeout=18,check=True)
+            wait(lambda:wav.name in read(460) and ready(464) and read(464)=="Распознать","file")
+            if message(439,240)!=1:click(439)
+            click(463)
+            assert message(463,240)==1 and message(439,240)==1
+            if i==0:print(version,run,"Startup to ready including first file",round(time.perf_counter()-start,3))
+            t0=time.perf_counter()
+            click(464)
+            wait(lambda:ready(464) and read(464)=="Распознать" and ready(452) and "00:00" in read(455),"import+translation",limit=65)
+            t1=time.perf_counter()
+            text=read(455).lower()
+            assert re.search('[а-яё]',text) and ('weather','london')[i%2] in text,(i,len(text),read(456))
+            latencies.append(t1-t0)
+            print(version,run,i,"ms",round(1000*(t1-t0)))
+            click(454)
+        click(117)
+        assert app.wait(timeout=15)==0
+    finally:
+        if app is not None and app.poll() is None:app.terminate();app.wait(timeout=10)
+    print('Result',version,run,'N',len(durations),'audio',round(sum(durations),3),'sum',round(sum(latencies),3),'first',round(latencies[0],3),'warm median',round(statistics.median(latencies[1:]),3))
+    data.append(latencies)
+for label in ('old','dist'):
+    group=[row for k,row in zip(labels,data) if k==label]
+    print('Average',label,'batch from click to result',round(statistics.mean(map(sum,group)),3),'warm median',round(statistics.median([x for row in group for x in row[1:]]),3))
+print('Speed ratio',round((sum(data[0])+sum(data[3]))/(sum(data[1])+sum(data[2])),3))
