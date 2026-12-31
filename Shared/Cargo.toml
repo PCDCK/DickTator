@@ -23,6 +23,11 @@ symphonia-opus = "=0.1.3"
 time = { version = "0.3", default-features = false, features = ["std"] }
 tinyasr = { path = "../Vendor/tinyasr" }
 
+# RustCrypto's ARM64 acceleration in sha2 0.10 is opt-in. Keep the portable
+# backend for other targets, including Windows MSVC.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

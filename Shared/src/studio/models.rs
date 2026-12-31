@@ -1,14 +1,11 @@
 //! Verified TinyASR weights shared by dictation, live capture and import.
 use super::{MODEL, Result};
-use crate::{Files, Models, weights::Weights};
-use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::Arc,
-    thread,
+use crate::{
+    Files, Models,
+    weights::{Weights, verified_file},
 };
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, sync::Arc, thread};
 
 const ASR: &str = "en-ru-uk.tzf";
 const VAD: &str = "silero_vad.onnx";
@@ -22,26 +19,19 @@ pub enum SpeechModel {
     Files(PathBuf),
 }
 
-fn pinned(name: &str, digest: &str) -> bool {
+fn pinned(name: &str) -> Result<&'static str> {
     include_str!("../../../Resources/Models.lock")
         .lines()
         .skip(1)
-        .any(|row| {
+        .find_map(|row| {
             let mut fields = row.split_ascii_whitespace();
-            fields.next() == Some(name) && fields.nth(1) == Some(digest)
+            if fields.next() == Some(name) {
+                fields.nth(1)
+            } else {
+                None
+            }
         })
-}
-
-fn read(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path).map_err(|_| MODEL)?;
-    let limit = 48 * 1024 * 1024;
-    let size = file.metadata().map_err(|_| MODEL)?.len();
-    if size == 0 || size > limit {
-        return Err(MODEL);
-    }
-    let mut data = Vec::with_capacity(size as usize);
-    file.take(size).read_to_end(&mut data).map_err(|_| MODEL)?;
-    Ok(data)
+        .ok_or(MODEL)
 }
 
 impl SpeechModel {
@@ -57,28 +47,44 @@ impl SpeechModel {
         // Verify the precise bytes that will be decoded, including on a warm
         // request. Never reopen a user-replaceable path after verification.
         let (speech, voice);
+        let shared = threads == Self::threads();
+        let current = if shared { SPEECH.current() } else { None };
         let files = match self {
-            Self::Embedded { asr, vad } => Files { asr, vad },
+            Self::Embedded { asr, vad } => {
+                for (name, data) in [(ASR, asr), (VAD, vad)] {
+                    if pinned(name)? != format!("{:x}", Sha256::digest(data)) {
+                        return Err(MODEL);
+                    }
+                }
+                Files { asr, vad }
+            }
             Self::Files(root) => {
-                speech = read(&root.join(ASR))?;
-                voice = read(&root.join(VAD))?;
+                let read = |name: &str| {
+                    verified_file(
+                        &root.join(name),
+                        pinned(name)?,
+                        current.is_none(),
+                        MODEL,
+                        MODEL,
+                    )
+                };
+                speech = read(ASR)?;
+                voice = read(VAD)?;
                 Files {
                     asr: &speech,
                     vad: &voice,
                 }
             }
         };
-        for (name, data) in [(ASR, files.asr), (VAD, files.vad)] {
-            if !pinned(name, &format!("{:x}", Sha256::digest(data))) {
-                return Err(MODEL);
-            }
+        if let Some(ready) = current {
+            return Ok(ready);
         }
         let build = || {
             let mut models = Models::load(files).map_err(|_| MODEL)?;
             models.set_threads(threads);
             Ok(models)
         };
-        if threads == Self::threads() {
+        if shared {
             SPEECH.get(build)
         } else {
             // Benchmarks may request a different thread count. Never change
@@ -102,9 +108,9 @@ mod tests {
             let name = fields.next().unwrap();
             let archive = fields.next().unwrap();
             let digest = fields.next().unwrap();
-            assert!(pinned(name, digest));
-            assert!(!pinned(name, archive));
-            assert!(!pinned("unknown", digest));
+            assert_eq!(pinned(name), Ok(digest));
+            assert_ne!(pinned(name), Ok(archive));
+            assert!(pinned("unknown").is_err());
         }
     }
 

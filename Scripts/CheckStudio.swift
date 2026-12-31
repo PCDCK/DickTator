@@ -255,7 +255,16 @@ import Foundation
       try FileManager.default.createSymbolicLink(
         at: temp.appendingPathComponent(directory), withDestinationURL: root.appendingPathComponent(target))
     }
-    if command == "--check-process-audio" { return try ProcessAudioCheck.measure(temp) }
+    if command == "--check-process-audio" || command == "--check-process-audio-with-mic" {
+      try ProcessAudioCheck.measure(temp, microphone: command == "--check-process-audio-with-mic")
+      try FileManager.default.removeItem(at: temp)
+      print("Temporary test folder removed")
+      return
+    }
+    if command == nil || command == "--offline-isolation" {
+      try ProcessAudioCheck.offline(temp)
+      if command != nil { return }
+    }
     let assets = command.map { URL(fileURLWithPath: $0) } ?? temp
     let ru = StudioTrack(name: "Микрофон", language: "ru")
     let en = StudioTrack(name: "Player", language: "en")

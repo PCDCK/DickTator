@@ -35,6 +35,7 @@ jobs:
           ./Scripts/prepare.sh
           cargo fmt --manifest-path Shared/Cargo.toml --check
           cargo test --manifest-path Shared/Cargo.toml --all-features --release --locked --offline -- --include-ignored
+          cargo test --manifest-path Shared/Cargo.toml --example measure_files --all-features --release --locked --offline
           cargo clippy --manifest-path Shared/Cargo.toml --all-targets --all-features --locked --offline --no-deps -- -D warnings
       - name: Build the Apple silicon app with verified models
         run: ./Build.command --release

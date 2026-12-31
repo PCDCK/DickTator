@@ -2,8 +2,8 @@ import AVFoundation
 import Foundation
 
 // Opt-in only. Two short-lived helper processes play distinct quiet tones.
-// The real StudioCapture opens only those two processes, never a microphone
-// or a system-wide tap. Nothing from this check is shipped with the app.
+// Only the explicit --check-process-audio-with-mic flag opens a microphone.
+// No command here opens a system-wide tap or changes the output volume.
 enum ProcessAudioCheck {
   private static let frequencies = [520, 1380]
   private static let rate = 48_000
@@ -14,15 +14,15 @@ enum ProcessAudioCheck {
     let number: Int
     init(source: StudioSource, index: Int) throws {
       number = index + 1
-      print("Track \(number) · creating app tap")
+      print("Track \(number) · preparing input")
       fflush(stdout)
       device = try StudioCapture.device(source, index: index)
     }
     func prepare() throws {
-      print("Track \(number) · starting tap, waiting for system audio access")
+      print("Track \(number) · waiting for audio access")
       fflush(stdout)
       try device.prepare()
-      print("Track \(number) · tap started")
+      print("Track \(number) · ready")
       fflush(stdout)
     }
     func start(_ session: StudioSession) throws { try device.start(session) }
@@ -96,8 +96,90 @@ enum ProcessAudioCheck {
     }
   }
 
-  static func measure(_ root: URL) throws {
+  // Inject the driver boundary only. This test never opens a device, creates
+  // a tap or plays a sound. The real FIFO, device monitor, mixer, ASR worker,
+  // WAV writer and project exporter remain in the loop.
+  private final class SignalInput: StudioInput {
+    private let pipe: StudioPipe
+    private let queue = DispatchQueue(label: "DickTator.check.signal")
+    private let input: AVAudioPCMBuffer
+    private let microphone: Bool
+    private var timer: DispatchSourceTimer?
+    private var disconnected = false
+
+    init(_ index: Int, rate: Int, hz: Int) throws {
+      microphone = index == 0
+      let channels: UInt32 = index == 0 ? 1 : 2
+      pipe = try StudioPipe(index: index, rate: Double(rate), channels: channels)
+      let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(rate),
+                                 channels: channels, interleaved: false)!
+      // All three markers contain an integer number of cycles per 50 ms.
+      let frames = rate / 20
+      input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(frames))!
+      input.frameLength = UInt32(frames)
+      for c in 0..<Int(channels) {
+        for i in 0..<frames {
+          input.floatChannelData![c][i] =
+            Float(0.012 * sin(2 * .pi * Double(hz * i) / Double(rate)))
+        }
+      }
+    }
+    func prepare() {}
+    func start(_ session: StudioSession) {
+      pipe.attach(session)
+      let timer = DispatchSource.makeTimerSource(queue: queue)
+      timer.schedule(deadline: .now() + 0.05, repeating: .milliseconds(50))
+      timer.setEventHandler { [weak self] in
+        guard let self, !self.disconnected else { return }
+        let first = mach_absolute_time() - AVAudioTime.hostTime(forSeconds: 0.05)
+        if self.microphone {
+          self.pipe.push(self.input.audioBufferList, frames: self.input.frameLength, hostTime: first)
+        } else {
+          self.pipe.pushTap(self.input.audioBufferList, hostTime: first)
+        }
+      }
+      self.timer = timer
+      timer.activate()
+    }
+    func disconnect() { queue.sync { disconnected = true } }
+    func check() throws {
+      if queue.sync(execute: { disconnected }) { throw StudioError("Тестовый источник закрыт.") }
+    }
+    func stop() {
+      timer?.cancel()
+      queue.sync { pipe.finish() }
+    }
+  }
+
+  static func offline(_ root: URL) throws {
+    let tones = [860] + frequencies
+    let inputs = try [16000, 48000, 44100].enumerated().map {
+      try SignalInput($0.offset, rate: $0.element, hz: tones[$0.offset])
+    }
+    // These names are test identifiers only. Nothing is passed to a hardware factory.
+    let sources = tones.map { StudioSource.microphone("fixture-\($0)") }
+    let capture = StudioCapture { _, index in inputs[index] }
+    try run(capture, root, sources, tones: tones.map(Optional.some), hardware: false) {
+      inputs[2].disconnect()
+    }
+    print("Offline isolation OK · 3 injected signals, selective mute, pause, device loss and aligned WAVs")
+  }
+
+  static func measure(_ root: URL, microphone: Bool) throws {
     guard OutputProcess.supported else { throw StudioError("Нужна macOS 14.2 или новее.") }
+    if microphone {
+      guard !Microphone.available().isEmpty else { throw StudioError("Микрофон не подключён.") }
+      if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        try wait(45) { AVCaptureDevice.authorizationStatus(for: .audio) != .notDetermined }
+      }
+      guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        throw StudioError("Нет разрешения на микрофон.")
+      }
+      print("Use wired headphones. Keep quiet until the test asks you to speak.")
+      fflush(stdout)
+    }
+    print(ProcessInfo.processInfo.operatingSystemVersionString)
     var children: [Process] = []
     defer {
       for child in children where child.isRunning { child.terminate(); child.waitUntilExit() }
@@ -119,8 +201,27 @@ enum ProcessAudioCheck {
       return selected.count == 2
     }
     print("Selected two playing test processes")
-    let capture = StudioCapture(makeInput: MeasuredTap.init)
-    let tracks = frequencies.map { StudioTrack(name: "\($0) Hz", language: "en") }
+    var tones = frequencies.map(Optional.some)
+    if microphone {
+      selected.insert(.microphone(""), at: 0)
+      tones.insert(nil, at: 0)
+    }
+    try run(StudioCapture(makeInput: MeasuredTap.init), root, selected, tones: tones, hardware: true) {
+      guard children.allSatisfy(\.isRunning) else { throw missing }
+      children[1].terminate()
+      children[1].waitUntilExit()
+    }
+    guard children[0].isRunning else { throw missing }
+    print("Core Audio isolation OK · two processes, mute, pause, source exit, mic \(microphone)")
+  }
+
+  private static func run(
+    _ capture: StudioCapture, _ root: URL, _ selected: [StudioSource], tones: [Int?],
+    hardware: Bool, disconnect: () throws -> Void
+  ) throws {
+    let tracks = tones.map { hz in
+      StudioTrack(name: hz.map { "\($0) Hz" } ?? "Mic", language: "en")
+    }
     let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: root.path)
     var started: Result<StudioSession, Error>?
     capture.start(config: config, sources: selected, resources: root) { started = $0 }
@@ -134,31 +235,102 @@ enum ProcessAudioCheck {
       throw StudioError("Доступ к звуку не получен за 20 секунд. Проверь разрешение и повтори проверку.")
     }
     let session = try started!.get()
-    let end = Date().addingTimeInterval(2)
-    try wait(3) { try session.snapshot().done || Date() >= end }
-    guard children.allSatisfy(\.isRunning) else { throw missing }
-    capture.stop()
+    func elapsed() throws -> Int {
+      let snapshot = try session.snapshot()
+      if !snapshot.error.isEmpty { throw StudioError(snapshot.error) }
+      guard !snapshot.done else { throw missing }
+      return snapshot.durationMs
+    }
+    func advance(_ ms: Int) throws {
+      let target = try elapsed() + ms
+      try wait(5) { try elapsed() >= target }
+    }
+    print("Capture running · \(tracks.count) inputs")
+    fflush(stdout)
+    let muted = tracks.count - 2
+    try advance(1200)
+    let quietEnd = try elapsed()
+    if tones.contains(nil) {
+      print("Say a short test phrase now · 3 seconds")
+      fflush(stdout)
+      try advance(3000)
+    }
+    guard session.gain(0, track: muted) else { throw missing }
+    let from = try elapsed()
+    try advance(1100)
+    let to = try elapsed()
+    guard session.gain(100, track: muted) else { throw missing }
+    try advance(600)
+    session.pause(true)
+    let held = try elapsed()
+    let resume = ProcessInfo.processInfo.systemUptime + 0.8
+    try wait(3) { ProcessInfo.processInfo.systemUptime >= resume }
+    guard try elapsed() == held, try session.snapshot().paused else { throw missing }
+    session.pause(false)
+    try advance(950)
+    let drop = try elapsed()
+    try disconnect()
+    try wait(5) {
+      let state = try session.snapshot()
+      return state.finishing || state.done
+    }
     try wait(30) { try session.snapshot().done }
     let state = try session.snapshot()
-    if !state.error.isEmpty { throw StudioError(state.error) }
-    guard let folder = state.folder else { throw missing }
-    for i in 0...1 {
-      let url = URL(fileURLWithPath: folder).appendingPathComponent("track-0\(i + 1).wav")
-      let file = try AVAudioFile(forReading: url)
+    let expected = hardware ? "Источник звука изменился." : "Тестовый источник закрыт."
+    guard state.error.hasPrefix(expected), let folder = state.folder,
+      state.durationMs >= drop - 10, state.durationMs <= drop + 2500 else {
+      throw StudioError(state.error.isEmpty ? "Захват не остановился при потере источника." : state.error)
+    }
+    let dir = URL(fileURLWithPath: folder)
+    guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("session.dicktator").path)
+    else { throw missing }
+    let files = try FileManager.default.contentsOfDirectory(atPath: folder)
+    guard files.filter({ $0.hasSuffix(".wav") }).count == tracks.count else { throw missing }
+    for i in tracks.indices {
+      let file = try AVAudioFile(forReading: dir.appendingPathComponent("track-0\(i + 1).wav"))
       let format = file.processingFormat
-      guard file.length >= Int64(format.sampleRate / 2), file.length <= Int64(format.sampleRate * 30),
+      let rate = format.sampleRate
+      guard rate >= 8000, rate <= 192000, file.length > 0, file.length <= Int64(rate * 20),
+        abs(Double(file.length) * 1000 / rate - Double(state.durationMs)) < 3,
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(file.length))
       else { throw missing }
       try file.read(into: buffer)
+      var microphoneActive = false
       for channel in 0..<Int(format.channelCount) {
         let pcm = Array(UnsafeBufferPointer(start: buffer.floatChannelData![channel],
                                             count: Int(buffer.frameLength)))
-        let own = peak(pcm, rate: format.sampleRate, hz: frequencies[i])
-        let other = peak(pcm, rate: format.sampleRate, hz: frequencies[1 - i])
-        print("Track \(i + 1) · channel \(channel + 1) · \(frequencies[i]) Hz \(own), other \(other)")
-        guard own > 0.0001, own > other * 10 else { throw missing }
+        func slice(_ a: Int, _ b: Int) throws -> [Float] {
+          let lo = Int(Double(a) * rate / 1000), hi = Int(Double(b) * rate / 1000)
+          guard lo >= 0, hi <= pcm.count, hi > lo else { throw missing }
+          return Array(pcm[lo..<hi])
+        }
+        guard let hz = tones[i] else {
+          // Speech can itself contain either test frequency. Check bleed
+          // only in the initial quiet interval, then require a new signal
+          // on at least one channel. Do not print any microphone samples.
+          let quiet = try slice(300, quietEnd - 100)
+          let speech = try slice(quietEnd, from)
+          guard frequencies.allSatisfy({ peak(quiet, rate: rate, hz: $0) < 0.001 }) else {
+            throw StudioError("В микрофоне слышен тестовый сигнал. Проверь наушники.")
+          }
+          let baseline = quiet.map(abs).max() ?? 0
+          if (speech.map(abs).max() ?? 0) > max(0.002, 2 * baseline) { microphoneActive = true }
+          continue
+        }
+        let foreign = tones.compactMap { $0 }.filter { $0 != hz }
+          .map { peak(pcm, rate: rate, hz: $0) }.max() ?? 0
+        let before = peak(try slice(300, from - 100), rate: rate, hz: hz)
+        let during = peak(try slice(from + 200, to - 200), rate: rate, hz: hz)
+        let after = peak(try slice(held + 200, drop - 100), rate: rate, hz: hz)
+        print("Track \(i + 1) · channel \(channel + 1) · \(hz) Hz · \(before), \(during), \(after) · leakage \(foreign)")
+        let signal = min(before, after)
+        guard signal > 0.0001, signal > foreign * 10,
+          i == muted ? during < signal / 20 : during > signal / 2 else { throw missing }
+      }
+      if tones[i] == nil && !microphoneActive {
+        throw StudioError("Не обнаружен сигнал микрофона во время тестовой фразы.")
       }
     }
-    print("Core Audio isolation OK · two playing processes")
+    print("WAV length \(state.durationMs) ms · pause excluded · source loss stopped the group")
   }
 }

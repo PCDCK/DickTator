@@ -1,0 +1,273 @@
+//! Offline FLEURS evaluation of the same file path used by both clients.
+//! No network, transcripts, filenames or per-clip results in the report.
+use dicktator_core::studio::{Assets, Config, Mode, SpeechModel, Studio, Track};
+use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::{Component, Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct Clip {
+    id: u64,
+    path: PathBuf,
+    raw: String,
+    normalized: String,
+}
+
+fn corpus(dir: &Path) -> Result<Vec<Clip>> {
+    let mut clips = Vec::new();
+    let mut seen = HashSet::new();
+    for line in fs::read_to_string(dir.join("rows.tsv"))?.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let [id, file, raw, normalized, ..] = fields.as_slice() else {
+            return Err("Invalid FLEURS row".into());
+        };
+        let path = Path::new(file);
+        if !matches!(
+            path.components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        ) || !file.ends_with(".wav")
+            || !seen.insert(file.to_string())
+            || normalized.is_empty()
+        {
+            return Err("Expected a distinct WAV basename and non-empty reference".into());
+        }
+        let path = dir.join(path);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err("Expected an unpacked regular WAV file".into());
+        }
+        clips.push(Clip {
+            id: id.parse()?,
+            path,
+            raw: raw.to_string(),
+            normalized: normalized.to_string(),
+        });
+    }
+    if clips.is_empty() {
+        return Err("No clips in split".into());
+    }
+    Ok(clips)
+}
+
+fn tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn distance<T: Eq>(a: &[T], b: &[T]) -> usize {
+    let mut row = (0..=b.len()).collect::<Vec<_>>();
+    for (i, x) in a.iter().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (row[j].min(row[j + 1]) + 1).min(previous + usize::from(x != y));
+            previous = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+// Corpus chrF2. Count clipped character n-grams separately per clip so
+// words from a neighbouring recording cannot match a missing translation.
+#[derive(Default)]
+struct ChrF {
+    counts: [(usize, usize, usize); 6],
+}
+
+impl ChrF {
+    fn add(&mut self, reference: &str, hypothesis: &str) {
+        let chars = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<_>>();
+        let (a, b) = (chars(reference), chars(hypothesis));
+        for (i, (refs, hyps, hits)) in self.counts.iter_mut().enumerate() {
+            let n = i + 1;
+            *refs += a.windows(n).len();
+            *hyps += b.windows(n).len();
+            let mut left = HashMap::<_, usize>::new();
+            for group in a.windows(n) {
+                *left.entry(group).or_default() += 1;
+            }
+            for group in b.windows(n) {
+                if let Some(count) = left.get_mut(group)
+                    && *count > 0
+                {
+                    *hits += 1;
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn score(&self) -> f64 {
+        let (mut p, mut r, mut n) = (0., 0., 0.);
+        for (refs, hyps, hits) in self.counts {
+            if refs > 0 && hyps > 0 {
+                p += hits as f64 / hyps as f64;
+                r += hits as f64 / refs as f64;
+                n += 1.;
+            }
+        }
+        if p == 0. {
+            return 0.;
+        }
+        500. * p * r / (n * (4. * p + r))
+    }
+}
+
+fn evaluate(source: &[Clip], target: &[Clip], language: &str, translate: bool) -> Result<()> {
+    let mut references = HashMap::new();
+    for row in target {
+        if let Some(old) = references.insert(row.id, &row.raw)
+            && old != &row.raw
+        {
+            return Err("Conflicting target references for one sentence ID".into());
+        }
+    }
+    let mut elapsed = Vec::new();
+    let (mut words, mut word_errors, mut chars, mut char_errors) = (0, 0, 0, 0);
+    let (mut audio_ms, mut empty, mut invalid, mut missing, mut paired) = (0_u64, 0, 0, 0, 0);
+    let mut prompts = HashSet::new();
+    let mut score = ChrF::default();
+    for clip in source {
+        let config = Config {
+            mode: Mode::File,
+            tracks: vec![Track {
+                name: "FLEURS".into(),
+                language: language.into(),
+            }],
+            translate,
+            input: Some(clip.path.clone()),
+            audio_track: None,
+            initial_gain: vec![],
+            text: String::new(),
+            output: None,
+        };
+        let assets = Assets {
+            speech: SpeechModel::Files(".build/Models".into()),
+            translations: "Vendor/Models".into(),
+        };
+        let start = Instant::now();
+        let job = Studio::start(config, assets)?;
+        let state = loop {
+            let view = job.snapshot();
+            if view.done {
+                break view;
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                job.stop();
+                return Err("Timed out processing a clip".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        if !state.error.is_empty() {
+            return Err(state.error.into());
+        }
+        let cues = job.cues();
+        let mut original = String::new();
+        let mut translated = String::new();
+        for cue in cues {
+            invalid += usize::from(cue.start >= cue.end || cue.end > state.duration_ms);
+            original.push_str(&cue.original);
+            original.push(' ');
+            translated.push_str(&cue.translated);
+            translated.push(' ');
+        }
+        elapsed.push(start.elapsed().as_secs_f64() * 1000.);
+        audio_ms += state.duration_ms;
+        let expected = tokens(&clip.normalized);
+        let actual = tokens(&original);
+        empty += usize::from(actual.is_empty());
+        words += expected.len();
+        word_errors += distance(&expected, &actual);
+        let letters = |list: &[String]| list.concat().chars().collect::<Vec<_>>();
+        let expected = letters(&expected);
+        chars += expected.len();
+        char_errors += distance(&expected, &letters(&actual));
+        if translate {
+            missing += usize::from(translated.trim().is_empty());
+            if let Some(reference) = references.get(&clip.id) {
+                paired += 1;
+                prompts.insert(clip.id);
+                score.add(reference, &translated);
+            }
+        }
+    }
+    if words == 0 || audio_ms == 0 {
+        return Err("Empty reference or audio".into());
+    }
+    let first = elapsed[0];
+    elapsed.sort_by(f64::total_cmp);
+    let percentile = |p: usize| elapsed[(elapsed.len() * p).div_ceil(100) - 1];
+    let ms = elapsed.iter().sum::<f64>();
+    println!(
+        "{}",
+        json!({
+            "language": language, "clips": source.len(), "audio_ms": audio_ms,
+            "total_ms": ms, "real_time_factor": ms / audio_ms as f64, "first_ms": first,
+            "p50_ms": percentile(50), "p95_ms": percentile(95),
+            "word_errors": word_errors, "words": words, "wer_percent": word_errors as f64 * 100. / words as f64,
+            "character_errors": char_errors, "characters": chars, "cer_percent": char_errors as f64 * 100. / chars as f64,
+            "empty_transcripts": empty, "invalid_cues": invalid,
+            "paired_clips": paired, "paired_prompts": prompts.len(),
+            "chrf2": (paired > 0).then(|| score.score()), "empty_translations": translate.then_some(missing)
+        })
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let base = PathBuf::from(args.next().ok_or("Expected FLEURS root")?);
+    let split = args.next().ok_or("Expected dev or test")?;
+    let limit = args
+        .next()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    let translate = match args.next().as_deref() {
+        None => true,
+        Some("--asr-only") => false,
+        _ => return Err("Expected --asr-only or no flag".into()),
+    };
+    if args.next().is_some() || !matches!(split.as_str(), "dev" | "test") || limit == 0 {
+        return Err("Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE [--asr-only]]".into());
+    }
+    let ru = corpus(&base.join("ru").join(&split))?;
+    let en = corpus(&base.join("en").join(&split))?;
+    evaluate(&ru[..limit.min(ru.len())], &en, "ru", translate)?;
+    evaluate(&en[..limit.min(en.len())], &ru, "en", translate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_metrics_include_deletions_and_substitutions() {
+        assert_eq!(tokens("Ёлка, TEST 42!"), ["елка", "test", "42"]);
+        assert_eq!(distance(&tokens("one two three"), &tokens("two four")), 2);
+        assert_eq!(distance(&tokens("hello"), &[]), 1);
+        assert_eq!(distance(&[], &tokens("hello")), 1);
+    }
+
+    #[test]
+    fn chrf_ignores_whitespace_but_counts_case_and_clips_repeated_grams() {
+        let mut metric = ChrF::default();
+        metric.add("абв г д", "абвгд");
+        assert!((metric.score() - 100.).abs() < 1e-9);
+        let mut repeated = ChrF::default();
+        repeated.add("A", "AAAAAA");
+        assert_eq!(repeated.counts[0], (1, 6, 1));
+        repeated.add("A", "a");
+        assert!(repeated.score() > 0. && repeated.score() < 50.);
+    }
+}

@@ -6,5 +6,7 @@
   <key>CFBundleName</key><string>DickTator Studio Check</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Проверка записи двух тестовых сигналов DickTator из собственных процессов.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Проверка микрофона вместе с двумя тестовыми источниками звука. Временные дорожки удаляются после проверки.</string>
 </dict>
 </plist>

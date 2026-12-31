@@ -2,11 +2,11 @@
 //! No discovery or network features are linked into the translation engine.
 mod context;
 
-use crate::weights::Weights;
+use crate::weights::{Weights, verified_file};
 use fxtranslate::engine::Engine;
 use ruzstd::decoding::StreamingDecoder;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path, sync::Arc};
+use std::{io::Read, path::Path, sync::Arc};
 
 const MANIFEST: &str = include_str!("../../Resources/Translations.lock");
 const CORRUPT: &str = "Проверь целостность файлов перевода";
@@ -52,7 +52,7 @@ pub fn text_language(value: &str) -> Option<&'static str> {
     }
 }
 
-fn weighted_file(root: &Path, name: &str) -> Result<Archive, &'static str> {
+fn weighted_file(root: &Path, name: &str, retain: bool) -> Result<Archive, &'static str> {
     let mut row = MANIFEST
         .lines()
         .map(|s| s.split_ascii_whitespace())
@@ -65,15 +65,13 @@ fn weighted_file(root: &Path, name: &str) -> Result<Archive, &'static str> {
         .ok_or(CORRUPT)?
         .parse::<u64>()
         .map_err(|_| CORRUPT)?;
-    let mut bytes = Vec::new();
-    fs::File::open(root.join(format!("{name}.zst")))
-        .map_err(|_| MISSING)?
-        .take(48 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|_| CORRUPT)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != compressed {
-        return Err(CORRUPT);
-    }
+    let bytes = verified_file(
+        &root.join(format!("{name}.zst")),
+        compressed,
+        retain,
+        MISSING,
+        CORRUPT,
+    )?;
     Ok(Archive { bytes, plain, size })
 }
 
@@ -100,9 +98,14 @@ impl Translator {
             "en" => ("enru", &EN_RU),
             _ => return Err("Выбери русский или английский язык"),
         };
-        let model = weighted_file(root, &format!("model.{pair}.intgemm.alphas.bin"))?;
-        let vocab = weighted_file(root, &format!("vocab.{pair}.spm"))?;
-        let lex = weighted_file(root, &format!("lex.50.50.{pair}.s2t.bin"))?;
+        let current = weights.current();
+        let read = |name: &str| weighted_file(root, name, current.is_none());
+        let model = read(&format!("model.{pair}.intgemm.alphas.bin"))?;
+        let vocab = read(&format!("vocab.{pair}.spm"))?;
+        let lex = read(&format!("lex.50.50.{pair}.s2t.bin"))?;
+        if let Some(ready) = current {
+            return Ok(Self(ready));
+        }
         // Every archive is digest-checked on every request. Decompression
         // and int8 weight packing are done only once while the pair is warm.
         weights
@@ -140,6 +143,7 @@ pub fn verify(root: &Path) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn plain_text_direction_ignores_addresses_and_leaves_ambiguous_input_alone() {
         for text in [
@@ -164,7 +168,7 @@ mod tests {
     fn only_known_models_are_read() {
         let missing = Path::new("not-a-model-directory");
         assert!(Translator::load(missing, "de").is_err());
-        assert!(weighted_file(missing, "unknown").is_err());
+        assert!(weighted_file(missing, "unknown", true).is_err());
         assert!(Translator::load(missing, "en").is_err());
     }
 
