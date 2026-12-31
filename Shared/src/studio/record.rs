@@ -172,10 +172,12 @@ pub(super) fn collect(
     folder: Option<&Path>,
     rx: Receiver<Packet>,
     speech: SyncSender<Block>,
+    checkpoints: Option<SyncSender<u64>>,
 ) -> Result<()> {
     let mut sources: Vec<Option<Source>> = (0..count).map(|_| None).collect();
     let mut behind = false;
     let mut checked = Duration::ZERO;
+    let mut next_checkpoint = 5_000;
     loop {
         let packet = match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(packet) => Some(packet),
@@ -195,6 +197,24 @@ pub(super) fn collect(
                 if source.duration() < target {
                     control.lock().view.meters[source.index].level = 0;
                     source.pad(target, &speech, &mut behind)?;
+                }
+            }
+            // Never let a slow checkpoint or an unavailable disk delay
+            // recording. Publish only audio covered by every WAV header.
+            if let Some(tx) = &checkpoints
+                && now.as_millis() >= u128::from(next_checkpoint)
+            {
+                let through = sources
+                    .iter()
+                    .map(|s| {
+                        s.as_ref()
+                            .and_then(|s| s.wav.as_ref())
+                            .map_or(0, Wave::flushed_ms)
+                    })
+                    .min()
+                    .unwrap_or_default();
+                if through >= next_checkpoint && tx.try_send(through).is_ok() {
+                    next_checkpoint = through + 15_000;
                 }
             }
         }

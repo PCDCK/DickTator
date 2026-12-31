@@ -55,6 +55,7 @@ struct StudioConfig: Encodable {
 struct StudioSnapshot: Decodable, Equatable {
   struct Restored: Decodable, Equatable {
     let audio: Bool
+    let recovery: Bool
     let tracks: [StudioTrack]
   }
   struct Meter: Decodable, Equatable {

@@ -21,6 +21,8 @@ const LIMIT: u64 = 32 * 1024 * 1024;
 struct Document<T, C> {
     version: u32,
     audio: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recovery: bool,
     duration_ms: u64,
     tracks: T,
     cues: C,
@@ -29,6 +31,7 @@ struct Document<T, C> {
 #[derive(Clone, Debug, Serialize)]
 pub struct Restored {
     pub audio: bool,
+    pub recovery: bool,
     pub tracks: Vec<Track>,
 }
 
@@ -55,9 +58,21 @@ pub(super) fn save_as(
     tracks: &[Track],
     cues: &[Cue],
 ) -> Result<()> {
+    let json = encode(mode, duration_ms, tracks, cues, false)?;
+    export::write_file(folder, name, &json)
+}
+
+pub(super) fn encode(
+    mode: Mode,
+    duration_ms: u64,
+    tracks: &[Track],
+    cues: &[Cue],
+    recovery: bool,
+) -> Result<String> {
     let data = Document {
         version: VERSION,
         audio: mode == Mode::Record,
+        recovery,
         duration_ms,
         tracks,
         cues,
@@ -66,7 +81,7 @@ pub(super) fn save_as(
     if json.len() as u64 > LIMIT {
         return Err("Проект слишком большой. Текст и субтитры сохранены отдельно.");
     }
-    export::write_file(folder, name, &json)
+    Ok(json)
 }
 
 fn read(path: &Path) -> Result<Document<Vec<Track>, Vec<Cue>>> {
@@ -126,15 +141,21 @@ impl Studio {
             && (0..tracks.len())
                 .all(|track| regular_file(&folder.join(export::wave_name(track, 1))));
         let mode = if audio { Mode::Record } else { Mode::Live };
+        let duration_ms = if doc.recovery && audio {
+            super::recovery::duration(folder, tracks.len(), doc.duration_ms)
+        } else {
+            doc.duration_ms
+        };
         let mut view = Snapshot {
             done: true,
             count: doc.cues.len(),
             has_translation: doc.cues.iter().any(|c| !c.translated.is_empty()),
-            duration_ms: doc.duration_ms,
+            duration_ms,
             recent: doc.cues[doc.cues.len().saturating_sub(12)..].to_vec(),
             folder: Some(folder.to_path_buf()),
             restored: Some(Restored {
                 audio,
+                recovery: doc.recovery,
                 tracks: tracks.clone(),
             }),
             ..Default::default()

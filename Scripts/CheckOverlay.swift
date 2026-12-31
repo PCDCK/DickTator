@@ -305,6 +305,17 @@ import SwiftUI
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")
+    if let recovery = ProcessInfo.processInfo.environment["DICKTATOR_TEST_RECOVERY"] {
+      files.selectAudio(URL(fileURLWithPath: recovery))
+      files.start()
+      let until = Date().addingTimeInterval(10)
+      while files.running && Date() < until { wait(0.05) }
+      precondition(files.reviewable && files.expanded && files.error.isEmpty)
+      precondition(files.snapshot.restored?.recovery == true && !files.history.isEmpty)
+      precondition(files.message.contains("восстановлена"))
+      print("Interrupted recording opened · \(files.snapshot.durationMs) ms · \(files.history.count) phrases")
+      files.suspend()
+    }
     let subs = temp.appendingPathComponent("Титры.VTT")
     let example = "WEBVTT\n\n00:01.002 --> 00:03.004 align:start\nСегодня хорошая погода.\n"
     try example.write(to: subs, atomically: true, encoding: .utf8)

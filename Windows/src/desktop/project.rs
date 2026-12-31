@@ -739,6 +739,8 @@ impl Project {
                 if state.error != "Обработка отменена" {
                     self.notice = state.error.as_str().into();
                 }
+            } else if state.restored.as_ref().is_some_and(|r| r.recovery) {
+                self.notice = "Запись восстановлена. Последние фразы могут отсутствовать.".into();
             } else if state.count == 0 {
                 self.notice = if self.mode.streams() && state.meters.iter().all(|m| !m.active) {
                     "Нет звука. Проверь источник и разрешения.".into()

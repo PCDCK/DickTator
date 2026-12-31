@@ -6,7 +6,7 @@
 use dicktator_core::studio::{Assets, Config, Mode, SpeechModel, Studio, Track};
 use std::{
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +15,20 @@ const SOURCES: [(u32, usize, &str); 3] = [(16000, 1, "ru"), (48000, 2, "en"), (4
 const STEP: u64 = 50;
 const PERIOD: u64 = 10_000;
 const HOUR: u64 = 3_600_000;
+
+fn recovery_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .filter(|p| {
+            p.file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("recovery-")
+                && p.extension().is_some_and(|ext| ext == "dicktator")
+        })
+        .collect()
+}
 
 fn main() {
     let folder = PathBuf::from(env::args_os().nth(1).expect("synthetic speech directory"))
@@ -75,6 +89,11 @@ fn main() {
     for ms in (0..length).step_by(STEP as usize) {
         if ms == PERIOD {
             assert!(session.set_gain(2, 50));
+            let files = recovery_files(session.snapshot().folder.as_deref().unwrap());
+            assert_eq!(files.len(), 1);
+            let restored = Studio::open_project(&files[0]).unwrap().snapshot();
+            assert!(restored.restored.unwrap().recovery);
+            assert!((5_000..=ms + 500).contains(&restored.duration_ms));
         }
         if ms == length / 2 {
             session.pause(true);
@@ -126,6 +145,7 @@ fn main() {
     assert!(state.error.is_empty(), "{}", state.error);
     assert!(state.duration_ms.abs_diff(length) < 500);
     let dir = state.folder.unwrap();
+    assert!(recovery_files(&dir).is_empty());
     println!(
         "{} cues · {} ms · {}",
         state.count,

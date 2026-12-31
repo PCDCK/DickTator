@@ -8,6 +8,7 @@ mod document;
 mod export;
 mod playback;
 mod record;
+mod recovery;
 mod revision;
 mod speech;
 mod subtitles;
@@ -367,7 +368,8 @@ impl Studio {
         thread::Builder::new()
             .name("studio".into())
             .spawn(move || {
-                let outcome = speech::run(&config, assets, &worker, rx);
+                let mut recovery = recovery::Recovery::default();
+                let outcome = speech::run(&config, assets, &worker, rx, &mut recovery);
                 worker.stop();
                 let mut state = worker.lock();
                 if let Err(error) = outcome
@@ -386,6 +388,9 @@ impl Studio {
                     let duration_ms = state.view.duration_ms;
                     drop(state);
                     let result = export::save(&dir, mode, &config.tracks, &cues, duration_ms);
+                    if result.is_ok() {
+                        recovery.clear();
+                    }
                     state = worker.lock();
                     if let Err(error) = result {
                         state.view.error = error.into();

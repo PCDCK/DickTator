@@ -390,7 +390,9 @@ struct StudioLane: Identifiable, Equatable {
         history = try session.cues()
       }
       error = state.error == "Обработка отменена" ? "" : state.error
-      if state.count == 0 && error.isEmpty && state.error.isEmpty {
+      if state.restored?.recovery == true && error.isEmpty {
+        message = "Запись восстановлена. Последние фразы могут отсутствовать."
+      } else if state.count == 0 && error.isEmpty && state.error.isEmpty {
         message = state.meters.contains(where: \.active) || page == .file
           ? "Речь не распознана. Проверь язык и уровень звука."
           : "Нет звука. Проверь источник и разрешения."

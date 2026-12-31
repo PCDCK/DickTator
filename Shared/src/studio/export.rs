@@ -168,6 +168,11 @@ impl Wave {
         }
         Ok(())
     }
+
+    pub(super) fn flushed_ms(&self) -> u64 {
+        (self.part as u64 - 1) * 3_600_000
+            + u64::from(self.flushed) * 1_000 / u64::from(self.spec.sample_rate)
+    }
 }
 
 impl Drop for Wave {

@@ -132,6 +132,7 @@ pub(super) fn run(
     assets: Assets,
     control: &Control,
     rx: mpsc::Receiver<record::Packet>,
+    recovery: &mut super::recovery::Recovery,
 ) -> Result<()> {
     let (send, speech) = mpsc::sync_channel(1024);
     if !config.mode.streams() {
@@ -149,8 +150,19 @@ pub(super) fn run(
     // load than the raw audio queue holds, especially with several sources.
     thread::scope(|scope| {
         let count = config.tracks.len();
+        let checkpoints = folder.as_deref().and_then(|dir| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .name("studio-recovery".into())
+                .spawn_scoped(scope, move || {
+                    recovery.listen(dir, control, &config.tracks, rx)
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        let dir = folder.as_deref();
         let writer = scope.spawn(move || {
-            let result = record::collect(control, count, folder.as_deref(), rx, send);
+            let result = record::collect(control, count, dir, rx, send, checkpoints);
             control.stop();
             result
         });
