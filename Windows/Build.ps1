@@ -66,7 +66,9 @@ foreach ($row in $translations) {
 if ($PrepareOnly) { return }
 
 Push-Location $PSScriptRoot
+$previousTrim = $env:CARGO_PROFILE_RELEASE_TRIM_PATHS
 try {
+    $env:CARGO_PROFILE_RELEASE_TRIM_PATHS = 'object'
     $options = @('--release', '--locked', '--target', $Target, '--target-dir', 'target')
     & cargo test @options --manifest-path ../Shared/Cargo.toml -- --include-ignored
     if ($LASTEXITCODE -ne 0) { throw 'Shared speech tests failed' }
@@ -105,5 +107,6 @@ try {
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
     Write-Host "$zip  $hash"
 } finally {
+    $env:CARGO_PROFILE_RELEASE_TRIM_PATHS = $previousTrim
     Pop-Location
 }

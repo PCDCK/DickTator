@@ -15,7 +15,7 @@
 
 The models ship with the app. Recording, speech recognition and translation run on your computer without a connection, account or subscription. The interface is in Russian. Both apps use a shared Rust engine. The Windows client is written in Rust and the Mac client uses SwiftUI and AppKit for native windows, menus and permissions.
 
-> This guide covers **0.4.0-preview.1**. The [stable 0.3 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.3) provides dictation and manual update checks. Choose a 0.4 or newer build for the studio.
+> This guide covers **0.5.0-preview.1**. The [stable 0.4 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.4) provides dictation with a microphone test and manual copy. Choose a Studio preview for recording, captions, file import and translation. On Mac, upgrade from 0.4.0-preview.1 by installing the new DMG manually. Updating to stable 0.4 would take you back to dictation only.
 
 ![Recording a microphone and an app with live translation on macOS](Design/Studio-macOS.png)
 
@@ -95,6 +95,8 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 ## Dictation
 
 In **Диктовка** (Dictation), select a microphone, language and key. Click a blank test field. Hold **F8** on Windows or **right ⌥ Option** on Mac, wait for **Слушаю** (Listening), say a phrase and release. **Esc** cancels the phrase. Stop recording or live captions before using dictation.
+
+On Mac, you can also open **Проверить диктовку…** (Test dictation) in the microphone menu. Locking your Mac clears the test field. If you see **Микрофон отключён** (Microphone disconnected), reconnect it or choose another input.
 
 Automatic insertion is optional. If you see **Текст готов** (Text ready), click **Скопировать** (Copy) within 30 seconds. For **Проверь вставку** (Check insertion), inspect the editor first. DickTator never retries insertion automatically or presses Enter. Check names, dates and numbers before sending.
 

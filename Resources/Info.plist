@@ -30,9 +30,9 @@
             <key>LSItemContentTypes</key><array><string>ru.elaylama.dicktator.project</string></array>
         </dict>
     </array>
-    <key>CFBundleShortVersionString</key><string>0.4.0</string>
+    <key>CFBundleShortVersionString</key><string>0.5.0</string>
     <key>DickTatorPreview</key><integer>1</integer>
-    <key>CFBundleVersion</key><string>6</string>
+    <key>CFBundleVersion</key><string>7</string>
     <key>LSFileQuarantineEnabled</key><true/>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>

@@ -31,6 +31,7 @@ jobs:
         run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy
       - name: Check the shared Rust core and the macOS bridge
         run: |
+          python3 Scripts/check-version.py
           ./Scripts/prepare.sh
           cargo fmt --manifest-path Shared/Cargo.toml --check
           cargo test --manifest-path Shared/Cargo.toml --all-features --release --locked --offline -- --include-ignored

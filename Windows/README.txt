@@ -1,4 +1,4 @@
-DickTator для Windows x64 · 0.4.0-preview.1
+DickTator для Windows x64 · 0.5.0-preview.1
 
 Распакуй весь ZIP в одну папку и открой DickTator.exe. Оставь рядом папки
 Translations и Licenses. Интернет, установщик и права администратора не нужны.
@@ -79,7 +79,7 @@ Ctrl+1…5 меняет вкладки. Ctrl+Enter запускает или о�
 остановится, временный текст и несохранённые изменения очистятся. Заверши
 приложение через «Выйти» и дождись закрытия файлов перед извлечением диска.
 
-DickTator for Windows x64 · 0.4.0-preview.1
+DickTator for Windows x64 · 0.5.0-preview.1
 
 Extract the entire ZIP and keep Translations and Licenses beside DickTator.exe.
 This unsigned preview runs locally without an installer or administrator rights.

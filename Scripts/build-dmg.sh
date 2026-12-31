@@ -7,9 +7,15 @@ if [[ ! -x "$packager" ]]; then
     echo "Install dmgbuild first. See CONTRIBUTING.md." >&2
     exit 1
 fi
-./Build.command --release
+# Avoid embedding paths from the build machine in Rust diagnostics.
+CARGO_PROFILE_RELEASE_TRIM_PATHS=object ./Build.command --release
 out="$PWD/.build/release-package"
 app="$out/DickTator.app"
+binary="$app/Contents/MacOS/DickTator"
+if LC_ALL=C grep -aFq -e "$PWD/" -e "$(pwd -P)/" -e "$HOME/" "$binary"; then
+    echo "Local build path found in the application. Stopping before packaging." >&2
+    exit 1
+fi
 stage="$(mktemp -d "$PWD/.build/dmg.XXXXXX")"
 swift Scripts/InstallerBackground.swift "$stage"
 "$packager" -s Scripts/dmg-settings.py -D "app=$app" -D "background=$stage/Install.png" \
