@@ -161,6 +161,20 @@ final class StudioSession: @unchecked Sendable {
     return try JSONDecoder().decode([Int].self, from: Data(json.utf8))
   }
 
+  func nearestRow(at position: Int, solo: Int, matches: [Int]?) -> Int? {
+    guard let ms = UInt64(exactly: position), let track = Int32(exactly: solo) else { return nil }
+    let row: Int
+    if let matches {
+      guard !matches.isEmpty else { return nil }
+      row = matches.withUnsafeBufferPointer {
+        studio_nearest_row(handle, ms, track, $0.baseAddress, $0.count)
+      }
+    } else {
+      row = studio_nearest_row(handle, ms, track, nil, 0)
+    }
+    return row >= 0 ? row : nil
+  }
+
   func save(to folder: URL) throws {
     if let error = studio_export(handle, folder.path) { throw StudioError(Self.take(error)) }
   }

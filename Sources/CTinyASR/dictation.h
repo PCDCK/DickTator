@@ -33,6 +33,10 @@ char *studio_snapshot(const studio_handle *);
 char *studio_waveform(const studio_handle *);
 char *studio_cues(const studio_handle *, const char *query);
 char *studio_cue_indices(const studio_handle *, const char *query);
+// Return the closest visible row, or -1. Track -1 selects the whole mix.
+// Pass NULL and 0 for no filter, otherwise borrow count original cue indices.
+intptr_t studio_nearest_row(const studio_handle *, uint64_t at_ms, int32_t track,
+                            const size_t *rows, size_t count);
 char *studio_audio_tracks(const char *path, char **error);
 // 1 = Russian, 2 = English, 0 = ambiguous or no letters.
 uint8_t studio_text_language(const char *text);

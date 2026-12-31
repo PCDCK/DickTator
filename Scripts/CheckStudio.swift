@@ -339,6 +339,16 @@ import Foundation
     if hasSpeech {
       let cues = try session.cues()
       precondition(Set(cues.map(\.track)) == [0, 1])
+      for track in 0...1 {
+        let indices = cues.indices.filter { cues[$0].track == track }
+        let last = indices.last!
+        let ms = cues[last].start
+        precondition(opened.nearestRow(at: ms, solo: track, matches: nil) == last)
+        precondition(opened.nearestRow(at: ms, solo: track, matches: indices) == indices.count - 1)
+        precondition(opened.nearestRow(at: ms, solo: 1 - track, matches: indices) == nil)
+      }
+      precondition(opened.nearestRow(at: 0, solo: -1, matches: []) == nil)
+      print("Located cues in solo and search results without playback")
       precondition(cues.allSatisfy { !$0.translated.isEmpty })
       try opened.revise([StudioCorrection(index: 0, original: "Правка", translated: "Edit")],
                         destination: nil)

@@ -1,0 +1,42 @@
+name: Index public macOS releases
+
+on:
+  release:
+    types: [published, edited, released, prereleased, unpublished, deleted]
+  workflow_dispatch:
+  schedule:
+    - cron: '12 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency: release-index
+
+jobs:
+  index:
+    if: github.repository == 'elaylama/DickTator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Export only published macOS release metadata to release-index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo='repos/elaylama/DickTator'
+          gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -eS '[.[][] | select(.draft == false and .published_at != null)
+              | {id, tag_name, name, body, published_at, prerelease,
+                 assets: [.assets[] | select(.name == "DickTator.dmg" or .name == "DickTator.dmg.sha256")
+                          | {name, size, state, digest}]}
+              | select(.assets | length > 0)] | sort_by(.published_at, .id)' > releases.json
+          endpoint="$repo/contents/releases.json"
+          current=$(gh api "$endpoint?ref=release-index" --jq .sha)
+          if [[ "$(git hash-object releases.json)" == "$current" ]]; then
+            echo "Public release index is up to date"
+            exit 0
+          fi
+          base64 -w0 releases.json > index.b64
+          gh api --silent --method PUT "$endpoint" -f branch=release-index -f sha="$current" \
+            -f message="Refresh public macOS release index" -F content=@index.b64

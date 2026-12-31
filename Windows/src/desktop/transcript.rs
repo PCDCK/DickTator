@@ -33,6 +33,7 @@ enum Part {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
     offset: u32,
+    plain_offset: u32,
     width: u32,
     start: u64,
     end: u64,
@@ -45,6 +46,7 @@ pub struct Transcript {
     parts: Vec<(Part, usize)>,
     markers: Vec<Marker>,
     units: u32,
+    plain_units: u32,
 }
 
 impl Transcript {
@@ -76,15 +78,21 @@ impl Transcript {
         self.parts.clear();
         self.markers.clear();
         self.units = 0;
+        self.plain_units = 0;
     }
     pub fn timestamp_at(&self, offset: u32) -> Option<u64> {
         let end = self.markers.partition_point(|mark| mark.offset <= offset);
         let mark = self.markers.get(end.checked_sub(1)?)?;
         (offset - mark.offset <= mark.width).then_some(mark.start)
     }
-    pub fn phrase_at(&self, offset: u32) -> usize {
+    pub fn range(&self, row: usize, rich: bool) -> Option<(u32, u32)> {
+        let mark = self.markers.get(row)?;
+        let start = if rich { mark.offset } else { mark.plain_offset };
+        Some((start, start + mark.width))
+    }
+    pub fn phrase_at(&self, offset: u32, rich: bool) -> usize {
         self.markers
-            .partition_point(|mark| mark.offset <= offset)
+            .partition_point(|mark| (if rich { mark.offset } else { mark.plain_offset }) <= offset)
             .saturating_sub(1)
     }
 
@@ -101,12 +109,15 @@ impl Transcript {
     fn push(&mut self, part: Part, text: &str) {
         self.plain.push_str(text);
         self.parts.push((part, self.plain.len()));
-        // Rich Edit counts a paragraph separator as one UTF-16 unit.
-        self.units += if matches!(part, Part::Break) {
-            1
-        } else {
-            text.encode_utf16().filter(|&unit| unit != 13).count() as u32
-        };
+        // The standard Edit fallback expands newlines to CRLF. In Rich Edit
+        // a paragraph break is one unit and embedded CRs are stripped.
+        for unit in text.encode_utf16() {
+            self.plain_units += 1 + u32::from(unit == 10);
+            self.units += u32::from(unit != 13);
+        }
+        if matches!(part, Part::Break) {
+            self.units -= 1; // "\n\n" becomes one RTF paragraph.
+        }
     }
 
     fn line(
@@ -126,6 +137,7 @@ impl Transcript {
         if let Some((start, end)) = interval {
             self.markers.push(Marker {
                 offset: self.units,
+                plain_offset: self.plain_units,
                 width: time.len() as u32,
                 start,
                 end,
@@ -444,6 +456,23 @@ mod tests {
         assert!(at(3900, None).is_empty());
         let second = "00:00:01\tпример\n🙂\nexample\n".encode_utf16().count() as u32;
         assert_eq!(t.timestamp_at(second), Some(2400));
+    }
+
+    #[test]
+    fn reveal_and_edit_agree_on_the_row_in_both_native_controls() {
+        let mut t = Transcript::default();
+        t.line(&[], 1, Some((0, 500)), "🙂\nтест", "line");
+        t.line(&[], 1, Some((501, 999)), "да", "yes");
+        let rich = "00:00:00\t🙂\nтест\nline\n".encode_utf16().count() as u32;
+        let plain = "00:00:00\t🙂\r\nтест\r\nline\r\n\r\n"
+            .encode_utf16()
+            .count() as u32;
+        for (is_rich, at) in [(true, rich), (false, plain)] {
+            assert_eq!(t.range(1, is_rich), Some((at, at + 8)));
+            assert_eq!(t.phrase_at(at - 1, is_rich), 0);
+            assert_eq!(t.phrase_at(at, is_rich), 1);
+            assert_eq!(t.range(2, is_rich), None);
+        }
     }
 
     #[test]

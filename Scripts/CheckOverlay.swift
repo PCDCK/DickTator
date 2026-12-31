@@ -195,6 +195,57 @@ private final class PendingAudioInput: StudioInput {
     print("menu selections and availability OK")
   }
 
+  // No device access. Make two one-second PCM tracks and seek in a
+  // filtered timeline without playing either of them.
+  static func checkLocator(_ files: StudioJob, temp: URL) throws {
+    let folder = temp.appendingPathComponent("Timeline")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    var wave = Data("RIFF$\u{7d}\0\0WAVEfmt \u{10}\0\0\0\u{1}\0\u{1}\0".utf8)
+    wave.append(contentsOf: [0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0])
+    wave.append(Data("data\0\u{7d}\0\0".utf8))
+    precondition(wave.count == 44)
+    wave.append(Data(count: 32000))
+    for i in 1...2 {
+      try wave.write(to: folder.appendingPathComponent("track-0\(i).wav"))
+    }
+    let manifest = folder.appendingPathComponent("session.dicktator")
+    let cues = (0..<900).map { i in
+      let name = i % 2 == 0 ? "Левая" : "Правая"
+      return """
+      {"track":\(i % 2),"start":\(i),"end":\(i + 1),"original":"\(name) \(i)","translated":""}
+      """
+    }.joined(separator: ",")
+    try """
+    {"version":1,"audio":true,"duration_ms":1000,"tracks":[
+      {"name":"A","language":"ru"},{"name":"B","language":"ru"}],"cues":[\(cues)]}
+    """.write(to: manifest, atomically: true, encoding: .utf8)
+    files.selectAudio(manifest)
+    files.start()
+    let until = Date().addingTimeInterval(15)
+    while files.running && Date() < until { wait(0.05) }
+    precondition(files.reviewable && files.expanded && files.history.count == 900, files.error)
+    files.seek(800)
+    precondition(files.locate() == 800 && files.positionMs == 800 && !files.playing)
+    files.isolate(1)
+    precondition(files.locatedRow == nil)
+    files.seek(1_000)
+    files.query = "правая"
+    precondition(files.searchPending && files.locate() == nil)
+    while files.searchPending && Date() < until { wait(0.02) }
+    precondition(files.matches?.count == 450 && files.locate() == 449)
+    files.isolate(0)
+    precondition(files.locate() == nil && files.noMatchOnTrack)
+    files.isolate(-1)
+    precondition(!files.noMatchOnTrack && files.locate() == 449)
+    precondition(files.query == "правая" && files.positionMs == 1000 && !files.playing)
+    files.editVisible(at: files.locatedRow!)
+    precondition(files.editing == 899 && files.draft?.original == "Правая 899")
+    files.endEditing()
+    files.suspend()
+    precondition(files.locatedRow == nil && files.history.isEmpty && files.matches == nil)
+    print("Located and edited the correct row across 900 cues, two tracks and a search filter")
+  }
+
   static func checkLargeTranscript(_ files: StudioJob, temp: URL) throws {
     let input = temp.appendingPathComponent("Large.srt")
     var source = ""
@@ -473,6 +524,7 @@ private final class PendingAudioInput: StudioInput {
     let unchanged = try String(contentsOf: duplicates, encoding: .utf8)
     precondition(unchanged == repeated)
     print("Repeated subtitle kept its original index after search")
+    try checkLocator(files, temp: temp)
     try checkLargeTranscript(files, temp: temp)
     if let recovery = ProcessInfo.processInfo.environment["DICKTATOR_TEST_RECOVERY"] {
       files.selectAudio(URL(fileURLWithPath: recovery))
