@@ -1,0 +1,177 @@
+name: Publish DickTator Studio preview
+
+on:
+  push:
+    branches: ['publish/studio-v0.5.0-preview.1']
+    paths: ['.github/workflows/publish-studio.yml']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_REPO: PCDCK/DickTator
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: '0f84aeef71a60ff9182cc99bb0b15450098cf644'
+      TAG: 'v0.5.0-preview.1'
+    steps:
+      - name: Download both verified builds and their tested audio check
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/52970768993" |
+            jq -e '.status == "completed" and .conclusion == "success" and .event == "push" and .head_sha == "f1af8a98b1016a4793e0db38fdc1a9d2d231c39d" and .path == ".github/workflows/installed-preview.yml" and .head_branch == "publish/studio-v0.5.0-preview.1" and .head_repository.full_name == "PCDCK/DickTator"'
+          gh api "repos/$GH_REPO/actions/runs/52970777288" |
+            jq -e '.status == "completed" and .conclusion == "success" and .event == "push" and .head_sha == "b41b6cf1428c83a2d1f0f3b73ad0bee29b5ac12f" and .path == ".github/workflows/measure-output.yml" and .head_branch == "qa/studio-audio-0.5.0-preview.1" and .head_repository.full_name == "PCDCK/DickTator"'
+          mkdir dist
+          get_build() {
+            local run=$1 workflow=$2 name=$3
+            gh api "repos/$GH_REPO/actions/runs/$run" |
+              jq -e --arg sha "$SOURCE_SHA" --arg path ".github/workflows/$workflow.yml" '
+                .status == "completed" and .conclusion == "success"
+                and .event == "push" and .path == $path and .head_sha == $sha
+                and .head_branch == "studio/quality-0.5" and .head_repository.full_name == "PCDCK/DickTator"'
+            gh run download "$run" --repo "$GH_REPO" --name "$name" --dir dist
+          }
+          get_build 52969174102 windows DickTator-windows-x64
+          get_build 52969174141 macos DickTator-macos-arm64
+          gh run download 52970777288 --repo "$GH_REPO" --name DickTator-AudioCheck --dir dist
+          cd dist
+          test "$(find . -type f | wc -l)" -eq 6
+          test -z "$(find . -type l -print -quit)"
+          for file in DickTator-windows-x64.zip DickTator.dmg DickTator-AudioCheck.zip; do
+            test -s "$file"
+            test -s "$file.sha256"
+            test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            sha256sum -c "$file.sha256"
+          done
+          echo '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5  DickTator-windows-x64.zip' | sha256sum -c -
+          echo '4edd12763ff370b035c2f494d169cbb59382afb214b1f56015711647e2088a6f  DickTator.dmg' | sha256sum -c -
+          echo '43b65e825d131714e9bbfe0276f34f43853b8190e5de716f72d313c250332085  DickTator-AudioCheck.zip' | sha256sum -c -
+          unzip -tq DickTator-AudioCheck.zip
+          unzip -tq DickTator-windows-x64.zip
+          unzip -Z1 DickTator-windows-x64.zip > ../content.txt
+          grep -Fx DickTator.exe ../content.txt
+          test "$(grep -cE '^Translations/[^/]+\.zst$' ../content.txt)" -eq 6
+          unzip -p DickTator-windows-x64.zip README.txt | grep -F '0.5.0-preview.1'
+          python3 - <<'PY'
+          with open("DickTator.dmg", "rb") as disk:
+              disk.seek(-512, 2)
+              assert disk.read(4) == b"koly"
+          PY
+      - name: Stage the six release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          Локальная запись, диктовка, субтитры и перевод RU ↔ EN. Сборка для проверки из форка PCDCK. Интерфейс на русском. Модели Telegram TinyASR и Firefox Translations уже в комплекте.
+
+          | Система | Скачать | Запуск |
+          | --- | --- | --- |
+          | Windows 10 и 11 x64 | [DickTator-windows-x64.zip](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip) · [SHA-256](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip.sha256) | Распакуй весь архив и запусти `DickTator.exe`. Оставь рядом папки Translations и Licenses. |
+          | Mac с Apple silicon и macOS 14+ | [DickTator.dmg](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator.dmg) · [SHA-256](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator.dmg.sha256) | Перетащи приложение из образа в «Программы». Откроется компактная диктовка. Для записи выбери «Открыть студию». |
+
+          **Если на Mac установлена Studio 0.4 Preview**, перейди на эту сборку вручную через DMG. Предлагаемая старым клиентом стабильная 0.4 содержит только диктовку. Новая версия пропускает стабильную 0.4 и предложит 0.5 после её выхода.
+
+          [Интерфейс Windows](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/Design/Studio-Windows.png) · [Запись на Mac](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/Design/Studio-macOS.png) · [Просмотр дорожек на Mac](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/Design/Timeline-macOS.png)
+
+          ### Что изменилось с 0.4 Preview
+
+          - При прослушивании видны волны и текущие реплики всех дорожек. Можно перетянуть указатель, перейти на пять секунд в любую сторону или нажать на название дорожки, чтобы слушать её отдельно.
+          - В развёрнутой расшифровке нажми **«К фразе»** (Ctrl+J или ⌘J), чтобы найти реплику у текущей позиции с учётом поиска и выбранной дорожки. Затем можно открыть найденную фразу в редакторе.
+          - При записи со стереомикрофона движок учитывает оба канала, даже если голос есть только справа или каналы в противофазе. В WAV остаются исходные каналы с выбранным усилением и заглушением.
+          - Для импорта файлов движок обрабатывает речь без повторных черновых проходов. Модели остаются в памяти между задачами. Модели перевода загружаются при первом обращении к нужному направлению.
+          - Перевод учитывает соседние части одного предложения. Появилась поддержка SRT в UTF-16 с BOM. При переводе текста и субтитров приложение старается сохранить ссылки, адреса и фрагменты в обратных кавычках. Проверь имена, числа и смысл перевода перед публикацией.
+          - При блокировке и сне захват останавливается. Несохранённые правки реплик остаются в памяти до разблокировки. На Mac значок микрофона реагирует на диктовку во время обработки файла или перевода.
+
+          В разделе «Запись» выбери микрофон и одно или два приложения со звуком. У каждого своя дорожка WAV, язык и уровень. Для захвата по приложениям нужна сборка Windows 20348+ или macOS 14.2+. Получи согласие участников и проверь место в папке. Во время диктовки и живых субтитров аудио остаётся в памяти. Чтобы перенести проект, скопируй всю папку вместе с `session.dicktator`.
+
+          [Инструкция и проверка контрольных сумм](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/README.md) · [English guide](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/README.en.md) · [Как повторить проверки](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/TESTING.md)
+
+          ### Проверка звука без сборки проекта
+
+          [Скачать DickTator-AudioCheck.zip](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-AudioCheck.zip) · [SHA-256](https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-AudioCheck.zip.sha256) · [Исходный код проверки](https://github.com/PCDCK/DickTator/tree/b41b6cf1428c83a2d1f0f3b73ad0bee29b5ac12f/.github/output-check)
+
+          В этом необязательном наборе есть два тестовых тона и локальная страница анализа. Распакуй ZIP и открой `Check.html`. Проиграй файлы A и B в двух разных приложениях на небольшой громкости. Запиши в Studio две дорожки или добавь третью с микрофоном. Для микрофона используй наушники. По инструкции заглуши A, сделай паузу и закрой B. Затем выбери полученные WAV на странице. Она сверит частоты, тишину и временные метки без отправки файлов в сеть. Результат относится только к этой проверке. Страница не определяет, какое приложение закрылось, и не оценивает разборчивость речи.
+
+          ### Проверки и ограничения
+
+          [Windows](https://github.com/PCDCK/DickTator/actions/runs/52969174102) · [macOS](https://github.com/PCDCK/DickTator/actions/runs/52969174141) · [Проверка готовых пакетов](https://github.com/PCDCK/DickTator/actions/runs/52970768993) · [Изоляция звука двух приложений Windows](https://github.com/PCDCK/DickTator/actions/runs/52970777288)
+
+          Проверены установка и запуск в чистых средах, запись синтетических сигналов, распознавание и перевод. На Windows Server 2025 проверены два отдельных процесса, изоляция дорожек, заглушение, пауза, распознавание двух синтезированных голосов и остановка при потере источника. Для WASAPI использовалось виртуальное устройство вывода. На физическом Mac mini с macOS 26.4.1 нет входного аудиоустройства. Доступ к звуку приложений не был получен. Совместная запись двух приложений и физического микрофона на Mac требует отдельной проверки.
+
+          <details>
+          <summary>Скорость, качество и восстановление записей</summary>
+
+          ### Скорость
+
+          Для каждой платформы обе версии запустили на одной машине по два раза в порядке 0.4 Preview → 0.5 Preview → 0.5 Preview → 0.4 Preview. В таблице среднее время распознавания с переводом. Числа относятся к указанным наборам файлов.
+
+          | Условия | 0.4 Preview | 0.5 Preview |
+          | --- | ---: | ---: |
+          | Mac mini M4, Rust API, 80 WAV из FLEURS dev, 812,14 с речи | 168,75 с | 14,06 с |
+          | [Windows Server 2025, готовый EXE](https://github.com/PCDCK/DickTator/actions/runs/52970385668), 12 WAV из двух синтезированных фраз, 89,591 с речи | 22,39 с | 5,34 с |
+
+          В [предыдущем запуске на другом сервере Windows](https://github.com/PCDCK/DickTator/actions/runs/52967546847) те же 12 WAV заняли 31,48 с в 0.4 Preview и 6,18 с в Studio 0.5, ускорение 5,09×. В нём использовалась сборка до обновления инструкций GitVerse с тем же кодом приложения. Сравнение версий выполнялось внутри каждого прогона на одном сервере.
+
+          На M4 среднее пиковое потребление памяти сократилось с 903 до 361 МиБ. Отдельно на Mac измерили задержку при подаче звука по 20 мс в реальном времени.
+
+          - Диктовка, 24 файла, по 12 на язык. Медиана от последнего пакета до окончательного текста 46 мс, 95-й процентиль 147 мс.
+          - Живые субтитры для двух одновременных потоков на русском и английском, 24 пары файлов. Медиана до первого текста 1,63 с, до первого перевода 1,64 с. Отсчёт от начала WAV с начальной тишиной. Для обоих тестов захват, отрисовка окна и вставка в стороннее приложение в замер не входят.
+
+          ### Распознавание и перевод
+
+          [Методика и результаты на FLEURS](https://github.com/PCDCK/DickTator/blob/0f84aeef71a60ff9182cc99bb0b15450098cf644/TESTING.md#результаты-05-preview-на-mac-mini-m4). В итоговом прогоне 1 422 записи чтения вслух. Пустых результатов и неправильных временных интервалов нет. Набор включает одну запись, по которой ранее исправили пропуск речи.
+
+          | Язык речи | Ошибки в словах | Ошибки в символах | Оценка перевода chrF2 |
+          | --- | ---: | ---: | ---: |
+          | RU | 5,82 → 5,80 % | 1,76 → 1,81 % | 56,39 → 57,39 |
+          | EN | 8,12 → 8,04 % | 3,71 → 3,62 % | 50,34 → 53,10 |
+
+          Разница в ошибках по словам невелика. На русском доля ошибок в символах немного выросла. Более высокий chrF2 означает больше совпадений с эталонным переводом. В субтитрах возможны ошибки, например «дашешь» вместо «дашь». Перед публикацией проверь текст.
+
+          ### Запись
+
+          - На виртуальном аудиовыходе Windows два проигрывателя звучали одновременно. На каждой дорожке свой сигнал оказался сильнее соседнего минимум на 49 дБ. Отдельно проверены пауза, заглушение и остановка при закрытии источника.
+          - На Mac автономный тест с имитацией микрофона и двух приложений прошёл все пять проверок WAV в WebKit. Сигналы поступали прямо в код записи.
+          - В 61-минутном прогоне с тремя синтетическими потоками проверены 2 194 реплики, 12 файлов TXT, SRT и WebVTT, чтение по обе стороны границы часа. Максимальное относительное расхождение между дорожками 2,94 мс.
+          - После аварийной остановки и после заполнения тестового образа удалось открыть записи на обеих системах. Если место закончилось, скопируй папку на другой диск. Открой последнюю полную копию `recovery-….dicktator`. В WAV может быть больше звука, чем успело попасть в текст. Восстановление последних секунд не гарантируется.
+
+          </details>
+
+          У EXE нет подписи Authenticode. Приложение для Mac подписано ad hoc, без Developer ID и нотариализации. Контрольные суммы позволяют сверить файлы с выпуском.
+
+          ```text
+          8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5  DickTator-windows-x64.zip
+          4edd12763ff370b035c2f494d169cbb59382afb214b1f56015711647e2088a6f  DickTator.dmg
+          43b65e825d131714e9bbfe0276f34f43853b8190e5de716f72d313c250332085  DickTator-AudioCheck.zip
+          ```
+
+          [Исходный код 0f84aeef71](https://github.com/PCDCK/DickTator/tree/0f84aeef71a60ff9182cc99bb0b15450098cf644)
+          NOTES
+          gh api "repos/$GH_REPO/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[]; .tag_name != $tag)'
+          gh release create "$TAG" --repo "$GH_REPO" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            --title 'DickTator Studio 0.5.0 Preview 1 · Windows x64 и macOS' --notes-file notes.md \
+            dist/DickTator-windows-x64.zip dist/DickTator-windows-x64.zip.sha256 \
+            dist/DickTator.dmg dist/DickTator.dmg.sha256 dist/DickTator-AudioCheck.zip dist/DickTator-AudioCheck.zip.sha256
+      - name: Verify server digests before publishing the prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases?per_page=100" |
+            jq -e --arg tag "$TAG" --arg sha "$SOURCE_SHA" '
+              .[] | select(.tag_name == $tag and .draft and .prerelease and .target_commitish == $sha and (.assets | length) == 6)' > release.json
+          for file in dist/*; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg name "$(basename "$file")" --arg digest "sha256:$hash" \
+              --argjson size "$(stat -c%s "$file")" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest and .size == $size)' release.json
+          done
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e '(.draft | not) and .prerelease and (.assets | length) == 6'
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')" = "$SOURCE_SHA"
