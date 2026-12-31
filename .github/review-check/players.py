@@ -1,0 +1,302 @@
+"""Bilingual two-player verification for the portable Windows build. Hosted VM only."""
+from pathlib import Path
+import array, ctypes as C, json, math, os, subprocess, sys, time, wave
+from ctypes import wintypes as W
+
+if not (os.name == "nt" and os.getenv("RUNNER_ENVIRONMENT")=="github-hosted"
+        and os.getenv("GITHUB_REPOSITORY")=="PCDCK/DickTator"
+        and os.getenv("GITHUB_ACTOR")=="PCDCK"
+        and os.getenv("GITHUB_REF")=="refs/heads/qa/studio-ui-0.5"):
+    raise RuntimeError("Only for the disposable hosted runner")
+import winsound
+
+sys.stdout.reconfigure(encoding="utf-8",line_buffering=True)
+temp=Path(os.environ["RUNNER_TEMP"])/"two-signals"
+temp.mkdir(exist_ok=True)
+freq=[520,1380]
+if len(sys.argv)==3 and sys.argv[1]=="tone":
+    lane=int(sys.argv[2])
+    hz=freq[lane]
+    tone=temp/f"tone-{lane}.wav"
+    rate=48000
+    with wave.open(str(tone),"wb") as f:
+        f.setparams((2,2,rate,0,"NONE","NONE"))
+        data=array.array("h",(int(2400*math.sin(math.tau*hz*i/rate)) for i in range(rate) for ch in range(2)))
+        f.writeframes(data.tobytes())
+    def play():
+        winsound.PlaySound(str(tone),winsound.SND_FILENAME|winsound.SND_ASYNC|winsound.SND_LOOP|winsound.SND_NODEFAULT)
+    play()
+    limit=time.monotonic()+150
+    (temp/f"ready-{lane}").touch()
+    while not (temp/'speak').exists():
+        time.sleep(.03)
+        if time.monotonic()>limit:sys.exit(1)
+    winsound.PlaySound(None,0)
+    time.sleep(.5)
+    winsound.PlaySound(str(temp/f"speech-{lane}.wav"),winsound.SND_FILENAME|winsound.SND_NODEFAULT)
+    time.sleep(1)
+    play()
+    (temp/f"played-{lane}").touch()
+    while time.monotonic()<limit and not (temp/'done').exists() and not (temp/f"finish-{lane}").exists():time.sleep(.10)
+    winsound.PlaySound(None,0)
+    sys.exit(0)
+
+user=C.WinDLL("user32",use_last_error=True)
+Enum=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+def func(name,result,*args):
+    f=getattr(user,name)
+    f.argtypes=args
+    f.restype=result
+    return f
+enum=func('EnumWindows',W.BOOL,Enum,W.LPARAM)
+child=func('GetDlgItem',W.HWND,W.HWND,C.c_int)
+visible=func('IsWindowVisible',W.BOOL,W.HWND)
+enabled=func('IsWindowEnabled',W.BOOL,W.HWND)
+owner=func('GetWindowThreadProcessId',W.DWORD,W.HWND,C.POINTER(W.DWORD))
+send=func('SendMessageTimeoutW',C.c_ssize_t,W.HWND,W.UINT,W.WPARAM,W.LPARAM,W.UINT,W.UINT,C.POINTER(C.c_ssize_t))
+music=C.create_unicode_buffer(1024)
+assert C.windll.shell32.SHGetFolderPathW(None,0x000d,None,0,music)==0
+root=Path(music.value)/"DickTator"
+assert not root.exists() or not list(root.glob('*/session.dicktator'))
+players=[]
+ended=set()
+app=None
+main=None
+def owned(h):
+    ident=W.DWORD()
+    return bool(h and owner(h,C.byref(ident)) and ident.value==app.pid)
+def find():
+    known=[]
+    @Enum
+    def visit(h,l):
+        if owned(h) and visible(h) and child(h,410):known.append(h)
+        return True
+    enum(visit,0)
+    return next(iter(known),None)
+def wait(fn,label,limit=25):
+    deadline=time.monotonic()+limit
+    while time.monotonic()<deadline:
+        assert app is None or app.poll() is None,"app closed"
+        assert all(p.pid in ended or p.poll() is None for p in players),"player exited"
+        result=fn()
+        if result:return result
+        time.sleep(.07)
+    if main:print("UI timeout",read(413),read(414),read(416),read(456))
+    raise TimeoutError(label)
+def control(i):
+    h=child(main,i) if i else main
+    assert owned(h),i
+    return h
+def message(i,m,w=0,l=0):
+    r=C.c_ssize_t()
+    if not send(control(i),m,w,l,2,6000,C.byref(r)):raise RuntimeError((i,m,C.get_last_error()))
+    return r.value
+def read(i):
+    buf=C.create_unicode_buffer(4096)
+    message(i,13,len(buf),C.addressof(buf))
+    return buf.value
+def ready(i):
+    h=child(main,i)
+    return bool(owned(h) and visible(h) and enabled(h))
+def click(i):
+    wait(lambda:ready(i),f"button {i}")
+    message(i,245)
+def choose(i,index):
+    assert ready(i)
+    assert message(i,0x14e,index)==index
+    message(0,0x111,i|(1<<16),control(i))
+def app_choice(i,pid):
+    for k in range(message(i,0x146)):
+        buf=C.create_unicode_buffer(2048)
+        assert 0<=message(i,0x149,k)<len(buf)
+        message(i,0x148,k,C.addressof(buf))
+        if buf.value.endswith(" · "+str(pid)):return k
+    return None
+def measure(path,own,other,mix=False):
+    with wave.open(str(path),'rb') as f:
+        assert f.getnchannels()==2 and f.getsampwidth()==2 and f.getframerate()==48000
+        count=f.getnframes()
+        raw=array.array("h",f.readframes(count))
+        assert len(raw)==2*count
+    # Fixed 100 ms windows in the initial pair of tones, before any speech.
+    size=4800
+    def level(samples,hz):
+        phase=math.tau*hz/48000
+        return 2*math.hypot(sum(v*math.cos(phase*i) for i,v in enumerate(samples)),sum(v*math.sin(phase*i) for i,v in enumerate(samples)))/size
+    for ch in (0,1):
+        pcm=raw[ch::2]
+        tones=[(level(pcm[i:i+size],own),level(pcm[i:i+size],other)) for i in range(size*2,size*13,size)]
+        a=max(x[0] for x in tones)
+        b=max(x[1] for x in tones)
+        print(f"Measured {path.name} channel {ch+1}: {own} Hz {a:.4f}, {other} Hz {b:.4f}")
+        assert a>10 and sum(x[0]>10 for x in tones)>=6
+        if mix: assert b>10 and sum(x[1]>10 for x in tones)>=6
+        else: assert a>10*b
+    return count
+
+from bilingual import prepare, verify
+refs = prepare(temp)
+try:
+    for i in range(2):
+        assert (temp/f"speech-{i}.wav").stat().st_size>20000
+        players.append(subprocess.Popen([sys.executable,__file__,"tone",str(i)]))
+    wait(lambda:all((temp/f"ready-{i}").exists() for i in range(2)),"players")
+    app=subprocess.Popen([str(Path("dist/preview/DickTator.exe").absolute())])
+    main=wait(find,'compact dictation')
+    wait(lambda:ready(304) and ready(307), 'Compact speech selector')
+    assert not visible(control(400)) and message(307,240)==1
+    click(304)
+    wait(lambda:ready(400) and ready(421),"Studio ready")
+    click(400)
+    # Button notifications are queued. Do not race an in-progress page
+    # refresh by modifying the combo box behind the UI's back.
+    wait(lambda:ready(436) and read(436)=="Выкл.","microphone toggle visible")
+    click(436)
+    wait(lambda:read(436)=="Вкл." and message(423,0x147)==0
+         and read(423)=="Микрофон выключен","microphone confirmed off")
+    for lane,player in enumerate(players):
+        if lane:
+            click(422)
+        ctl=424+lane
+        wait(lambda:ready(ctl),"source row")
+        if app_choice(ctl,player.pid) is None:
+            click(421)
+        wait(lambda:app_choice(ctl,player.pid) is not None,"active source appears")
+        index=app_choice(ctl,player.pid)
+        choose(ctl,index)
+        wait(lambda:ready(484+lane) and message(ctl,0x147)==index,"source selected")
+        click(484+lane)
+        wait(lambda:message(484+lane,240)==1,"Auto selected")
+        print(f"Player: {read(ctl)} · {freq[lane]} Hz")
+    assert message(423,0x147)==0 and read(436)=="Вкл.",(read(423),read(436))
+    for lane,p in enumerate(players):
+        ctl=424+lane
+        assert message(ctl,0x147)==app_choice(ctl,p.pid)
+    before_start=time.monotonic()
+    click(416)
+    wait(lambda:ready(417),"recording active")
+    running_at=time.monotonic()
+    time.sleep(2.35)
+    print("Recorded",read(413),read(414),read(456))
+    # Lane zero is off. Silence just the first selected process. Keep
+    # measuring the other one, then pause and resume the whole group.
+    click(473)
+    wait(lambda:read(473)=="Включить","first lane muted")
+    time.sleep(1.45)
+    click(473)
+    wait(lambda:read(473)=="Заглушить","first lane unmuted")
+    time.sleep(.95)
+    click(417)
+    wait(lambda:read(417)=="Продолжить","global pause")
+    pause_start=time.monotonic()
+    paused=read(414)
+    time.sleep(2.05)
+    assert read(414)==paused,(paused,read(414))
+    click(417)
+    wait(lambda:read(417)=="Пауза","global resume")
+    pause_seconds=time.monotonic()-pause_start
+    time.sleep(1.25)
+    (temp/"speak").touch()
+    wait(lambda:all((temp/f"played-{i}").exists() for i in range(2)),"two speech files played",40)
+    time.sleep(1.5)
+    stopping_at=time.monotonic()
+    click(416)
+    wait(lambda:ready(416) and ready(421) and read(416)=="Записать","recording stopped")
+    print("Final recording state",read(413),read(414),read(456))
+    print("Transcript visible", bool(read(455)))
+    print("Recorded",read(413),read(414))
+    first,=root.glob("*/session.dicktator")
+    phase=json.loads(first.read_text(encoding="utf8"))
+    ms=phase["duration_ms"]
+    # Start-up of the audio devices is asynchronous. Bracket the actual
+    # recording interval by the two observable UI transitions.
+    shortest=round(1000*(stopping_at-running_at-pause_seconds))-450
+    longest=round(1000*(stopping_at-before_start-pause_seconds))+450
+    print("Pause duration excluded", round(pause_seconds,3), "s · expected",shortest,longest,"ms · measured",ms,"ms")
+    assert shortest<=ms<=longest
+    levels=[]
+    for i in (1,2):
+        with wave.open(str(first.parent/f"track-0{i}.wav"),"rb") as f:
+            assert f.getnchannels()==2 and f.getsampwidth()==2 and f.getframerate()==48000
+            assert abs(f.getnframes()/48-ms)<3
+            raw=array.array("h", f.readframes(48000*5))
+        levels.append([max(map(abs,raw[j:j+9600])) for j in range(0,len(raw),9600)])
+    assert len(levels[0])==len(levels[1])==50
+    silent=[i for i,(a,b) in enumerate(zip(*levels)) if a==0 and b>20]
+    longest_run=max((next((k for k in range(1,len(silent)+1) if i+k not in silent),0) for i in silent),default=0)
+    print("Selective mute in WAV · consecutive silent 100 ms windows, second source still active",longest_run)
+    assert longest_run>=9
+    assert all(max(l[2:13])>20 and max(l[41:])>20 for l in levels)
+    def record_once(count):
+        click(416)
+        wait(lambda:ready(417),"record additional")
+        time.sleep(2.4)
+        click(416)
+        wait(lambda:ready(416) and ready(421) and read(416)=="Записать","stopped additional")
+        items=sorted(root.glob("*/session.dicktator"))
+        assert len(items)==count
+        return items[-1]
+    # Both test players continue rendering. Select only the second player.
+    click(438)
+    choose(424,app_choice(424,players[1].pid))
+    single=record_once(2)
+    data=json.loads(single.read_text(encoding="utf8"))
+    assert len(data["tracks"])==1 and data["tracks"][0]["name"].endswith(" · "+str(players[1].pid))
+    measure(single.parent/"track-01.wav",freq[1],freq[0])
+    print("Isolated one process while a second player was active")
+    # Explicitly select the full synthetic output. Both tones should now appear.
+    choose(424,message(424,0x146)-1)
+    assert read(424)=="Весь звук Windows",read(424)
+    mixed=record_once(3)
+    data=json.loads(mixed.read_text(encoding="utf8"))
+    assert len(data["tracks"])==1
+    measure(mixed.parent/"track-01.wav",freq[0],freq[1],mix=True)
+    print("Output captured both processes after explicitly selecting system mix")
+    # Lose a selected process. Do not fall back to the other process or to the mix.
+    choose(424,app_choice(424,players[0].pid))
+    click(416)
+    wait(lambda:ready(417),"active at source loss")
+    time.sleep(2.5)
+    (temp/"finish-0").touch()
+    ended.add(players[0].pid)
+    assert players[0].wait(timeout=5)==0
+    wait(lambda:ready(421) and ready(416) and read(416)=="Записать","stopped after loss",10)
+    print("Final source loss status",read(413),read(414),read(456))
+    assert "Источник звука отключён" in read(456)
+    items=sorted(root.glob("*/session.dicktator"))
+    assert len(items)==4
+    lost=items[-1]
+    lost_state=json.loads(lost.read_text(encoding="utf8"))
+    assert len(lost_state['tracks'])==1 and 2000<=lost_state["duration_ms"]<=4500
+    measure(lost.parent/"track-01.wav",freq[0],freq[1])
+    print("Isolated selection stopped on exit of its owner and preserved its WAV")
+    message(0,0x111,117,0)
+    assert app.wait(timeout=15)==0
+    (temp/"done").touch()
+    for p in players:assert p.wait(timeout=5)==0
+    project=first
+    state=json.loads(project.read_text(encoding="utf8"))
+    assert state["version"]==2 and len(state["tracks"])==2
+    counts=[measure(project.parent/f"track-0{i+1}.wav",freq[i],freq[1-i]) for i in range(2)]
+    assert counts[0]==counts[1]
+    print("Isolated two simultaneous process signals in both channels of both WAV files")
+    for i in range(2):
+        track=state["tracks"][i]
+        assert track["name"].endswith(" · "+str(players[i].pid)) and track["language"]=="auto",track
+        cues=[c for c in state['cues'] if c['track']==i]
+        verify(cues, i, refs)
+    for lang in ("ru", "en"):
+        for ext in ("txt", "srt", "vtt"):
+            output = project.parent / f"{lang}.{ext}"
+            text = output.read_text(encoding="utf-8-sig")
+            for cue in state["cues"]:
+                phrase = cue["original"] if cue["language"] == lang else cue["translated"]
+                assert phrase.strip() and " ".join(phrase.split()) in " ".join(text.split()), (lang, ext)
+    print("Both monolingual transcript and subtitle exports verified")
+    print("Isolated the two speakers and translated their speech in the unmodified Windows ZIP")
+finally:
+    (temp/"done").touch()
+    for p in players+[app]:
+        if p and p.poll() is None:
+            p.terminate()
+            p.wait(timeout=5)
