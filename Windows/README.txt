@@ -37,6 +37,10 @@ Translations и Licenses. Интернет, установщик и права �
   Оставь WAV рядом для прослушивания. После аварийного закрытия ищи в папке
   записи последний полный recovery-….dicktator. Последние секунды и фразы
   могут отсутствовать. Дорожки WAV можно распознать и по отдельности.
+  Если закончилось место, скопируй всю папку на диск со свободным местом.
+  Открой копию и проверь каждую дорожку до удаления исходных файлов.
+  Звук может быть длиннее расшифровки. При прослушивании и экспорте
+  короткая дорожка дополняется тишиной до конца восстановленной записи.
 • Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
   реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
   дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
@@ -46,6 +50,9 @@ Translations и Licenses. Интернет, установщик и права �
   Для перехода между страницами по 200 реплик выбери диапазон над текстом
   или нажми Ctrl+Page Up / Page Down. Поиск, кнопки копирования и экспорт
   охватывают весь текст.
+• «К фразе» или Ctrl+J в развёрнутой расшифровке покажет ближайшую реплику
+  с учётом поиска и дорожки. Позиция звука сохранится. Нажми Ctrl+E,
+  чтобы отредактировать найденную фразу.
 • «Правка» открывает редактор. Ctrl+[ и Ctrl+] переключают реплики.
   «Перевести пустые поля» сохраняет введённые переводы. Чтобы перевести
   фразу заново, очисти её перевод. Ctrl+S сохраняет копию без изменения
@@ -122,6 +129,10 @@ This unsigned preview runs locally without an installer or administrator rights.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
+  If the drive filled up, copy the entire folder to a drive with free
+  space. Check all tracks there before deleting any originals. Recovered
+  audio may extend beyond the transcript. During playback and export
+  shorter tracks are padded with silence to match the longest one.
   Explorer's Open with command restores the running copy from the tray.
   Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Active
@@ -131,6 +142,9 @@ This unsigned preview runs locally without an installer or administrator rights.
   track or mix to 48 kHz stereo.
   Pick a range or use Ctrl+Page Up / Page Down for pages of 200 cues.
   Search, copy buttons and export include every page.
+• In the expanded transcript, click К фразе or press Ctrl+J to show the
+  closest cue for the current search and track without moving playback.
+  Press Ctrl+E to edit it.
 • Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.
   Перевести пустые поля translates only empty fields. Clear a translation
   to repeat it. Ctrl+S saves a copy with the same timing. A new project next

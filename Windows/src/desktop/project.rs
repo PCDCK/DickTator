@@ -451,6 +451,16 @@ impl Project {
             && self.editor.is_none()
             && self.search.pages(self.state.count) > 1
     }
+    pub fn locate(&mut self) -> Option<usize> {
+        if self.search.pending.is_some() {
+            self.filter();
+        }
+        let studio = self.session.as_ref()?.studio.as_ref()?;
+        let row = studio.nearest_row(self.position, self.solo, self.search.matches.as_deref())?;
+        self.show_page(row / PAGE_SIZE);
+        Some(row % PAGE_SIZE)
+    }
+
     pub fn show_page(&mut self, page: usize) {
         if self.paged()
             && self.search.page != page

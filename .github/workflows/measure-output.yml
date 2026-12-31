@@ -22,10 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52960835174 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52969174102 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '3afdff56bbcf0c5360254c0e55eb22a8d334a9b7aee86341147727e72a15a0c9') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
       - name: Create one Microsoft-signed virtual output on this ephemeral host
         shell: pwsh

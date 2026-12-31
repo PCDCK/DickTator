@@ -511,7 +511,7 @@ impl App {
             RECORD..=layout::TRAY_PAUSE
             | layout::AUTO_LANGUAGE
             | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::CANCEL_SCRUB => {
+            | layout::EDIT..=layout::LOCATE => {
                 self.studio.action(&self.ui, id, notification);
                 self.update_studio();
             }
@@ -640,6 +640,12 @@ impl App {
                     self.action(id, 0);
                     return true;
                 }
+            } else if msg.wParam == 0x4a
+                && layout::get().screen.expanded
+                && layout::get().screen.review
+            {
+                self.action(layout::LOCATE, 0);
+                return true;
             } else if msg.wParam == 0x45
                 && self.studio.page != DICTATION
                 && self.studio.page != layout::TEXT
@@ -711,8 +717,7 @@ impl App {
                 _ => {}
             },
             RESTYLE => {
-                self.ui.style();
-                self.studio.restyle(&self.ui);
+                self.studio.restyle(&mut self.ui);
             }
             RESTORE_TRAY if msg.hwnd == self.ui.main => {
                 self.tray = false;

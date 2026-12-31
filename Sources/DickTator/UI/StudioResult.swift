@@ -15,11 +15,11 @@ struct StudioResult: View {
        job.tracks.indices.contains(job.history[i].track) {
       StudioEditor(job: job, index: i, cue: job.history[i], track: job.tracks[job.history[i].track])
     } else {
-      result
+      ScrollViewReader { scroller in result(scroller) }
     }
   }
 
-  private var result: some View {
+  private func result(_ scroller: ScrollViewProxy) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
         Text(isText ? "Перевод" : "Расшифровка")
@@ -72,7 +72,9 @@ struct StudioResult: View {
       .padding(.horizontal, 17).frame(height: 47)
       Divider()
       if job.expanded {
-        StudioSearch(job: job)
+        StudioSearch(job: job) { row in
+          scroller.scrollTo(row, anchor: .center)
+        }
         Divider()
       }
       if job.reviewable {
@@ -88,7 +90,7 @@ struct StudioResult: View {
             .frame(maxWidth: .infinity, alignment: .leading).padding(16)
         }
       } else {
-        transcript
+        transcript(scroller)
       }
     }
     .frame(maxWidth: .infinity, minHeight: 108, maxHeight: .infinity)
@@ -127,54 +129,58 @@ struct StudioResult: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
-  private var transcript: some View {
+  private func transcript(_ scroller: ScrollViewProxy) -> some View {
     let visible = cues
     let matches = job.running ? nil : job.matches
-    return ScrollViewReader { scroller in
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 15) {
-          ForEach(0..<(matches?.count ?? visible.count), id: \.self) { index in
-            let cue = visible[matches?[index] ?? index]
-            let current = job.atPlayhead(cue)
-            HStack(alignment: .top) {
-              line(track: cue.track, time: cue.start, text: cue.original,
-                   translation: cue.translated, current: current)
-              if job.expanded {
-                Button { job.editVisible(at: index) } label: {
-                  Image(systemName: "pencil").frame(width: 24, height: 22)
-                    .foregroundStyle(p.secondary)
-                }.buttonStyle(.plain).disabled(job.saving)
-                  .help("Исправить фразу и перевод")
-                  .accessibilityLabel("Исправить фразу " + StudioSnapshot.timestamp(cue.start))
-              }
-            }
-            .background {
-              if current {
-                RoundedRectangle(cornerRadius: 8)
-                  .fill(p.track(cue.track).opacity(0.08)).padding(-7)
-                  .allowsHitTesting(false)
-              }
+    return ScrollView {
+      LazyVStack(alignment: .leading, spacing: 15) {
+        ForEach(0..<(matches?.count ?? visible.count), id: \.self) { index in
+          let cue = visible[matches?[index] ?? index]
+          let current = job.atPlayhead(cue)
+          HStack(alignment: .top) {
+            line(track: cue.track, time: cue.start, text: cue.original,
+                 translation: cue.translated, current: current)
+            if job.expanded {
+              Button { job.editVisible(at: index) } label: {
+                Image(systemName: "pencil").frame(width: 24, height: 22)
+                  .foregroundStyle(p.secondary)
+              }.buttonStyle(.plain).disabled(job.saving)
+                .help("Исправить фразу и перевод")
+                .accessibilityLabel("Исправить фразу " + StudioSnapshot.timestamp(cue.start))
             }
           }
-          ForEach(Array(job.snapshot.meters.enumerated()), id: \.offset) { i, meter in
-            if !meter.draft.isEmpty {
-              line(track: i, time: nil, text: meter.draft, translation: meter.translated)
+          .overlay {
+            if index == job.locatedRow {
+              RoundedRectangle(cornerRadius: 8).stroke(p.track(cue.track), lineWidth: 1)
+                .padding(-6).allowsHitTesting(false)
             }
           }
-          Color.clear.frame(height: 1).id("bottom")
+          .background {
+            if current {
+              RoundedRectangle(cornerRadius: 8)
+                .fill(p.track(cue.track).opacity(0.08)).padding(-7)
+                .allowsHitTesting(false)
+            }
+          }
         }
-        .padding(.horizontal, 17).padding(.top, 14)
-        .textSelection(.enabled)
+        ForEach(Array(job.snapshot.meters.enumerated()), id: \.offset) { i, meter in
+          if !meter.draft.isEmpty {
+            line(track: i, time: nil, text: meter.draft, translation: meter.translated)
+          }
+        }
+        Color.clear.frame(height: 1).id("bottom")
       }
-      .onChange(of: job.snapshot.count) {
-        if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
-      }
-      .onChange(of: job.snapshot.meters.map(\.draft)) {
-        if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
-      }
-      .onChange(of: job.matches) {
-        if !visible.isEmpty && matches?.isEmpty != true { scroller.scrollTo(0, anchor: .top) }
-      }
+      .padding(.horizontal, 17).padding(.top, 14)
+      .textSelection(.enabled)
+    }
+    .onChange(of: job.snapshot.count) {
+      if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
+    }
+    .onChange(of: job.snapshot.meters.map(\.draft)) {
+      if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
+    }
+    .onChange(of: job.matches) {
+      if !visible.isEmpty && matches?.isEmpty != true { scroller.scrollTo(0, anchor: .top) }
     }
   }
 
@@ -216,6 +222,7 @@ struct StudioResult: View {
 private struct StudioSearch: View {
   @ObservedObject var job: StudioJob
   @Environment(\.colorScheme) private var scheme
+  let reveal: (Int) -> Void
   @FocusState private var searching: Bool
 
   var body: some View {
@@ -233,15 +240,24 @@ private struct StudioSearch: View {
           Image(systemName: "xmark.circle.fill").foregroundStyle(p.secondary)
         }.buttonStyle(.plain).accessibilityLabel("Очистить поиск")
       }
-      Text("\(job.matches?.count ?? job.history.count) / \(job.history.count)")
+      Text(job.noMatchOnTrack ? "Нет фраз на дорожке" : "\(job.matches?.count ?? job.history.count) / \(job.history.count)")
         .foregroundStyle(p.secondary).monospacedDigit()
         .help("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.")
+      if job.reviewable && job.hasResult {
+        Button {
+          if let row = job.locate() { reveal(row) }
+        } label: {
+          Label("К фразе", systemImage: "scope").foregroundStyle(p.accent)
+        }.buttonStyle(.plain).keyboardShortcut("j", modifiers: .command)
+          .disabled(job.searchPending || job.matches?.isEmpty == true)
+          .help("Показать ближайшую фразу на выбранной дорожке с учётом поиска · ⌘J")
+      }
       Button {
-        job.editVisible(at: 0)
+        job.editVisible(at: job.locatedRow ?? 0)
       } label: {
         Label("Правка", systemImage: "pencil").foregroundStyle(p.accent)
       }.buttonStyle(.plain).keyboardShortcut("e", modifiers: .command)
-        .disabled(job.saving || (job.matches?.isEmpty ?? job.history.isEmpty))
+        .disabled(job.saving || job.searchPending || (job.matches?.isEmpty ?? job.history.isEmpty))
         .help("Исправить текст и перевод · ⌘E")
     }
     .font(.system(size: 13))

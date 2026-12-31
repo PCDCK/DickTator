@@ -99,6 +99,7 @@ pub const FIRST_WAVE: i32 = 529;
 pub const LAST_WAVE: i32 = 532;
 pub const START_SCRUB: i32 = 533;
 pub const CANCEL_SCRUB: i32 = 534;
+pub const LOCATE: i32 = 535;
 
 pub const RAIL: i32 = 200;
 pub const LEFT: i32 = RAIL + 28;
@@ -349,7 +350,11 @@ impl Geometry {
             114 if t.page == DICTATION => (x, 373, w, 26),
             115 if t.page == DICTATION => (x + 15, 423, w - 30, h - 540),
             116 if t.page == DICTATION => (x, h - 75, 200, 33),
+            119 | 120 if t.page == DICTATION => (x + 219, h - 80 + (id - 119) * 21, w - 219, 21),
             _ if t.page == DICTATION => return None,
+            LOCATE if t.expanded && !t.editing && t.review && t.copy => {
+                (x + 6, result + 52, 70, 30)
+            }
             EDIT if t.expanded && !t.editing => (r - 93, result + 52, 80, 30),
             EDIT_COUNT if t.editing => (x + 173, result + 6, w - 413, 34),
             PREVIOUS if t.editing => (r - 233, result + 8, 70, 30),
@@ -454,7 +459,7 @@ impl Geometry {
                 (r - 82, result + 8, 33, 30)
             }
             CLEAR_RESULT if t.clear => (r - 44, result + 8, 33, 30),
-            FIND if t.expanded => (x + 16, result + 52, 60, 30),
+            FIND if t.expanded && !(t.review && t.copy) => (x + 16, result + 52, 60, 30),
             QUERY if t.expanded => (x + 92, result + 58, w - 413, 21),
             MATCHES if t.expanded => (r - 292, result + 52, 106, 30),
             RESET_QUERY if t.expanded => (r - 183, result + 52, 88, 30),
@@ -581,7 +586,7 @@ mod tests {
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=LAST_WAVE {
+                        for id in 1..=LOCATE {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(
                                     id,

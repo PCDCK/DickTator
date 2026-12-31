@@ -46,6 +46,8 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var expanded = false
   @Published var query = "" { didSet { if oldValue != query { search() } } }
   @Published private(set) var matches: [Int]?
+  @Published private(set) var locatedRow: Int?
+  @Published private(set) var noMatchOnTrack = false
   @Published private(set) var editing: Int?
   @Published private(set) var corrections: [Int: StudioCorrection] = [:]
   @Published private(set) var translationProgress: String?
@@ -584,10 +586,28 @@ struct StudioLane: Identifiable, Equatable {
   func collapse() {
     guard editing == nil else { return }
     expanded = false
+    resetLocation()
     query = ""
   }
 
   var recordingProject: Bool { page == .record || snapshot.restored?.audio == true }
+
+  var searchPending: Bool { searchTask != nil }
+
+  // Locate a visible row without moving the playhead or dropping a filter.
+  // The last explicit jump is the target for the Edit command.
+  func locate() -> Int? {
+    guard expanded, reviewable, editing == nil, !searchPending, let session else { return nil }
+    let row = session.nearestRow(at: positionMs, solo: solo, matches: matches)
+    locatedRow = row
+    noMatchOnTrack = row == nil && solo != -1
+    return row
+  }
+
+  private func resetLocation() {
+    locatedRow = nil
+    noMatchOnTrack = false
+  }
 
   func editVisible(at row: Int) {
     if let matches {
@@ -602,6 +622,7 @@ struct StudioLane: Identifiable, Equatable {
     guard history.indices.contains(index), snapshot.done, page != .text, !running, !saving,
           translationProgress == nil else { return }
     let entering = editing == nil
+    resetLocation()
     expand()
     dismissFeedback()
     editing = index
@@ -754,6 +775,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   private func search() {
+    resetLocation()
     searchTask?.cancel()
     searchTask = nil
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -768,9 +790,11 @@ struct StudioLane: Identifiable, Equatable {
           try session.cueIndices(matching: term)
         }.value
         guard !Task.isCancelled, self?.session === session else { return }
+        self?.searchTask = nil
         self?.matches = found
       } catch {
         guard !Task.isCancelled else { return }
+        self?.searchTask = nil
         self?.error = "Не удалось найти фразы в расшифровке."
       }
     }
@@ -831,6 +855,7 @@ struct StudioLane: Identifiable, Equatable {
   }
   func isolate(_ index: Int) {
     guard wav == nil, index == -1 || tracks.indices.contains(index), solo != index else { return }
+    resetLocation()
     solo = index
     seek(positionMs)
   }
