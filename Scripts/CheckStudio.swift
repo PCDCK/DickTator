@@ -211,7 +211,8 @@ import Foundation
     final class DeniedInput: StudioInput {
       var stopped = false
       func prepare() throws { throw StudioError("denied") }
-      func start(_ session: StudioSession) { fatalError("Started after denial") }
+      func activate() { fatalError("Started after denial") }
+      func attach(_ session: StudioSession) { fatalError("Attached after denial") }
       func check() {}
       func stop() { stopped = true }
     }
@@ -232,6 +233,75 @@ import Foundation
     while !failed && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     precondition(failed && device.stopped && !FileManager.default.fileExists(atPath: output.path))
     print("System audio denial · no microphone, buffered audio or files")
+  }
+
+  // Real queues, session and WAV writer. Only the hardware boundary is fake.
+  static func checkDeviceBarrier(_ assets: URL, _ folder: URL, _ tracks: [StudioTrack]) throws {
+    final class Device: StudioInput {
+      let pipe: StudioPipe
+      let buffer: AVAudioPCMBuffer
+      var activateDevice: () throws -> Void = {}
+      var stopped = false
+      init(_ index: Int) throws {
+        pipe = try StudioPipe(index: index, rate: 48_000, channels: 1)
+        buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000,
+                                                          channels: 1)!, frameCapacity: 480)!
+        buffer.frameLength = 480
+      }
+      func packet(_ marker: Float) {
+        buffer.floatChannelData![0].update(repeating: marker, count: 480)
+        pipe.push(buffer.audioBufferList, frames: 480)
+      }
+      func prepare() {
+        for _ in 0..<80 { packet(0.125) }
+        precondition(pipe.received == 0)
+      }
+      func activate() throws { try activateDevice() }
+      func attach(_ session: StudioSession) {
+        pipe.attach(session)
+        packet(0.25)
+        precondition(pipe.received == 1)
+      }
+      func check() {}
+      func stop() { pipe.finish(); stopped = true }
+    }
+    for scenario in ["cancel", "fail", "ready"] {
+      let output = folder.appendingPathComponent("group-" + scenario)
+      let inputs = try [Device(0), Device(1)]
+      let capture = StudioCapture { _, i in inputs[i] }
+      inputs[0].activateDevice = { [weak capture, weak tap = inputs[1]] in
+        tap?.packet(0.125)
+        precondition(tap?.pipe.received == 0)
+        if scenario == "cancel" { precondition(capture?.cancelPreparation() == true) }
+        if scenario == "fail" { throw StudioCaptureIssue.noInput }
+      }
+      let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: output.path)
+      var outcome: Result<StudioSession, Error>?
+      capture.start(config: config, sources: [.microphone("fixture"), .system], resources: assets) {
+        outcome = $0
+      }
+      let limit = Date().addingTimeInterval(5)
+      while outcome == nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+      guard let outcome else { fatalError("Timed out opening synthetic devices") }
+      if scenario != "ready" {
+        guard case .failure = outcome else { fatalError("Unexpected recording during setup") }
+        precondition(inputs.allSatisfy { $0.stopped && $0.pipe.received == 0 })
+        precondition(!FileManager.default.fileExists(atPath: output.path))
+        continue
+      }
+      let session = try outcome.get()
+      capture.stop()
+      let state = try wait(session)
+      let result = URL(fileURLWithPath: state.folder!)
+      for name in ["track-01.wav", "track-02.wav"] {
+        let wave = try AVAudioFile(forReading: result.appendingPathComponent(name))
+        let buffer = AVAudioPCMBuffer(pcmFormat: wave.processingFormat, frameCapacity: UInt32(wave.length))!
+        try wave.read(into: buffer)
+        let pcm = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+        precondition(pcm.filter { $0 != 0 } == [Float](repeating: 0.25, count: 480))
+      }
+    }
+    print("Capture setup · no early samples, no files on cancellation or failure, first packets intact")
   }
 
   static func main() {
@@ -274,6 +344,7 @@ import Foundation
     let ru = StudioTrack(name: "Микрофон", language: "ru")
     let en = StudioTrack(name: "Player", language: "en")
     checkDeniedAudio(temp, [ru, en])
+    try checkDeviceBarrier(assets, temp, [ru, en])
     try checkMix(assets, temp, [ru, en])
     for (track, source, key) in [
       (ru, "Сегодня хорошая погода.", "weather"), (en, "The weather is nice today.", "погод")

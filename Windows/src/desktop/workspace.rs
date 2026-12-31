@@ -25,6 +25,25 @@ struct Choice {
     label: String,
 }
 
+// Native edits, checkboxes, radio buttons and pickers have already changed
+// by the time WM_COMMAND reaches us. Dropping their notifications would
+// leave the next recording using different inputs than the ones on screen.
+fn allowed_during_dictation(id: i32, page: i32) -> bool {
+    // A text translation reads the existing editor. It opens no device or
+    // dialog and never selects a new destination for the active dictation.
+    if id == PROCESS {
+        return page == TEXT;
+    }
+    matches!(id,
+        INPUT..=SECOND_APP | FIRST_LANG..=LAST_LANG | AUTO_LANE..=SOURCE_AUTO
+        | MUTE..=LAST_MUTE | TRANSLATE | FLOAT | REMOVE..=LAST_REMOVE | ADD | REFRESH
+        | AUDIO_STREAM | SOURCE_RU | SOURCE_EN | AUTO_LANGUAGE | SWAP
+        | TYPED | QUERY | ORIGINAL | TRANS | PAGE_RANGE | SOLO
+        | SEEK | START_SCRUB | CANCEL_SCRUB
+        | TRAY_STOP | TRAY_PAUSE | CAP_PAUSE | CAP_STOP | CAP_CLOSE
+    )
+}
+
 #[derive(Default)]
 struct Rendered {
     text: String,
@@ -171,6 +190,21 @@ impl Workspace {
     pub fn can_stop(&self) -> bool {
         // A save keeps Studio busy but has no TRAY_STOP target.
         self.active().is_some_and(|i| self.jobs[i].can_stop())
+    }
+    pub fn cancel_connecting(&mut self, ui: &Ui) -> bool {
+        if self.hidden_for_lock || !matches!(self.page, RECORD | LIVE) {
+            return false;
+        }
+        let i = self.index();
+        let Some(job) = self.jobs.get_mut(i) else {
+            return false;
+        };
+        if !job.can_stop() || job.session.as_ref().is_none_or(|s| s.studio.is_some()) {
+            return false;
+        }
+        job.stop();
+        self.render(ui, true);
+        true
     }
     fn active(&self) -> Option<usize> {
         self.jobs.iter().position(|p| p.running)
@@ -485,7 +519,15 @@ impl Workspace {
         }
     }
 
-    pub fn action(&mut self, ui: &Ui, id: i32, notification: u32) {
+    pub fn action(&mut self, ui: &Ui, id: i32, notification: u32, dictating: bool) {
+        // WM_COMMAND is queued. Never reinterpret a stale Translate/Import
+        // click as a recording request after navigating to another tab.
+        if (id == PROCESS && !matches!(self.page, FILE | TEXT))
+            || (id == START && !matches!(self.page, RECORD | LIVE))
+            || (dictating && !allowed_during_dictation(id, self.page))
+        {
+            return;
+        }
         match id {
             RECORD..=DICTATION => {
                 self.select(id, ui);
@@ -509,7 +551,7 @@ impl Workspace {
             return;
         }
         let i = self.index();
-        let capturing = self.streaming();
+        let capturing = dictating || self.streaming();
         let job = &mut self.jobs[i];
         if job.editor.is_some() {
             match id {
@@ -673,7 +715,7 @@ impl Workspace {
             SOLO if notification == CBN_SELCHANGE && job.reviewable() && job.wav.is_none() => {
                 if let Some(index) = ui.selection(SOLO).filter(|&n| n <= job.tracks.len()) {
                     job.solo = index.checked_sub(1);
-                    job.seek(job.position, job.player.is_some());
+                    job.seek(job.position, !capturing && job.player.is_some());
                 }
             }
             CUE if job.reviewable() => {
@@ -1343,7 +1385,7 @@ fn controls(ui: &Ui, job: &Project) {
     ui.title(
         EMPTY,
         if job.running {
-            if mode.streams() {
+            if job.capturing() && !job.state.paused {
                 tr("Ожидаю речь…", "Waiting for speech…")
             } else {
                 job.status()
@@ -1368,4 +1410,162 @@ fn controls(ui: &Ui, job: &Project) {
             tr("Здесь появится текст", "Your text will appear here")
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicktator_core::studio::MediaTrack;
+
+    #[test]
+    fn escape_while_connecting_cancels_only_the_visible_stream() {
+        use crate::desktop::session::Session;
+        use std::sync::atomic::Ordering;
+
+        let ui = Ui::create().unwrap();
+        let mut studio = Workspace::new(&ui);
+        studio.prepare(LIVE);
+        assert!(ui.prepare_studio(LIVE));
+        let i = (LIVE - RECORD) as usize;
+        let (session, ready) = Session::pending();
+        let stop = session.stop.clone();
+        studio.jobs[i].running = true;
+        studio.jobs[i].session = Some(session);
+        assert!(!studio.cancel_connecting(&ui));
+        assert!(!stop.load(Ordering::Acquire));
+        studio.compact = false;
+        studio.page = LIVE;
+        studio.render(&ui, true);
+        assert_eq!(studio.status(), Some(tr("Подключаю…", "Connecting…")));
+        assert_eq!(ui.read(EMPTY), tr("Подключаю…", "Connecting…"));
+        assert!(studio.cancel_connecting(&ui));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(studio.status(), Some(tr("Завершаю…", "Finishing…")));
+        assert_eq!(ui.read(EMPTY), tr("Завершаю…", "Finishing…"));
+        assert!(!studio.cancel_connecting(&ui));
+        assert!(ready.send(Err("cancelled")).is_ok());
+        studio.jobs[i].tick();
+        assert!(!studio.streaming());
+        assert!(studio.jobs[i].notice.text.is_empty());
+    }
+
+    #[test]
+    fn dictation_keeps_native_choices_in_sync_without_starting_capture() {
+        // Hidden dialogs, synthetic sources and no device discovery. Simulate
+        // the native control changing first, followed by its queued notification.
+        let ui = Ui::create().unwrap();
+        let mut studio = Workspace::new(&ui);
+        studio.prepare(LIVE);
+        studio.compact = false;
+        studio.page = LIVE;
+        assert!(ui.prepare_studio(LIVE));
+        let i = studio.index();
+        studio.jobs[i].choose_source(1, Some(Source::Speakers));
+        studio.jobs[i].languages[1] = 0;
+        studio.render(&ui, true);
+        ui.busy(true);
+        ui.check(AUTO_LANE + 1, true);
+        studio.action(&ui, AUTO_LANE + 1, BN_CLICKED, true);
+        assert_eq!(studio.jobs[i].languages[1], AUTO_INDEX);
+        ui.check(MUTE + 1, true);
+        studio.action(&ui, MUTE + 1, BN_CLICKED, true);
+        assert!(studio.jobs[i].muted[1]);
+        for id in [INPUT, FIRST_APP] {
+            ui.select(id, 0);
+            studio.action(&ui, id, CBN_SELCHANGE, true);
+            assert_eq!(ui.selection(id), Some(0));
+        }
+        assert_eq!(studio.jobs[i].source, [None, None, None]);
+
+        assert!(ui.prepare_studio(FILE));
+        studio.page = FILE;
+        let i = studio.index();
+        let file = &mut studio.jobs[i];
+        file.file = Some("fixture.mkv".into());
+        file.media.tracks = vec![
+            MediaTrack {
+                id: 2,
+                label: "A".into(),
+                language: Some("ru"),
+            },
+            MediaTrack {
+                id: 7,
+                label: "B".into(),
+                language: Some("en"),
+            },
+        ];
+        file.choose_track(Some(0));
+        file.choose_import_language(0);
+        studio.render(&ui, true);
+        ui.select(AUDIO_STREAM, 2);
+        studio.action(&ui, AUDIO_STREAM, CBN_SELCHANGE, true);
+        assert_eq!(studio.jobs[i].media.selected, Some(1));
+        assert_eq!(studio.jobs[i].import_language(), 0);
+        ui.check(SOURCE_AUTO, true);
+        studio.action(&ui, SOURCE_AUTO, BN_CLICKED, true);
+        assert_eq!(studio.jobs[i].import_language(), AUTO_INDEX);
+        assert_eq!(ui.selection(AUDIO_STREAM), Some(2));
+
+        studio.page = TEXT;
+        let i = studio.index();
+        studio.jobs[i].automatic_language = false;
+        studio.jobs[i].languages[0] = 0;
+        studio.render(&ui, true);
+        ui.title(TYPED, "This is a test.");
+        ui.check(AUTO_LANGUAGE, true);
+        studio.action(&ui, AUTO_LANGUAGE, BN_CLICKED, true);
+        assert!(studio.jobs[i].automatic_language);
+        assert_eq!(studio.jobs[i].languages[0], 1);
+        assert!(!studio.busy());
+    }
+
+    #[test]
+    fn text_translation_during_dictation_never_retargets_or_opens_a_capture() {
+        use crate::desktop::{CAPTURE_STOP, session::Session};
+        use std::sync::atomic::Ordering;
+
+        let ui = Ui::create().unwrap();
+        let mut studio = Workspace::new(&ui);
+        studio.prepare(TEXT);
+        studio.compact = false;
+        studio.page = TEXT;
+        assert!(ui.prepare_studio(TEXT));
+        let i = studio.index();
+        studio.render(&ui, true);
+        let focus = unsafe { GetFocus() };
+        // Reach the same translation handler without writing preferences or
+        // needing translation files in a unit-test installation.
+        ui.title(TYPED, " ");
+        studio.action(&ui, PROCESS, BN_CLICKED, true);
+        assert_eq!(
+            studio.jobs[i].notice.text,
+            tr("Введи текст для перевода.", "Enter text to translate.")
+        );
+        assert_eq!(unsafe { GetFocus() }, focus);
+        assert!(!studio.streaming());
+        assert!(CAPTURE_STOP.with_borrow(Option::is_none));
+
+        let (session, _ready) = Session::pending();
+        let stop = session.stop.clone();
+        studio.jobs[i].running = true;
+        studio.jobs[i].session = Some(session);
+        studio.action(&ui, PROCESS, BN_CLICKED, true);
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!studio.streaming());
+        assert!(CAPTURE_STOP.with_borrow(Option::is_none));
+        assert_eq!(unsafe { GetFocus() }, focus);
+    }
+
+    #[test]
+    fn dictation_blocks_new_capture_and_playback_but_keeps_stop_and_pause() {
+        for page in [RECORD, LIVE, FILE, TEXT, DICTATION] {
+            assert_eq!(allowed_during_dictation(PROCESS, page), page == TEXT);
+            for id in [START, PLAY, CUE, REPLAY, CHOOSE] {
+                assert!(!allowed_during_dictation(id, page));
+            }
+        }
+        for id in [TRAY_STOP, TRAY_PAUSE, CAP_PAUSE, CAP_STOP, CAP_CLOSE] {
+            assert!(allowed_during_dictation(id, RECORD));
+        }
+    }
 }

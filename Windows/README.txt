@@ -20,13 +20,17 @@ Translations и Licenses. Интернет, установщик и права �
    «Поменять местами» меняет порядок приложений вместе с их настройками.
    Кнопка питания возвращает выбранный микрофон, пока открыт этот сеанс.
    Для изоляции процесса и его дочерних процессов нужна сборка Windows 20348
-   или новее. Выбор «Весь звук Windows» захватывает устройство вывода по
-   умолчанию целиком. Этот вариант нужно выбрать явно.
+   или новее. Если в списке есть и браузер, и его дочерний проигрыватель,
+   выбери один из них. Studio проверит пересечение источников до записи.
+   Чтобы записать всё устройство вывода по умолчанию, выбери
+   «Весь звук Windows» вместо отдельных приложений.
 2. Оставь «Авто» или выбери RU либо EN для каждого источника отдельно.
    Включи перевод, чтобы получить русские и английские реплики на обоих
    языках. До старта проверь разрешения и согласие участников.
 3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
-   Нажми «Записать». Для каждой дорожки доступны уровень 25–200% и кнопка
+   Нажми «Записать» и дождись «Идёт запись». Пока видно «Подключаю…»,
+   можно отменить запуск на этой вкладке кнопкой «Стоп» или клавишей Esc.
+   Для каждой дорожки доступны уровень 25–200% и кнопка
    «Заглушить». Уровень и заглушение можно задать ещё до старта.
    Они меняют только запись и распознавание. Заглушённый
    источник остаётся подключённым, на дорожке будет тишина. Общая пауза
@@ -93,9 +97,13 @@ Translations и Licenses. Интернет, установщик и права �
   синхронизироваться средствами Windows. Проверяй важные имена и числа.
 
 Диктовка
-• Выбери язык, клавишу F8, F9 или F10 и микрофон. Поставь курсор в поле,
-  удерживай клавишу, дождись «Слушаю», произнеси фразу и отпусти. Esc отменяет.
-  Останови запись и субтитры, прежде чем использовать диктовку.
+• Останови запись и живые субтитры. Выбери микрофон и язык речи.
+  По умолчанию используется F8. Можно выбрать F9 или F10.
+  Поставь курсор в поле и удерживай выбранную клавишу. Дождись «Слушаю»,
+  произнеси фразу и отпусти. Esc отменяет фразу. Если при загрузке модели
+  видишь просьбу нажать ещё раз, дождись готовности и снова зажми клавишу.
+• Перед каждой новой фразой дождись «Слушаю». Если видишь
+  «Скопируй и повтори», скопируй предыдущую фразу и снова зажми клавишу.
 • Если фокус или доступность поля нельзя подтвердить, скопируй текст вручную
   в течение 30 секунд. Если видишь «Проверь вставку», сначала проверь поле.
   Можно отключить автовставку. Диктовка не сохраняет аудиофайлы.
@@ -128,11 +136,16 @@ Choose Compact view to return to dictation.
   application, refresh and select its process. Each input can follow
   language changes independently or use a fixed language. Enable Translate
   for translation in both directions. On build 20348 or later, record up to
-  two application process trees. Swap apps changes their order and keeps
+  two independent application process trees. If a browser and its audio
+  helper both appear in the list, choose one of them. Studio checks for
+  overlap before recording. Swap apps changes their order and keeps
   their settings. Turning the mic back on restores the selected device.
-  Whole-system capture uses the default playback endpoint. Check consent
-  and disk space before starting. The default location is Music\DickTator.
-• Record starts a recording. Pause removes the interval. Stop finishes it.
+  Choose All Windows audio instead of individual apps to capture the
+  entire default playback device. Check consent and disk space before
+  starting. The default location is Music\DickTator.
+• Click Record and wait for the status to change to “Recording”. While
+  connecting, click Stop or press Esc on that tab to cancel. Pause removes
+  the interval. Stop finishes the recording.
   Set gain (25–200%) and mute per source before or during capture. Both affect
   only recording and recognition.
   Muted tracks stay connected and keep their timing with silence.
@@ -184,10 +197,14 @@ Choose Compact view to return to dictation.
   translation overrides Auto. Swapping after translation uses the result as
   the next input. Copy or save the output.
   Clipboard history or sync can retain copied text. Check important details.
-• Dictation. Stop other capture sessions first. Choose F8, F9 or
-  F10, hold to speak and release to insert. Esc cancels. Turn off automatic
-  insertion for manual copying. If the target is uncertain, copy the result
-  within 30 seconds. Check the editor first to avoid inserting twice.
+• Dictation. Stop recording and live captions first. The default key is
+  F8. You can also choose F9 or F10. Click a text field and hold your key.
+  Wait for Listening before each phrase. Speak and release to insert.
+  Esc cancels the phrase. If prompted, hold the key again once the model
+  loads. If you see “Copy and press again”, copy the previous phrase before
+  starting the next one. Turn off automatic insertion for manual copying.
+  If the target is uncertain, copy the result within 30 seconds.
+  Check the editor first to avoid inserting twice.
 • Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
   Close or minimize to hide the window in the tray. Click its icon to restore.
   Right-click to pause, stop or quit. Lock and sleep stop capture. Unsaved cue edits

@@ -50,9 +50,10 @@ enum DraftLayout {
 
 private final class Meter: ObservableObject {
   @Published var levels: [Float] = [0, 0, 0]
-  @Published var phase: PulseStatus = .listening
+  @Published var phase: PulseStatus = .connecting
   @Published var language = ""
   @Published var text = ""
+  var retry = false
   var manual: Bool { phase == .manual || phase == .verify }
   var copy: () -> Void = {}
   var dismiss: () -> Void = {}
@@ -67,6 +68,8 @@ private struct OverlayView: View {
 
   @ViewBuilder private var indicator: some View {
     switch meter.phase {
+    case .loading: Image(systemName: "hourglass").foregroundStyle(palette.accent)
+    case .connecting: Image(systemName: "mic").foregroundStyle(palette.accent)
     case .listening: PulseWave(levels: meter.levels)
     case .processing:
       Image(systemName: "waveform")
@@ -78,15 +81,27 @@ private struct OverlayView: View {
     }
   }
 
+  @ViewBuilder private var languageBadge: some View {
+    if !meter.language.isEmpty {
+      Text(meter.language)
+        .lineLimit(1).fixedSize()
+        .font(.system(size: 11, weight: .semibold, design: .rounded))
+        .foregroundStyle(palette.secondary)
+    }
+  }
+
   private func manualHeader(compact: Bool) -> some View {
     let copy = tr("Скопировать", "Copy")
+    let retry = compact ? tr("Сперва скопируй", "Copy and retry")
+      : tr("Скопируй и повтори", "Copy and press again")
     return HStack(spacing: compact ? 7 : 10) {
       if !compact { indicator.accessibilityHidden(true) }
-      Text(meter.phase.title)
+      Text(meter.retry ? retry : meter.phase.title)
         .font(.system(size: 13, weight: .semibold))
         .lineLimit(1)
         .minimumScaleFactor(compact ? 0.88 : 1)
       Spacer(minLength: 0)
+      languageBadge
       Button(action: meter.copy) {
         if compact {
           Image(systemName: "doc.on.doc").frame(width: 16, height: 16)
@@ -123,12 +138,7 @@ private struct OverlayView: View {
             .font(.system(size: 13, weight: .semibold))
             .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.9)
             Spacer(minLength: 0)
-            if !meter.language.isEmpty {
-              Text(meter.language)
-                .lineLimit(1).fixedSize()
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(palette.secondary)
-            }
+            languageBadge
           }
         }
       }.frame(height: 26)
@@ -181,11 +191,22 @@ final class OverlayController {
     host.sizingOptions = []
     panel.contentView = host
   }
+  func preparing() {
+    reset()
+    meter.phase = .loading
+    screen = NSScreen.main ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+    layout()
+  }
   func begin(_ code: String) {
     reset()
     meter.language = Language(rawValue: code)?.shortName ?? code
     screen = NSScreen.main ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
     layout()
+  }
+  func listening() {
+    // Recognition can publish its first draft before the device queue posts
+    // the successful start. Do not reset the words, levels or language.
+    if meter.phase == .connecting { meter.phase = .listening }
   }
   func volume(_ value: Float) {
     meter.levels = [min(1, max(0, value)), meter.levels[0], meter.levels[1]]
@@ -210,10 +231,14 @@ final class OverlayController {
     layout()
   }
   func manual(
-    _ text: String, uncertain: Bool, copy: @escaping () -> Void, dismiss: @escaping () -> Void
+    _ text: String, language: Language?, uncertain: Bool, retry: Bool = false,
+    copy: @escaping () -> Void, dismiss: @escaping () -> Void
   ) {
+    let code = language?.shortName ?? meter.language
     reset()
     meter.phase = uncertain ? .verify : .manual
+    meter.retry = retry && !uncertain
+    meter.language = code
     meter.text = text
     meter.copy = copy
     meter.dismiss = dismiss
@@ -237,8 +262,9 @@ final class OverlayController {
   private func reset() {
     animationID = UUID()
     lastDraft = nil
+    meter.retry = false
     meter.levels = [0, 0, 0]
-    meter.phase = .listening
+    meter.phase = .connecting
     meter.language = ""
     meter.text = ""
     meter.copy = {}

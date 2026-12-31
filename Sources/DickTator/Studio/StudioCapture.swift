@@ -111,8 +111,11 @@ final class StudioPipe: @unchecked Sendable {
 }
 
 protocol StudioInput: AnyObject {
+  // All fallible driver work happens with the FIFO closed. Only attach()
+  // can publish samples, once every device in the group is ready.
   func prepare() throws
-  func start(_ session: StudioSession) throws
+  func activate() throws
+  func attach(_ session: StudioSession)
   func check() throws
   func stop()
 }
@@ -120,6 +123,7 @@ protocol StudioInput: AnyObject {
 private final class StudioMicrophone: StudioInput {
   private let device = AVAudioEngine()
   private let pipe: StudioPipe
+  private let selectedID: AudioDeviceID?
   private var installed = false
   private var observer: NSObjectProtocol?
   private var last: UInt32 = 0
@@ -136,7 +140,8 @@ private final class StudioMicrophone: StudioInput {
         unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &selected,
         UInt32(MemoryLayout.size(ofValue: selected))) == noErr
       else { throw StudioCaptureIssue.noInput }
-    }
+      selectedID = selected
+    } else { selectedID = nil }
     let format = input.outputFormat(forBus: 0)
     guard format.commonFormat == .pcmFormatFloat32, format.channelCount > 0 else {
       throw StudioCaptureIssue.noInput
@@ -144,20 +149,32 @@ private final class StudioMicrophone: StudioInput {
     pipe = try StudioPipe(index: index, rate: format.sampleRate, channels: format.channelCount)
   }
 
-  func prepare() throws {}
-
-  func start(_ session: StudioSession) throws {
-    pipe.attach(session)
+  func prepare() {
     device.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [pipe] buffer, time in
       pipe.push(buffer.audioBufferList, frames: buffer.frameLength,
                 hostTime: time.isHostTimeValid ? time.hostTime : 0)
     }
     installed = true
     device.prepare()
+  }
+  func activate() throws {
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw StudioCaptureIssue.noInput }
     do { try device.start() } catch { throw StudioCaptureIssue.noInput }
+    guard device.isRunning else { throw StudioCaptureIssue.noInput }
+    if let selectedID {
+      var actual = AudioDeviceID(0)
+      var size = UInt32(MemoryLayout.size(ofValue: actual))
+      guard let unit = device.inputNode.audioUnit,
+        AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                             0, &actual, &size) == noErr, actual == selectedID
+      else { throw StudioCaptureIssue.changed }
+    }
+  }
+  func attach(_ session: StudioSession) {
     observer = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange, object: device, queue: nil
     ) { [weak session] _ in session?.fail(StudioCaptureIssue.changed.rawValue) }
+    pipe.attach(session)
   }
 
   func check() throws {
@@ -268,11 +285,11 @@ private final class StudioTap: StudioInput {
     started = true
     try check()
   }
-  func start(_ session: StudioSession) throws {
-    guard started, let pipe else { throw StudioCaptureIssue.noTap }
+  func activate() throws {
+    guard started, pipe != nil else { throw StudioCaptureIssue.noTap }
     try check()
-    pipe.attach(session)
   }
+  func attach(_ session: StudioSession) { pipe?.attach(session) }
   func check() throws {
     let now = try tapFormat()
     guard process?.exists != false, now.mSampleRate == format.mSampleRate,
@@ -354,6 +371,13 @@ final class StudioCapture {
             try input.prepare()
           }
         }
+        // Start the microphone after consent, then recheck the earlier taps.
+        // A slow device must not create a project or leak another input's
+        // samples into a recording the user can still cancel.
+        for input in inputs.reversed() {
+          guard !isStopping else { throw StudioCaptureIssue.cancelled }
+          try input.activate()
+        }
         let proceed = cancelled.withLock {
           preparing = false
           return !stopping
@@ -361,10 +385,7 @@ final class StudioCapture {
         guard proceed else { throw StudioCaptureIssue.cancelled }
         let session = try StudioSession(config, resources: resources)
         self.session = session
-        for input in inputs {
-          guard !isStopping else { throw StudioCaptureIssue.cancelled }
-          try input.start(session)
-        }
+        for input in inputs { input.attach(session) }
         if !inputs.isEmpty {
           let timer = DispatchSource.makeTimerSource(queue: queue)
           timer.schedule(deadline: .now() + 2, repeating: 1)
@@ -378,13 +399,8 @@ final class StudioCapture {
         }
         DispatchQueue.main.async { completion(.success(session)) }
       } catch {
-        let errorMessage = StudioCaptureIssue.reason(error)
-        let existing = session
-        finish(errorMessage)
-        DispatchQueue.main.async {
-          if let existing { completion(.success(existing)) }
-          else { completion(.failure(error)) }
-        }
+        finish(nil)
+        DispatchQueue.main.async { completion(.failure(error)) }
       }
     }
   }

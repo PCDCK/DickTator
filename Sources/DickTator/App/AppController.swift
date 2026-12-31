@@ -60,6 +60,7 @@ enum LaunchFiles {
     menu.checkUpdates = { [weak self] in self?.updates.show() }
     studio.changed = { [weak self] in
       guard let self else { return }
+      if self.studio.recording != nil { self.dictation.cancelDeferred() }
       let current = self.studio.current
       self.menu.activity = current?.activityLabel
       self.menu.activityPage = current?.page
@@ -76,11 +77,17 @@ enum LaunchFiles {
       self?.settings.configured = true
       self?.studio.hide()
     }
+    dictation.canResume = { [weak self] in
+      guard let self else { return false }
+      return self.monitoring && !self.suspended && self.studio.recording == nil
+        && self.keys.shortcutHeld
+    }
+    dictation.willStart = { [weak self] in self?.studio.stopPlayback() }
     keys.onAction = { [weak self] action in
       guard let self, !self.suspended, self.studio.recording == nil else { return false }
-      self.studio.stopPlayback()
       return self.dictation.handle(action)
     }
+    applyPermissions()
     let reason = NSAppleEventManager.shared().currentAppleEvent?
       .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
     ready = true
@@ -166,8 +173,15 @@ enum LaunchFiles {
   }
   private func watchInputs() {
     guard inputs == nil, !suspended else { return }
-    inputs = MicrophoneMonitor { [weak self] devices in
-      self?.studio.updateInputs(devices)
+    inputs = MicrophoneMonitor(defaultChanged: { [weak self] in
+      guard let self, self.settings.device.isEmpty else { return }
+      self.dictation.cancelDeferred()
+    }) { [weak self] devices in
+      guard let self else { return }
+      if !self.status.inputs.isEmpty && self.status.inputs != devices {
+        self.dictation.cancelDeferred()
+      }
+      self.studio.updateInputs(devices)
     }
   }
   private func scheduleChecks() {
@@ -192,11 +206,11 @@ enum LaunchFiles {
     prepareDictation()
     menu.refreshStatus()
     scheduleChecks()
-    let shouldMonitor = !suspended && status.permissions && dictation.loaded
+    let shouldMonitor = !suspended && status.permissions && (dictation.loaded || dictation.loading)
+    if shouldMonitor && dictation.loaded { dictation.prepareDisplay() }
     guard shouldMonitor != monitoring else { return }
     monitoring = shouldMonitor
     if monitoring {
-      dictation.prepareDisplay()
       keys.install()
     } else {
       keys.uninstall()

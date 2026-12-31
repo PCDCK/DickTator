@@ -84,8 +84,10 @@ private final class Stream {
         let tail = try resampler.convert(nil)
         if !tail.isEmpty { _ = try session.push(tail) }
         let text = try session.finish()
+        // A short utterance may yield a language only when the decoder flushes.
+        let language = session.detectedLanguage ?? lastLanguage
         self.session = nil
-        handler(.final(text))
+        handler(.final(text, language: language))
       } else if gotAudio {
         handler(.volume(min(1, sqrtf(peak * 5))))
       }
@@ -98,18 +100,30 @@ final class AudioCaptureService {
     case started
     case volume(Float)
     case draft(String?, language: Language? = nil)
-    case final(String)
+    case final(String, language: Language? = nil)
     case modelError
     case failed
   }
-  private let capture = DispatchQueue(label: "DickTator.capture", qos: .userInitiated)
+  private let capture: DispatchQueue
   private let recognition = DispatchQueue(label: "DickTator.asr", qos: .userInitiated)
+  // Device discovery and prepare() can block the capture queue. Invalidate
+  // a pending start immediately on key-up, without locking any PCM path.
+  private let requestLock = NSLock()
+  private var requestedID: UUID?
   private var model: TinyASREngine?  // recognition queue
   private var engine: AVAudioEngine?  // capture queue
   private var stream: Stream?
   private var observer: NSObjectProtocol?
   private var watchdog: DispatchSourceTimer?
   private var activeID: UUID?
+
+  init(captureTarget: DispatchQueue? = nil) {
+    capture = DispatchQueue(label: "DickTator.capture", qos: .userInitiated, target: captureTarget)
+  }
+
+  private func checkRequest(_ id: UUID) throws {
+    guard requestLock.withLock({ requestedID == id }) else { throw CancellationError() }
+  }
 
   func load(completion: @escaping (Bool) -> Void) {
     recognition.async {
@@ -133,13 +147,15 @@ final class AudioCaptureService {
 
   func start(_ id: UUID, device: String, language: Language, event: @escaping (Event) -> Void) {
     let deliver: (Event) -> Void = { result in DispatchQueue.main.async { event(result) } }
+    requestLock.withLock { requestedID = id }
     capture.async { [self] in
-      guard engine == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-      else {
+      guard engine == nil else {
         deliver(.failed)
         return
       }
       do {
+        try checkRequest(id)
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioIssue.input }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         if !device.isEmpty {
@@ -154,6 +170,7 @@ final class AudioCaptureService {
           else { throw AudioIssue.input }
         }
         let format = input.outputFormat(forBus: 0)
+        try checkRequest(id)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw AudioIssue.input }
         let pipe = try Stream(format: format, queue: recognition, handler: deliver)
         self.engine = engine
@@ -165,6 +182,7 @@ final class AudioCaptureService {
           pipe.signal.add(data: 1)
         }
         engine.prepare()
+        try checkRequest(id)
         try engine.start()
         observer = NotificationCenter.default.addObserver(
           forName: .AVAudioEngineConfigurationChange,
@@ -192,12 +210,15 @@ final class AudioCaptureService {
         deliver(.started)
       } catch {
         teardown(cancel: true)
-        deliver(.failed)
+        // A release before startup has no samples. Cancelled controllers
+        // have already retired their token and ignore this empty result.
+        deliver(error is CancellationError ? .final("") : .failed)
       }
     }
   }
 
   func stop(_ id: UUID, cancel: Bool) {
+    requestLock.withLock { if requestedID == id { requestedID = nil } }
     capture.async { [self] in
       guard activeID == id else { return }
       teardown(cancel: cancel)
@@ -220,6 +241,7 @@ final class AudioCaptureService {
     recognition.async { if !cancel { pipe.drain(final: true) } }
   }
   func shutdown() {
+    requestLock.withLock { requestedID = nil }
     capture.sync { teardown(cancel: true) }
     recognition.sync { model = nil }
   }

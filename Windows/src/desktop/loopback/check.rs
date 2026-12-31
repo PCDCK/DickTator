@@ -153,6 +153,8 @@ fn process_capture() {
             Application::describe(second.id()).unwrap(),
         ]
     };
+    super::check_sources(&targets.clone().map(Source::Application))
+        .expect("Windows reported overlapping sibling players");
     let mut sources = targets.map(|app| {
         Capture::prepare(&Source::Application(app), false)
             .expect("IAudioClient process loopback activation or initialization failed")

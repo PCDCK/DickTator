@@ -3,7 +3,12 @@ import Core
 import SwiftUI
 
 private final class StudioWindow: NSWindow {
+  var cancelPreparation: (() -> Bool)?
   override func miniaturize(_ sender: Any?) { performClose(sender) }
+  override func cancelOperation(_ sender: Any?) {
+    if isVisible, isKeyWindow, cancelPreparation?() == true { return }
+    super.cancelOperation(sender)
+  }
 }
 
 // Display wake can precede login. Keep capture and private content disabled
@@ -172,6 +177,10 @@ enum StudioInterruption: Hashable {
       let host = NSHostingController(rootView: StudioView(studio: self))
       host.sizingOptions = []
       let w = StudioWindow(contentViewController: host)
+      w.cancelPreparation = { [weak self] in
+        guard let self, !self.suspended, self.page.streams else { return false }
+        return self.activeJobs[self.page]?.cancelVisiblePreparation() == true
+      }
       w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
       w.title = "DickTator"
       w.titleVisibility = .hidden

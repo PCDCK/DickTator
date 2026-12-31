@@ -1,10 +1,14 @@
 //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
 use super::Com;
-use std::{ptr, slice, sync::OnceLock, time::Duration};
+use std::{
+    ptr, slice,
+    sync::{OnceLock, mpsc},
+    time::Duration,
+};
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::E_FAIL,
+        Foundation::{E_CHANGED_STATE, E_FAIL},
         Media::{Audio::*, Multimedia::WAVE_FORMAT_IEEE_FLOAT},
         System::Com::{
             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -84,6 +88,69 @@ pub enum Source {
     Application(super::loopback::Application),
 }
 
+// A delayed key-down must not silently switch to the laptop microphone
+// if a headset disappears while the previous phrase is finishing.
+pub(super) enum DictationMic {
+    Selected(String),
+    PendingDefault(mpsc::Receiver<String>),
+}
+
+impl DictationMic {
+    pub fn deferred(id: &str) -> Self {
+        if !id.is_empty() {
+            return Self::Selected(id.to_owned());
+        }
+        // This runs only for a pending press in a verified editor. No
+        // persistent watcher, device activation or COM call on the UI thread.
+        let (send, snapshot) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("check-input".into())
+            .spawn(move || {
+                let read = || -> Result<String> {
+                    let _com = Com::worker()?;
+                    unsafe {
+                        let device = enumerator()?.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+                        Ok(take_string(device.GetId()?))
+                    }
+                };
+                if let Ok(id) = read()
+                    && !id.is_empty()
+                {
+                    let _ = send.send(id);
+                }
+            });
+        Self::PendingDefault(snapshot)
+    }
+
+    fn request(&self) -> Result<(&str, Option<String>)> {
+        match self {
+            Self::Selected(id) => Ok((id, None)),
+            Self::PendingDefault(snapshot) => {
+                // A missing or incomplete snapshot can't authorize a different input.
+                let id = snapshot.try_recv().map_err(|_| E_CHANGED_STATE)?;
+                Ok(("", Some(id)))
+            }
+        }
+    }
+}
+
+// Both WASAPI preparation and Start can block. A release during either
+// call takes precedence even over a late device error.
+pub(super) fn while_requested<T, E>(
+    requested: &impl Fn() -> bool,
+    call: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    if !requested() {
+        return Ok(None);
+    }
+    let result = call();
+    if requested() {
+        result.map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 pub struct Capture {
     reader: IAudioCaptureClient,
     client: IAudioClient,
@@ -118,13 +185,23 @@ impl Capture {
         !self.loopback
     }
 
-    pub fn open(id: &str) -> Result<Self> {
-        let mut input = Self::prepare(&Source::Mic(id.into()), true)?;
-        input.start()?;
-        Ok(input)
+    pub fn open(mic: &DictationMic, requested: impl Fn() -> bool) -> Result<Option<Self>> {
+        let Some(mut input) = while_requested(&requested, || {
+            let (id, expected) = mic.request()?;
+            Self::prepare_checked(&Source::Mic(id.into()), true, expected.as_deref())
+        })?
+        else {
+            return Ok(None);
+        };
+        // If key-up won the race with Start, dropping the input stops it.
+        Ok(while_requested(&requested, || input.start())?.map(|()| input))
     }
 
     pub fn prepare(source: &Source, dictation: bool) -> Result<Self> {
+        Self::prepare_checked(source, dictation, None)
+    }
+
+    fn prepare_checked(source: &Source, dictation: bool, expected: Option<&str>) -> Result<Self> {
         let com = Com::worker()?;
         let loopback = !matches!(source, Source::Mic(_));
         let mut process = None;
@@ -137,6 +214,11 @@ impl Capture {
                     } else {
                         devices.GetDevice(&HSTRING::from(id))?
                     };
+                    if let Some(expected) = expected
+                        && take_string(device.GetId()?) != expected
+                    {
+                        return Err(E_CHANGED_STATE.into());
+                    }
                     device.Activate(CLSCTX_ALL, None)?
                 }
                 Source::Speakers => enumerator()?
@@ -298,13 +380,54 @@ mod tests {
     use std::{thread::sleep, time::Duration};
 
     #[test]
+    fn key_up_during_a_device_call_discards_a_late_success_or_error() {
+        use std::cell::Cell;
+        let held = Cell::new(true);
+        let requested = || held.get();
+        for result in [Ok(()), Err("late device error")] {
+            held.set(true);
+            assert_eq!(
+                while_requested(&requested, || {
+                    held.set(false);
+                    result
+                }),
+                Ok(None)
+            );
+            let start: std::result::Result<Option<()>, ()> =
+                while_requested(&requested, || panic!("started after key-up"));
+            assert_eq!(start, Ok(None));
+        }
+    }
+
+    #[test]
+    fn delayed_capture_fails_closed_when_the_default_is_unknown() {
+        let (send, snapshot) = mpsc::channel();
+        let mic = DictationMic::PendingDefault(snapshot);
+        assert_eq!(mic.request().unwrap_err().code(), E_CHANGED_STATE);
+        send.send("headset".into()).unwrap();
+        assert_eq!(mic.request().unwrap(), ("", Some("headset".to_owned())));
+        drop(send);
+        assert_eq!(mic.request().unwrap_err().code(), E_CHANGED_STATE);
+        assert_eq!(
+            DictationMic::deferred("fixed").request().unwrap(),
+            ("fixed", None)
+        );
+    }
+
+    #[test]
     #[ignore = "requires a configured test audio source"]
     fn shared_capture() {
         let _com = Com::worker().unwrap();
         let devices = devices().unwrap();
         assert!(!devices.is_empty());
+        let (send, snapshot) = mpsc::channel();
+        send.send("a-previously-connected-device".into()).unwrap();
+        let rejected = Capture::open(&DictationMic::PendingDefault(snapshot), || true);
+        assert_eq!(rejected.err().unwrap().code(), E_CHANGED_STATE);
         for id in ["", &devices[0].id] {
-            let mut capture = Capture::open(id).unwrap();
+            let mut capture = Capture::open(&DictationMic::Selected(id.to_owned()), || true)
+                .unwrap()
+                .unwrap();
             let mut buffer = vec![];
             for _ in 0..30 {
                 sleep(Duration::from_millis(10));

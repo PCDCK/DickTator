@@ -11,6 +11,11 @@ struct Microphone: Equatable {
       mSelector: kAudioHardwarePropertyDevices,
       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
   }
+  fileprivate static var defaultInput: AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDefaultInputDevice,
+      mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+  }
 
   static func available() -> [Microphone] {
     let system = AudioObjectID(kAudioObjectSystemObject)
@@ -59,15 +64,29 @@ struct Microphone: Equatable {
 final class MicrophoneMonitor {
   private let queue = DispatchQueue(label: "DickTator.inputs", qos: .utility)
   private let updated: @MainActor ([Microphone]) -> Void
+  private let defaultChanged: @MainActor () -> Void
   private var listener: AudioObjectPropertyListenerBlock?
+  private var defaultListener: AudioObjectPropertyListenerBlock?
   private var fallback: DispatchSourceTimer?
 
-  init(updated: @escaping @MainActor ([Microphone]) -> Void) {
+  init(
+    defaultChanged: @escaping @MainActor () -> Void = {},
+    updated: @escaping @MainActor ([Microphone]) -> Void
+  ) {
     self.updated = updated
+    self.defaultChanged = defaultChanged
     queue.async { [weak self] in self?.start() }
   }
 
   private func start() {
+    // Switching the default input does not necessarily change the device list.
+    var input = Microphone.defaultInput
+    let switched: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+      DispatchQueue.main.async { [weak self] in self?.defaultChanged() }
+    }
+    if AudioObjectAddPropertyListenerBlock(
+      AudioObjectID(kAudioObjectSystemObject), &input, queue, switched
+    ) == noErr { defaultListener = switched }
     var property = Microphone.deviceList
     let changed: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.refresh() }
     if AudioObjectAddPropertyListenerBlock(
@@ -92,11 +111,13 @@ final class MicrophoneMonitor {
 
   deinit {
     fallback?.cancel()
-    guard let listener else { return }
-    queue.async { [queue] in
-      var property = Microphone.deviceList
-      AudioObjectRemovePropertyListenerBlock(
-        AudioObjectID(kAudioObjectSystemObject), &property, queue, listener)
+    queue.async { [queue, listener, defaultListener] in
+      for (address, callback) in [(Microphone.deviceList, listener), (Microphone.defaultInput, defaultListener)] {
+        guard let callback else { continue }
+        var property = address
+        AudioObjectRemovePropertyListenerBlock(
+          AudioObjectID(kAudioObjectSystemObject), &property, queue, callback)
+      }
     }
   }
 }

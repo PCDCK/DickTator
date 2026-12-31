@@ -1,6 +1,7 @@
 use crate::interface::tr;
 mod activation;
 mod audio;
+mod dictation;
 mod discovery;
 mod editor;
 mod engine;
@@ -20,8 +21,9 @@ mod transcript;
 mod ui;
 mod workspace;
 
-use crate::recognition::{AUTO_INDEX, SPEECH_LANGUAGES, speech_label};
-use engine::{Engine, Event, Recording};
+use crate::recognition::{AUTO_INDEX, speech_label};
+use dictation::{Gesture, PendingPress};
+use engine::Engine;
 use layout::{CAP_CLOSE, CAP_PAUSE, DICTATION, FILE, PROCESS, RECORD, START, TYPED};
 use settings::{KEYS, Settings};
 use std::{
@@ -31,13 +33,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use std::{
-    process::ExitCode,
-    ptr::null_mut,
-    sync::mpsc::TryRecvError,
-    time::{Duration, Instant},
-};
-use target::{Outcome, Target};
+use std::{process::ExitCode, ptr::null_mut, sync::mpsc::TryRecvError, time::Instant};
 use ui::*;
 use workspace::Workspace;
 
@@ -113,7 +109,7 @@ use windows::Win32::System::Com::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        System::Threading::CreateMutexW,
+        System::{SystemInformation::GetTickCount64, Threading::CreateMutexW},
         UI::{
             Input::KeyboardAndMouse::*,
             Shell::{NIM_ADD, NIM_MODIFY},
@@ -143,16 +139,9 @@ fn wide(text: &str) -> Vec<u16> {
 const TALK: i32 = 1;
 const CANCEL: i32 = 2;
 const TIMER: usize = 42;
-const MIN_HOLD: Duration = Duration::from_millis(180);
 
 fn down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(key as i32) < 0 }
-}
-
-struct Gesture {
-    released: bool,
-    recording: Recording,
-    target: Option<Target>,
 }
 
 enum Phase {
@@ -173,6 +162,8 @@ struct App {
     engine: Engine,
     prefs: Settings,
     phase: Phase,
+    pending: Option<PendingPress>,
+    completed: Option<u64>,
     registered: bool,
     tray: bool,
     tray_display: Option<(String, Option<bool>)>,
@@ -193,6 +184,8 @@ impl App {
             prefs,
             engine,
             phase: Phase::Loading,
+            pending: None,
+            completed: None,
             registered: false,
             tray: false,
             tray_display: None,
@@ -331,6 +324,10 @@ impl App {
     }
 
     fn reset(&mut self) {
+        if matches!(self.phase, Phase::Active(_)) {
+            self.completed = Some(unsafe { GetTickCount64() });
+        }
+        self.pending = None;
         DICTATION_STOP.replace(None);
         INTERRUPTED.set(false);
         unsafe {
@@ -341,32 +338,13 @@ impl App {
         if !matches!(self.phase, Phase::Loading | Phase::Failed) {
             self.phase = Phase::Ready;
         }
-        if !matches!(self.phase, Phase::Loading) {
-            self.timer(0);
-        }
+        self.timer(if matches!(self.phase, Phase::Loading) {
+            100
+        } else {
+            0
+        });
         self.resting_status();
         self.update_tray();
-    }
-
-    fn notice(&mut self, title: &str, detail: &str, copy: Option<String>) {
-        self.reset();
-        self.ui.present(
-            title,
-            detail,
-            self.prefs.language,
-            copy.is_some(),
-            if copy.is_some() {
-                paint::Indicator::Ready
-            } else {
-                paint::Indicator::Attention
-            },
-        );
-        let seconds = if copy.is_some() { 30 } else { 4 };
-        self.phase = Phase::Notice {
-            copy,
-            until: Instant::now() + Duration::from_secs(seconds),
-        };
-        self.timer(0);
     }
 
     fn poll_engine(&mut self) {
@@ -378,65 +356,18 @@ impl App {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => false,
         };
-        self.phase = if ok { Phase::Ready } else { Phase::Failed };
-        self.reset();
-        if !ok {
-            self.ui.show();
-        }
-    }
-
-    fn begin(&mut self) {
-        self.poll_engine();
-        if !self.registered
-            || self.studio.streaming()
-            || self.quitting
-            || !matches!(self.phase, Phase::Ready | Phase::Notice { .. })
-            || !down(KEYS[self.prefs.key].1)
-            || down(VK_ESCAPE)
-        {
-            return;
-        }
-        self.studio.stop_playback(&self.ui);
-        let key = KEYS[self.prefs.key].1;
-        let language = self.prefs.language;
-        let Some(recording) = self.engine.start(
-            SPEECH_LANGUAGES[language],
-            self.prefs.device.clone(),
-            move || down(key),
-        ) else {
+        if ok {
+            self.phase = Phase::Ready;
+            self.ready_after_work(None);
+        } else {
             self.phase = Phase::Failed;
             self.reset();
             self.ui.show();
-            return;
-        };
-        INTERRUPTED.set(false);
-        DICTATION_STOP.replace(Some(recording.cancelled.clone()));
-        let target = if self.prefs.automatic {
-            Target::capture()
-        } else {
-            None
-        };
-        self.phase = Phase::Active(Gesture {
-            released: false,
-            recording,
-            target,
-        });
-        unsafe {
-            RegisterHotKey(self.ui.main, CANCEL, MOD_NOREPEAT, VK_ESCAPE as u32);
         }
-        self.ui.busy(true);
-        self.update_tray();
-        self.ui.present(
-            tr("Включаю микрофон…", "Starting microphone…"),
-            tr("Esc — отменить", "Esc to cancel"),
-            language,
-            false,
-            paint::Indicator::Busy,
-        );
-        self.timer(20);
     }
 
     fn tick(&mut self) {
+        self.expire_pending_press();
         if self.studio.timer_needed() {
             let status = self.studio.status();
             self.studio.tick(&self.ui);
@@ -470,90 +401,9 @@ impl App {
                     self.timer(0);
                 }
             }
-            Phase::Active(gesture) => {
-                if INTERRUPTED.get()
-                    || down(VK_ESCAPE)
-                    || down(VK_MENU)
-                    || down(VK_CONTROL)
-                    || down(VK_LWIN)
-                    || down(VK_RWIN)
-                {
-                    self.reset();
-                    return;
-                }
-                if gesture.target.as_ref().is_some_and(|t| !t.current()) {
-                    gesture.target = None;
-                }
-                loop {
-                    let event = match gesture.recording.events.try_recv() {
-                        Ok(event) => event,
-                        Err(TryRecvError::Empty) => return,
-                        Err(TryRecvError::Disconnected) => {
-                            Event::Error(tr("Распознавание прервано", "Transcription interrupted"))
-                        }
-                    };
-                    match event {
-                        Event::Listening if !gesture.released => self
-                            .ui
-                            .heading(tr("Слушаю", "Listening"), paint::Indicator::Listening),
-                        Event::Level(level) if !gesture.released => self.ui.level(level),
-                        Event::Language(code) => self.ui.speech_badge(code),
-                        Event::Draft(text) if !text.is_empty() => self.ui.draft(&text),
-                        Event::Error(error) => {
-                            self.notice(
-                                tr("Не удалось записать речь", "Unable to record speech"),
-                                error,
-                                None,
-                            );
-                            return;
-                        }
-                        Event::Released(duration) => {
-                            if duration < MIN_HOLD {
-                                self.reset();
-                                return;
-                            }
-                            gesture.released = true;
-                            self.ui
-                                .heading(tr("Распознаю…", "Transcribing…"), paint::Indicator::Busy);
-                            self.ui.level(0);
-                        }
-                        Event::Finished(text) if gesture.released => {
-                            let target = gesture.target.take();
-                            self.finish(target, text);
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Phase::Active(_) => self.recording_events(),
             _ => {}
         }
-    }
-
-    fn finish(&mut self, target: Option<Target>, text: String) {
-        if text.is_empty() {
-            self.notice(
-                tr("Не слышу речи", "No speech detected"),
-                tr(
-                    "Проверь выбранный микрофон и попробуй ещё раз.",
-                    "Check the selected microphone and try again.",
-                ),
-                None,
-            );
-            return;
-        }
-        let outcome = target.map_or(Outcome::Manual, |t| t.insert(&text));
-        if outcome == Outcome::Inserted {
-            self.reset();
-            return;
-        }
-        let title = if outcome == Outcome::Verify {
-            tr("Проверь вставку", "Check pasted text")
-        } else {
-            tr("Текст готов", "Text ready")
-        };
-        let detail = crate::recognition::suffix(&text, 120).to_owned();
-        self.notice(title, &detail, Some(text));
     }
 
     fn update_studio(&mut self) {
@@ -604,8 +454,9 @@ impl App {
                     }
                 }
             }
+            IDCANCEL if self.studio.cancel_connecting(&self.ui) => self.update_studio(),
             HIDE | IDOK | IDCANCEL => {
-                if matches!(self.phase, Phase::Active(_)) {
+                if self.pending.is_some() || matches!(self.phase, Phase::Active(_)) {
                     self.reset();
                 }
                 self.studio.stop_playback(&self.ui);
@@ -613,6 +464,14 @@ impl App {
                     // A missing Explorer icon must never make a recording unreachable.
                     ShowWindow(self.ui.main, if self.tray { SW_HIDE } else { SW_MINIMIZE });
                 }
+                self.update_studio();
+            }
+            RECORD..=layout::TRAY_PAUSE
+            | layout::AUTO_LANGUAGE..=layout::SOURCE_AUTO
+            | CAP_PAUSE..=CAP_CLOSE
+            | layout::EDIT..=layout::LOCATE => {
+                let dictating = matches!(self.phase, Phase::Active(_));
+                self.studio.action(&self.ui, id, notification, dictating);
                 self.update_studio();
             }
             _ if matches!(self.phase, Phase::Active(_)) => {}
@@ -624,13 +483,6 @@ impl App {
                 }
                 self.update_studio();
                 self.ui.show();
-            }
-            RECORD..=layout::TRAY_PAUSE
-            | layout::AUTO_LANGUAGE..=layout::SOURCE_AUTO
-            | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::LOCATE => {
-                self.studio.action(&self.ui, id, notification);
-                self.update_studio();
             }
             PRIVACY => self.ui.privacy(),
             CLEAR => self.ui.clear_test(),
@@ -696,7 +548,7 @@ impl App {
         }
         let project = dicktator_core::studio::is_project(&file);
         if self.studio.file(file, &self.ui) && project {
-            self.studio.action(&self.ui, PROCESS, 0);
+            self.studio.action(&self.ui, PROCESS, 0, false);
         }
         self.update_studio();
     }
@@ -712,7 +564,9 @@ impl App {
             self.ui.clear_test();
             self.studio.suspend(&self.ui);
             self.update_studio();
-        } else if INTERRUPTED.replace(false) && matches!(self.phase, Phase::Active(_)) {
+        } else if INTERRUPTED.replace(false)
+            && (self.pending.is_some() || matches!(self.phase, Phase::Active(_)))
+        {
             self.reset();
         }
         if concealed() {
@@ -836,7 +690,7 @@ impl App {
                     self.open_file(path);
                 }
             }
-            WM_HOTKEY if msg.wParam == TALK as usize => self.begin(),
+            WM_HOTKEY if msg.wParam == TALK as usize => self.begin(msg.time),
             WM_HOTKEY if msg.wParam == CANCEL as usize => self.reset(),
             WM_TIMER if msg.wParam == TIMER => self.tick(),
             TRAY if !matches!(self.phase, Phase::Active(_)) => match msg.lParam as u32 {

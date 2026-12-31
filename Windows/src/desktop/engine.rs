@@ -1,6 +1,6 @@
 //! The model lives on one worker. Every gesture has its own audio and result
 //! channels, so cancelling drops even a late result without reusing it.
-use super::audio::Capture;
+use super::audio::{Capture, DictationMic};
 use crate::interface::tr;
 use crate::recognition;
 use std::{
@@ -19,13 +19,22 @@ pub enum Event {
     Draft(String),
     Language(&'static str),
     Released(Duration),
-    Finished(String),
+    Finished(String, Option<&'static str>),
     Error(&'static str),
 }
 
 pub struct Recording {
     pub events: Receiver<Event>,
     pub(super) cancelled: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+impl Recording {
+    // Another non-repeating hotkey is also proof of key-up, even if the
+    // capture thread was inside a slow device call when the key went up.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Recording {
@@ -109,7 +118,8 @@ impl Engine {
                 }
                 if !job.cancelled.load(Ordering::Acquire) {
                     let result = match decoder.try_finish() {
-                        Ok((text, _)) => Event::Finished(text),
+                        // A short utterance may only settle on RU or EN at key-up.
+                        Ok((text, language)) => Event::Finished(text, language),
                         Err(reason) => Event::Error(crate::interface::diagnostic(reason)),
                     };
                     let _ = job.events.send(result);
@@ -130,7 +140,7 @@ impl Engine {
     pub fn start(
         &self,
         language: &'static str,
-        device: String,
+        device: DictationMic,
         held: impl Fn() -> bool + Send + 'static,
     ) -> Option<Recording> {
         let started = Instant::now();
@@ -146,11 +156,14 @@ impl Engine {
                 cancelled: cancelled.clone(),
             })
             .ok()?;
+        let released = Arc::new(AtomicBool::new(false));
         let recording = Recording {
             events,
+            released: released.clone(),
             cancelled: cancelled.clone(),
         };
         thread::spawn(move || {
+            let held = || !released.load(Ordering::Acquire) && held();
             if let Err(reason) = record(&device, started, held, &cancelled, &tx, &reports) {
                 cancelled.store(true, Ordering::Release);
                 let _ = reports.send(Event::Error(reason));
@@ -163,7 +176,7 @@ impl Engine {
 }
 
 fn record(
-    device: &str,
+    device: &DictationMic,
     started: Instant,
     held: impl Fn() -> bool,
     cancelled: &AtomicBool,
@@ -182,11 +195,21 @@ fn record(
             "Audio could not be processed in time",
         )
     }
-    if cancelled.load(Ordering::Acquire) || !held() {
+    let Some(mut capture) = Capture::open(device, || !cancelled.load(Ordering::Acquire) && held())
+        .map_err(|error| {
+            if error.code() == windows::Win32::Foundation::E_CHANGED_STATE {
+                tr(
+                    "Проверь микрофон и нажми ещё раз",
+                    "Check your microphone and press again",
+                )
+            } else {
+                device_error()
+            }
+        })?
+    else {
         let _ = ui.send(Event::Released(Duration::ZERO));
         return Ok(());
-    }
-    let mut capture = Capture::open(device).map_err(|_| device_error())?;
+    };
     let _ = ui.send(Event::Listening);
     let mut last = Instant::now();
     let mut pcm = Vec::with_capacity(960);
@@ -242,7 +265,7 @@ mod tests {
         let (reports, events) = mpsc::channel();
         let cancelled = AtomicBool::new(false);
         record(
-            "nonexistent",
+            &DictationMic::Selected("nonexistent".into()),
             Instant::now(),
             || false,
             &cancelled,
@@ -260,14 +283,23 @@ mod tests {
     fn dropping_a_recording_cancels_only_its_session() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (old_tx, events) = mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
         let old = Recording {
             events,
             cancelled: cancelled.clone(),
+            released: released.clone(),
         };
+        old.release();
+        assert!(released.load(Ordering::Acquire));
+        assert!(!cancelled.load(Ordering::Acquire));
         let (_new_tx, other) = mpsc::channel::<Event>();
         drop(old);
         assert!(cancelled.load(Ordering::Acquire));
-        assert!(old_tx.send(Event::Finished("late".into())).is_err());
+        assert!(
+            old_tx
+                .send(Event::Finished("late".into(), Some("en")))
+                .is_err()
+        );
         assert!(matches!(other.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
@@ -284,7 +316,7 @@ mod tests {
         };
         let now = Instant::now();
         let rec = engine
-            .start(lang, String::new(), move || {
+            .start(lang, DictationMic::Selected(String::new()), move || {
                 now.elapsed() < Duration::from_secs(6)
             })
             .unwrap();
@@ -300,7 +332,8 @@ mod tests {
                 Event::Language(code) => assert_eq!(code, lang),
                 Event::Level(level) => signal |= level > 0,
                 Event::Released(_) => released = true,
-                Event::Finished(text) => {
+                Event::Finished(text, language) => {
+                    assert_eq!(language, Some(lang));
                     assert!(released && signal && draft);
                     assert!(text.to_lowercase().contains(expected), "{text}");
                     break;

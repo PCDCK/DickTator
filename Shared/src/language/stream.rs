@@ -8,6 +8,8 @@ use tinyasr::VadState;
 const FRAME: usize = 512;
 const PAD: usize = 7 * FRAME;
 const PAUSE: usize = 10 * FRAME;
+const TURN_PAUSE: usize = 8 * FRAME;
+const STABLE_SPEECH: usize = 40 * FRAME;
 const RESET_VAD: usize = 5 * FRAME;
 const FIRST_PAUSE: usize = 24 * FRAME;
 const SILENT_LEAD: usize = 4 * crate::SAMPLE_RATE as usize;
@@ -58,6 +60,23 @@ impl Score {
             47..=62 => self.strong(0.20, 0.95),
             _ => self.strong(0.05, 0.75),
         }
+    }
+
+    // The first short window can still favor the previous language. Wait
+    // for the next probe before relaxing its confidence threshold. A switch
+    // needs either the normal score or two consecutive supporting votes.
+    fn accept_onset(&self, frames: usize, active: Option<&str>, changing: bool) -> bool {
+        self.enough(frames)
+            || match active {
+                Some(lang) if lang == self.language => {
+                    frames >= ONSET_PROBES[1] && self.strong(0.20, 0.95)
+                }
+                Some(_) if changing => {
+                    self.strong(0.35, 0.95)
+                        || (frames >= ONSET_PROBES[2] && self.strong(0.20, 0.985))
+                }
+                _ => false,
+            }
     }
 }
 
@@ -199,11 +218,36 @@ impl<'a> StreamingDetector<'a> {
             && (score.strong(0.20, 0.95) || (clean && score.strong(0.03, 0.75)))
     }
 
+    // After a confirmed language, a 256 ms pause can already mark a turn.
+    // Keep hesitant first words until there is enough evidence to score them.
+    fn turn_pause(&self) -> bool {
+        if self.active.is_none() || self.quiet < TURN_PAUSE {
+            return false;
+        }
+        let n = self.pending.len();
+        let ready = match self.phase {
+            Phase::Speech => true,
+            Phase::Onset(start) => {
+                let evidence = if self.changing {
+                    STABLE_SPEECH
+                } else {
+                    ONSET_PROBES[0] * FRAME
+                };
+                n >= start + self.quiet + evidence
+            }
+            _ => false,
+        };
+        // A syllable can resume before the VAD turns on. Only shorten
+        // the pause if the last frame is still below -50 dBFS.
+        ready && self.pending[n - FRAME..].iter().map(|x| x * x).sum::<f32>() < FRAME as f32 * 1e-5
+    }
+
     fn advance(&mut self, emit: &mut Emit<'_>) -> Result<()> {
         let n = self.pending.len();
         let voice = self.hear_frame();
         let pause = self.quiet >= FIRST_PAUSE
-            || (matches!(self.phase, Phase::Speech) && self.quiet >= PAUSE);
+            || (matches!(self.phase, Phase::Speech) && self.quiet >= PAUSE)
+            || self.turn_pause();
         let early = !pause && self.digital_boundary();
         match self.phase {
             Phase::Quiet if voice => self.phase = Phase::Onset(n.saturating_sub(PAD)),
@@ -237,16 +281,11 @@ impl<'a> StreamingDetector<'a> {
                 let frames = (n - start) / FRAME;
                 if ONSET_PROBES.contains(&frames) {
                     let score = self.score(&self.pending[start..]);
-                    // After a pause, two consecutive votes for the other
-                    // language can confirm it without waiting for a third.
-                    let changed = self.active.is_some_and(|lang| score.language != lang);
-                    if score.enough(frames)
-                        || (Some(score.language) == self.active && score.strong(0.20, 0.95))
-                        || (changed && self.changing && score.strong(0.35, 0.95))
-                    {
+                    if score.accept_onset(frames, self.active, self.changing) {
                         self.active = Some(score.language);
                     } else if frames < MAX_ONSET {
-                        self.changing = changed && score.strong(0.20, 0.80);
+                        self.changing = self.active.is_some_and(|lang| score.language != lang)
+                            && score.strong(0.20, 0.80);
                         return Ok(());
                     }
                     self.changing = false;
@@ -297,7 +336,7 @@ impl<'a> StreamingDetector<'a> {
         {
             let recent = self.score(&self.pending[n - 30 * FRAME..]);
             if recent.language == score.language
-                && (recent.strong(0.12, 0.90) || score.strong(0.65, 0.995))
+                && (recent.strong(0.15, 0.90) || score.strong(0.65, 0.995))
             {
                 return self.switch(n, score.language, emit);
             }
@@ -319,7 +358,10 @@ impl<'a> StreamingDetector<'a> {
                 if score.enough(duration / FRAME)
                     || (self.active.is_none() && duration >= 14 * FRAME && score.strong(0.15, 0.94))
                     || (self.active.is_none() && duration >= 25 * FRAME && score.strong(0.06, 0.85))
-                    || (duration >= 40 * FRAME && score.strong(0.15, 0.95))
+                    || (duration >= STABLE_SPEECH && score.strong(0.15, 0.95))
+                    || (self.changing
+                        && duration >= ONSET_PROBES[0] * FRAME
+                        && score.strong(0.20, 0.985))
                 {
                     self.active = Some(score.language);
                 }
@@ -492,6 +534,26 @@ mod tests {
             assert!(!weak.enough(frames));
             assert!(!ambiguous.enough(frames));
         }
+    }
+
+    #[test]
+    fn first_vote_following_a_pause_cannot_reuse_a_weak_previous_language() {
+        let previous = Score {
+            language: "ru",
+            probability: 0.68,
+            share: 0.983,
+        };
+        assert!(!previous.accept_onset(ONSET_PROBES[0], Some("ru"), false));
+        assert!(previous.accept_onset(ONSET_PROBES[1], Some("ru"), false));
+
+        let next = Score {
+            language: "en",
+            probability: 0.3,
+            share: 0.998,
+        };
+        assert!(!next.accept_onset(ONSET_PROBES[1], Some("ru"), true));
+        assert!(!next.accept_onset(ONSET_PROBES[2], Some("ru"), false));
+        assert!(next.accept_onset(ONSET_PROBES[2], Some("ru"), true));
     }
 
     #[test]

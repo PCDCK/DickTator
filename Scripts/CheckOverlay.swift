@@ -11,7 +11,8 @@ private final class PendingAudioInput: StudioInput {
     pending.signal()
     precondition(answer.wait(timeout: .now() + 10) == .success)
   }
-  func start(_ session: StudioSession) { fatalError("Cancelled audio input started") }
+  func activate() { fatalError("Cancelled audio input started") }
+  func attach(_ session: StudioSession) { fatalError("Cancelled audio input attached") }
   func check() {}
   func stop() { closed.signal() }
 }
@@ -187,7 +188,7 @@ private final class PendingAudioInput: StudioInput {
     controller.checkUpdates = { checks += 1 }
     let menu = NSMenu()
     menu.autoenablesItems = false
-    for phase in [PulseStatus.ready, .listening, .processing, .manual] {
+    for phase in [PulseStatus.ready, .connecting, .listening, .processing, .manual] {
       status.phase = phase
       controller.menuNeedsUpdate(menu)
       guard let updates = menu.item(withTitle: tr("Проверить обновления…", "Check for Updates…")) else {
@@ -236,6 +237,9 @@ private final class PendingAudioInput: StudioInput {
     controller.activityPage = .file
     controller.refreshStatus()
     precondition(controller.statusImage === PulseArt.menu)
+    status.phase = .connecting
+    controller.refreshStatus()
+    precondition(controller.statusImage === PulseArt.menu)
     status.phase = .listening
     controller.refreshStatus()
     precondition(controller.statusImage != nil && controller.statusImage !== PulseArt.menu)
@@ -248,6 +252,9 @@ private final class PendingAudioInput: StudioInput {
     precondition(controller.statusImage === PulseArt.menu)
     controller.activityPage = .record
     controller.refreshStatus()
+    precondition(controller.statusImage === PulseArt.menu)
+    controller.canPause = true
+    controller.refreshStatus()
     let red = controller.statusImage
     precondition(red != nil && red !== PulseArt.menu)
     controller.paused = true
@@ -256,7 +263,9 @@ private final class PendingAudioInput: StudioInput {
     controller.paused = false
     print("Menu microphone during file recognition and translation, recording and pause OK")
     controller.activity = tr("Подключаю…", "Connecting…")
+    controller.canPause = false
     controller.menuNeedsUpdate(menu)
+    precondition(controller.statusImage === PulseArt.menu)
     var routed = [String]()
     controller.showSetup = { routed.append("dictation") }
     controller.showStudio = { routed.append("studio") }
@@ -948,6 +957,7 @@ private final class PendingAudioInput: StudioInput {
   static func measureDrafts() {
     let overlay = OverlayController()
     overlay.begin("ru")
+    overlay.listening()
     defer { overlay.hide(immediate: true) }
     wait(0.12)
     guard let panel = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible }),
@@ -1198,16 +1208,23 @@ private final class PendingAudioInput: StudioInput {
       }
       // Pixel alignment can add a point on odd-sized visible frames.
       precondition((212...213).contains(host.bounds.width) && (50...51).contains(host.bounds.height))
+      try check("connecting")
+      overlay.preparing()
+      try check("loading")
+      overlay.begin(Language.automatic.shortName)
+      overlay.listening()
       try check("compact")
       overlay.processing()
       try check("compact-processing")
       overlay.begin(Language.automatic.shortName)
       overlay.draft("OK.", language: .english)
+      overlay.listening()
       try check("detected-en")
       // An early language decision must preserve the text already on screen.
       overlay.draft(nil, language: .russian)
       try check("detected-ru")
       overlay.begin(Language.russian.shortName)
+      overlay.listening()
       for n: Float in [0.63, 0.83, 0.97] { overlay.volume(n) }
       overlay.draft("Давай перенесём встречу на завтра и обсудим новую версию приложения.")
       try check("listening")
@@ -1215,10 +1232,19 @@ private final class PendingAudioInput: StudioInput {
       try check("long")
       overlay.processing()
       try check("processing")
-      overlay.manual("Давай обсудим это завтра.", uncertain: false, copy: {}, dismiss: {})
+      overlay.manual("Давай обсудим это завтра.", language: .russian, uncertain: false, copy: {}, dismiss: {})
       precondition(!panel.ignoresMouseEvents)
       try check("manual")
-      overlay.manual("Давай обсудим это завтра.", uncertain: true, copy: {}, dismiss: {})
+      overlay.begin(Language.automatic.shortName)
+      overlay.listening()
+      overlay.processing()
+      overlay.manual("Hi.", language: .english, uncertain: false, copy: {}, dismiss: {})
+      try check("manual-short")
+      overlay.manual("Hi.", language: .english, uncertain: false, retry: true, copy: {}, dismiss: {})
+      try check("manual-retry")
+      panel.setContentSize(NSSize(width: 250, height: 114))
+      try check("manual-retry-narrow")
+      overlay.manual("Давай обсудим это завтра.", language: .russian, uncertain: true, copy: {}, dismiss: {})
       try check("verify")
       panel.setContentSize(NSSize(width: 250, height: 114))
       try check("verify-narrow")
@@ -1275,7 +1301,7 @@ private final class PendingAudioInput: StudioInput {
       status.phase = .listening
       try render(
         PulseMenuHeader(status: status, activity:
-          tr("Слушаю · Файлы · Распознаю…", "Listening · Files · Transcribing…"))
+          tr("Файлы · Распознаю…", "Files · Transcribing…"))
           .background(Color(nsColor: .windowBackgroundColor)),
         name + "-header-busy", 270, 54)
       precondition(status.phase.busy && !status.canFinish)

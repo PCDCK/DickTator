@@ -59,15 +59,16 @@ struct PulsePalette {
 }
 
 enum PulseStatus {
-  case loading, permissions, ready, listening, processing, manual, verify, noSpeech, microphoneError,
-    modelError
+  case loading, permissions, ready, connecting, listening, processing, manual, verify, noSpeech,
+    microphoneError, modelError
 
-  var busy: Bool { self == .listening || self == .processing }
+  var busy: Bool { self == .connecting || self == .listening || self == .processing }
   var title: String {
     switch self {
     case .loading: return tr("Загружаю модель…", "Loading model…")
     case .permissions: return tr("Нужны разрешения", "Permissions required")
     case .ready: return tr("Готов к диктовке", "Ready to dictate")
+    case .connecting: return tr("Подключаю…", "Connecting…")
     case .listening: return tr("Слушаю", "Listening")
     case .processing: return tr("Обрабатываю…", "Processing…")
     case .manual: return tr("Текст готов", "Text ready")
@@ -81,7 +82,7 @@ enum PulseStatus {
     switch self {
     case .permissions, .verify, .noSpeech, .microphoneError, .modelError: return palette.warning
     case .ready, .manual: return palette.mint
-    case .listening, .processing: return palette.accent
+    case .connecting, .listening, .processing: return palette.accent
     case .loading: return palette.secondary
     }
   }

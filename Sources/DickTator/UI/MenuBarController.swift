@@ -3,6 +3,14 @@ import Core
 import ServiceManagement
 import SwiftUI
 
+private extension WelcomeStatus {
+  func menuTitle(_ activity: String?) -> String {
+    guard let activity else { return display.title }
+    guard phase == .connecting || phase == .listening else { return activity }
+    return phase.title + " · " + activity
+  }
+}
+
 struct PulseMenuHeader: View {
   @ObservedObject var status: WelcomeStatus
   var activity: String?
@@ -18,7 +26,7 @@ struct PulseMenuHeader: View {
         Text("DickTator").font(.system(size: 14, weight: .semibold))
         HStack(spacing: 6) {
           Circle().fill(activity != nil ? palette.accent : status.display.color(palette)).frame(width: 7, height: 7)
-          let label = activity ?? status.display.title
+          let label = status.menuTitle(activity)
           Text(label).font(.system(size: 12))
             .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.9).help(label)
         }
@@ -70,21 +78,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     item.menu = menu
   }
 
-  private var activityTitle: String? {
-    guard status.phase == .listening else { return activity }
-    return [PulseStatus.listening.title, activity].compactMap { $0 }.joined(separator: " · ")
-  }
-
   func refreshStatus() {
-    let value = activityTitle ?? status.display.title
+    let value = status.menuTitle(activity)
     let next = Indicator(title: value, listening: status.phase == .listening,
-                         recording: recording, paused: paused)
+                         recording: recording && canPause, paused: paused)
     guard lastStatus != next else { return }
     lastStatus = next
     item.button?.toolTip = "DickTator · " + value
     item.button?.setAccessibilityValue(value)
-    if recording || next.listening {
-      let onHold = recording && paused && !next.listening
+    if next.recording || next.listening {
+      let onHold = next.recording && paused && !next.listening
       let symbol = onHold ? "pause.circle.fill" : "record.circle.fill"
       let image = NSImage(systemSymbolName: symbol, accessibilityDescription: value)?
         .withSymbolConfiguration(.init(paletteColors: [onHold ? .systemOrange : .systemRed]))
@@ -127,7 +130,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     refreshStatus()
     menu.removeAllItems()
     let heading = NSMenuItem()
-    let header = NSHostingView(rootView: PulseMenuHeader(status: status, activity: activityTitle))
+    let header = NSHostingView(rootView: PulseMenuHeader(status: status, activity: activity))
     header.frame.size = NSSize(width: 270, height: 54)
     heading.view = header
     heading.isEnabled = false

@@ -1,10 +1,13 @@
 //! Non-blocking frontend for a Rust studio session. A single MTA worker owns
 //! the complete set of WASAPI clients. Every selected source is prepared
 //! before opening the first one. All devices are dropped on any failure.
-use super::audio::{Capture, Source};
+use super::audio::{Capture, Source, while_requested};
 use crate::interface::tr;
 use crate::recognition;
-use dicktator_core::studio::{Config, Studio};
+use dicktator_core::{
+    language::DetectorModel,
+    studio::{AUTO, Config, SpeechModel, Studio},
+};
 use std::{
     sync::{
         Arc,
@@ -26,6 +29,9 @@ pub struct Session {
 fn failed_error() -> &'static str {
     tr("Не удалось начать обработку", "Unable to start processing")
 }
+fn cancelled_error() -> &'static str {
+    tr("Запись отменена", "Recording cancelled")
+}
 fn lost_error() -> &'static str {
     tr(
         "Источник звука отключён. Обнови список и запусти запись заново.",
@@ -34,22 +40,51 @@ fn lost_error() -> &'static str {
 }
 
 impl Session {
+    pub(super) fn pending() -> (Self, mpsc::Sender<Start>) {
+        let (ready, waiting) = mpsc::channel::<Start>();
+        (
+            Self {
+                opening: Some(waiting),
+                studio: None,
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+            ready,
+        )
+    }
+
     pub fn open(config: Config, sources: Vec<Source>) -> Result<Self, &'static str> {
         validate(&config, &sources)?;
-        let (ready, waiting) = mpsc::channel::<Start>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let quit = stop.clone();
+        let (session, ready) = Self::pending();
+        let quit = session.stop.clone();
         thread::Builder::new()
             .name("studio-capture".into())
             .spawn(move || {
                 let setup = || {
+                    let requested = || !quit.load(Ordering::Acquire);
+                    let assets = while_requested(&requested, recognition::assets)?
+                        .ok_or_else(cancelled_error)?;
+                    if sources.is_empty() {
+                        // Imports and saved projects use the regular path.
+                        // Opening a project doesn't require speech models.
+                        return Ok((Arc::new(Studio::start(config, assets)?), Vec::new()));
+                    }
+                    // Resolve process overlap before opening even the mic.
+                    // A stop during enumeration wins over a late conflict.
+                    while_requested(&requested, || super::loopback::check_sources(&sources))?
+                        .ok_or_else(cancelled_error)?;
+                    // Warm the shared, verified embedded weights before the
+                    // first Start. Leave no model I/O on the packet hot path.
+                    while_requested(&requested, recognition::load)?.ok_or_else(cancelled_error)?;
+                    if config.tracks.iter().any(|t| t.language == AUTO)
+                        && let SpeechModel::Embedded { lid, .. } = &assets.speech
+                    {
+                        while_requested(&requested, || DetectorModel::Embedded(lid).load())?
+                            .ok_or_else(cancelled_error)?;
+                    }
                     let mut captures = Vec::new();
                     for source in &sources {
-                        if quit.load(Ordering::Acquire) {
-                            return Err(tr("Запись отменена", "Recording cancelled"));
-                        }
-                        captures.push(Capture::prepare(source, false).map_err(
-                            |_| match source {
+                        let input = while_requested(&requested, || Capture::prepare(source, false))
+                            .map_err(|_| match source {
                                 Source::Mic(_) => tr(
                                     "Проверь микрофон и доступ к нему в Windows.",
                                     "Check your microphone and permissions in Windows.",
@@ -62,13 +97,28 @@ impl Session {
                                     "Приложение недоступно. Включи звук и обнови список.",
                                     "App unavailable. Play sound and refresh the list.",
                                 ),
-                            },
-                        )?);
+                            })?
+                            .ok_or_else(cancelled_error)?;
+                        captures.push(input);
                     }
-                    if quit.load(Ordering::Acquire) {
-                        return Err(tr("Запись отменена", "Recording cancelled"));
+                    // Preserve the first device timestamp without creating a
+                    // project if any later device fails or Stop wins the race.
+                    let origin = Instant::now();
+                    let captures = start_inputs(captures, &quit, |client| {
+                        client.start().map_err(|_| lost_error())
+                    })?;
+                    if !requested() {
+                        return Err(cancelled_error());
                     }
-                    let studio = Arc::new(Studio::start(config, recognition::assets()?)?);
+                    let studio = Arc::new(Studio::start_with_origin(config, assets, origin)?);
+                    for (i, client) in captures.iter().enumerate() {
+                        if !studio.feed(i, client.rate, client.channels, &[]) {
+                            return Err(failed_error());
+                        }
+                    }
+                    if !requested() {
+                        return Err(cancelled_error());
+                    }
                     Ok((studio, captures))
                 };
                 match setup() {
@@ -77,7 +127,7 @@ impl Session {
                             studio.stop();
                             return;
                         }
-                        if !captures.is_empty() {
+                        if !captures.is_empty() && !studio.stopping() {
                             let result = record(&studio, &mut captures, &quit);
                             drop(captures);
                             if let Err(message) = result {
@@ -93,11 +143,7 @@ impl Session {
                 }
             })
             .map_err(|_| failed_error())?;
-        Ok(Self {
-            opening: Some(waiting),
-            studio: None,
-            stop,
-        })
+        Ok(session)
     }
 
     pub fn poll(&mut self) -> Result<Option<&Studio>, &'static str> {
@@ -134,6 +180,7 @@ fn validate(config: &Config, sources: &[Source]) -> Result<(), &'static str> {
                 "Choose a microphone or app audio.",
             ));
         }
+        config.validate()?;
     } else if !sources.is_empty() {
         return Err(tr(
             "Для этой задачи захват звука не требуется.",
@@ -156,17 +203,22 @@ fn validate(config: &Config, sources: &[Source]) -> Result<(), &'static str> {
     Ok(())
 }
 
+// Own the whole group until success. On failure or stop, Drop closes every
+// already-started client before the UI can retry using the same device.
+fn start_inputs<T>(
+    mut clients: Vec<T>,
+    stop: &AtomicBool,
+    mut start: impl FnMut(&mut T) -> Result<(), &'static str>,
+) -> Result<Vec<T>, &'static str> {
+    for client in &mut clients {
+        while_requested(&|| !stop.load(Ordering::Acquire), || start(client))?
+            .ok_or_else(cancelled_error)?;
+    }
+    Ok(clients)
+}
+
 fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result<(), &'static str> {
     let mut last = vec![Instant::now(); clients.len()];
-    for (i, client) in clients.iter_mut().enumerate() {
-        if stop.load(Ordering::Acquire) || studio.stopping() {
-            return Ok(());
-        }
-        client.start().map_err(|_| lost_error())?;
-        if !studio.feed(i, client.rate, client.channels, &[]) {
-            return Ok(());
-        }
-    }
     let mut pcm = Vec::with_capacity(2048);
     while !studio.stopping() {
         let finish = stop.load(Ordering::Acquire);
@@ -204,6 +256,49 @@ mod tests {
     use dicktator_core::studio::{Mode, Track};
 
     #[test]
+    fn failed_or_cancelled_start_drops_every_input_before_retry() {
+        use std::rc::Rc;
+
+        for cancel in [false, true] {
+            let stop = AtomicBool::new(false);
+            let opened = Rc::new(());
+            let mut attempts = 0;
+            let result = start_inputs(vec![None; 3], &stop, |slot| {
+                attempts += 1;
+                if attempts == 2 {
+                    stop.store(cancel, Ordering::Release);
+                    return Err(lost_error());
+                }
+                *slot = Some(opened.clone());
+                Ok(())
+            });
+            assert_eq!(attempts, 2);
+            assert_eq!(Rc::strong_count(&opened), 1);
+            assert_eq!(
+                result,
+                Err(if cancel {
+                    cancelled_error()
+                } else {
+                    lost_error()
+                })
+            );
+        }
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            start_inputs(vec![()], &stop, |_| panic!("input started after stop")),
+            Err(cancelled_error())
+        );
+        stop.store(false, Ordering::Release);
+        assert_eq!(
+            start_inputs(vec![()], &stop, |_| {
+                stop.store(true, Ordering::Release);
+                Ok(())
+            }),
+            Err(cancelled_error())
+        );
+    }
+
+    #[test]
     fn import_cannot_start_capture_and_streams_must_be_unique() {
         let microphone = Source::Mic(String::new());
         let track = Track {
@@ -225,6 +320,9 @@ mod tests {
         assert!(validate(&config, &[]).is_ok());
         config.mode = Mode::Live;
         assert!(validate(&config, &[]).is_err());
+        config.initial_gain.push(201);
+        assert!(validate(&config, std::slice::from_ref(&microphone)).is_err());
+        config.initial_gain.clear();
         config.tracks.push(track);
         assert!(validate(&config, &[microphone.clone(), microphone.clone()]).is_err());
         assert!(validate(&config, &[microphone, Source::Speakers]).is_ok());

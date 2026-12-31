@@ -547,6 +547,7 @@ struct StudioLane: Identifiable, Equatable {
         guard let self, self.capture === capture else { return }
         switch result {
         case .failure(let error):
+          self.snapshot.loading = false
           if !self.stopping { self.error = StudioCaptureIssue.reason(error) }
           self.finished()
         case .success(let session):
@@ -663,21 +664,29 @@ struct StudioLane: Identifiable, Equatable {
     poll()
     stateChanged()
   }
-  func stop() {
-    guard running && !stopping else { return }
+  // A queued Escape must not reach an already active recording or a job
+  // left behind when the user switched tabs or closed the window.
+  @discardableResult
+  func cancelVisiblePreparation() -> Bool {
+    presented && cancelPreparation()
+  }
+  private func cancelPreparation() -> Bool {
+    guard preparingAudio else { return false }
     if consent != nil {
       consent = nil
       running = false
       stateChanged()
-      return
+      return true
     }
-    if preparingAudio, capture?.cancelPreparation() == true {
-      capture = nil
-      running = false
-      clear()
-      stateChanged()
-      return
-    }
+    guard capture?.cancelPreparation() == true else { return false }
+    capture = nil
+    running = false
+    clear()
+    stateChanged()
+    return true
+  }
+  func stop() {
+    guard running, !stopping, !cancelPreparation() else { return }
     stopping = true
     capture?.stop()
     schedulePoll()

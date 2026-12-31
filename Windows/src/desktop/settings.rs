@@ -46,6 +46,7 @@ fn set(path: &str, name: &str, text: &str) -> bool {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     pub language: usize,
     pub key: usize,

@@ -1,7 +1,11 @@
 //! WASAPI output sessions. Only the explicitly selected process tree or
 //! explicitly selected system endpoint may be activated. Keep a handle to the
 //! original process to detect exits and reject reuse of a numeric PID.
-use super::{audio::enumerator, process::Process};
+use super::{
+    audio::{Source, enumerator},
+    process::Process,
+};
+use crate::interface::tr;
 use std::{
     collections::BTreeMap,
     mem::ManuallyDrop,
@@ -66,6 +70,120 @@ impl Application {
         }
         Ok((client, process))
     }
+}
+
+// WASAPI includes the whole process tree. A browser window and its audio
+// helper can both appear in the picker, but cannot be independent tracks.
+// Take one short-lived snapshot on the capture worker, never on repaint.
+type Parents = BTreeMap<u32, u32>;
+
+fn process_parents() -> Option<Parents> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::*,
+    };
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut parents = Parents::new();
+    if unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+        return None;
+    }
+    loop {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            return (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(parents);
+        }
+    }
+}
+
+fn includes(
+    parent: &Application,
+    child: &Application,
+    parents: &Parents,
+    created: &impl Fn(u32) -> Option<u64>,
+) -> bool {
+    if parent.created > child.created {
+        return false;
+    }
+    // Parent PIDs outlive the original process and may be recycled. Follow
+    // only monotonically older links. Privileged intermediates sometimes
+    // expose no timestamp, so retain the last known bound in that case.
+    let mut latest = child.created;
+    let mut pid = child.pid;
+    for _ in 0..parents.len() {
+        let Some(&next) = parents.get(&pid) else {
+            break;
+        };
+        if next == 0 || next == pid {
+            break;
+        }
+        if next == parent.pid {
+            return true;
+        }
+        if let Some(time) = created(next) {
+            if time > latest || time < parent.created {
+                return false;
+            }
+            latest = time;
+        }
+        pid = next;
+    }
+    false
+}
+
+fn check_trees(
+    apps: &[&Application],
+    parents: &Parents,
+    created: impl Fn(u32) -> Option<u64>,
+) -> std::result::Result<(), &'static str> {
+    for (i, app) in apps.iter().enumerate() {
+        if !parents.contains_key(&app.pid) || created(app.pid) != Some(app.created) {
+            return Err(tr(
+                "Приложение недоступно. Обнови список.",
+                "App unavailable. Refresh the list.",
+            ));
+        }
+        for other in &apps[..i] {
+            if app.pid == other.pid
+                || includes(app, other, parents, &created)
+                || includes(other, app, parents, &created)
+            {
+                return Err(tr(
+                    "Одно приложение уже включает звук другого. Выбери разные источники.",
+                    "One app already includes the other’s audio. Choose separate sources.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_sources(sources: &[Source]) -> std::result::Result<(), &'static str> {
+    let apps: Vec<_> = sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::Application(app) => Some(app),
+            _ => None,
+        })
+        .collect();
+    if apps.len() < 2 {
+        return Ok(());
+    }
+    let parents = process_parents().ok_or_else(|| {
+        tr(
+            "Не удалось проверить источники. Обнови список или выбери одно приложение.",
+            "Could not verify sources. Refresh the list or choose one app.",
+        )
+    })?;
+    check_trees(&apps, &parents, |pid| Process::open(pid)?.creation_time())
 }
 
 // Browser audio may belong to a utility process, even though the user
@@ -231,6 +349,64 @@ fn activate(pid: u32) -> Result<IAudioClient> {
 mod tests {
     use super::*;
 
+    fn fixture(pid: u32, created: u64) -> Application {
+        Application {
+            pid,
+            created,
+            name: format!("Player · {pid}"),
+        }
+    }
+
+    #[test]
+    fn nested_apps_conflict_in_either_order_but_siblings_can_mix() {
+        let root = fixture(10, 100);
+        let helper = fixture(20, 200);
+        let audio = fixture(30, 300);
+        let sibling = fixture(40, 300);
+        let parents = Parents::from([(10, 0), (20, 10), (30, 20), (40, 10)]);
+        let times = |pid| match pid {
+            10 => Some(100),
+            20 => Some(200),
+            30 | 40 => Some(300),
+            _ => None,
+        };
+        for pair in [
+            [&root, &helper],
+            [&helper, &root],
+            [&root, &audio],
+            [&audio, &root],
+        ] {
+            assert!(check_trees(&pair, &parents, times).is_err());
+        }
+        assert!(check_trees(&[&sibling, &audio], &parents, times).is_ok());
+        let mut renamed = audio.clone();
+        renamed.name = "Renamed".into();
+        assert!(check_trees(&[&audio, &renamed], &parents, times).is_err());
+        // Access denied on the helper must not hide a real ancestor.
+        let restricted = |pid| if pid == 20 { None } else { times(pid) };
+        assert!(check_trees(&[&root, &audio], &parents, restricted).is_err());
+        assert!(check_trees(&[&sibling, &audio], &parents, restricted).is_ok());
+    }
+
+    #[test]
+    fn reused_pids_do_not_connect_unrelated_process_trees() {
+        let root = fixture(10, 100);
+        let audio = fixture(30, 300);
+        let parents = Parents::from([(10, 0), (20, 10), (30, 20)]);
+        // A new process now occupies the PID of the dead helper.
+        let times = |pid| match pid {
+            10 => Some(100),
+            20 => Some(400),
+            30 => Some(300),
+            _ => None,
+        };
+        assert!(check_trees(&[&root, &audio], &parents, times).is_ok());
+        // A changed selected PID is a different situation: require refresh.
+        assert!(check_trees(&[&root, &fixture(30, 1)], &parents, times).is_err());
+        assert!(check_trees(&[&root, &fixture(99, 1)], &parents, times).is_err());
+        assert!(check_sources(&[Source::Application(fixture(0, 1))]).is_ok());
+    }
+
     #[test]
     fn activation_parameters_survive_repeated_variant_cleanup() {
         let _com = super::super::Com::worker().unwrap();
@@ -281,15 +457,11 @@ mod tests {
 
     #[test]
     fn application_lanes_stay_distinct_and_swap_with_their_settings() {
-        use crate::desktop::{audio::Source, project::Project};
+        use crate::desktop::project::Project;
         use dicktator_core::studio::Mode;
 
         // Synthetic identities only. No process lookup or audio client.
-        let app = |pid| Application {
-            pid,
-            created: 1,
-            name: format!("Player · {pid}"),
-        };
+        let app = |pid| fixture(pid, 1);
         let source = |pid| Some(Source::Application(app(pid)));
         let mut job = Project::new(Mode::Live);
         job.choose_source(1, source(1));

@@ -84,7 +84,9 @@ Let the other person finish their sentence. Overlapping voices on a single sourc
 4. Enable **Translate**, click **Record** and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Captions** and **Always on top**.
 5. Closing or minimizing the window leaves the controls in the Windows tray or Mac menu bar. Click **Stop** and let the recording finish before removing the drive.
 
-**Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **All Windows audio** captures the default output device and **All Mac audio** captures system audio. If a selected source disconnects, check the message and select a source again.
+**Source selection.** On Windows, each app track includes the app’s child processes. If both a browser and its audio helper appear in the list, choose just one. Studio warns you before recording if the sources overlap. On Mac, each track captures the selected audio process.
+
+To capture system sound instead of individual apps, choose **All Windows audio** for the default output device or **All Mac audio** for system audio. If a selected source disconnects, check the message and select a source again.
 
 When Windows or macOS provides a stereo microphone stream, Studio keeps both channels in one WAV. Recognition uses speech from either side, including a copy with reversed polarity on the right. The same speech setting applies to both channels. In Auto, it follows language changes over time.
 
@@ -131,11 +133,13 @@ For text and subtitles, the app tries to keep URLs, email addresses and version 
 
 ## Dictation
 
-In **Dictation**, select a microphone and a key. Leave **Speech** on **Auto** to dictate in both languages in one gesture. Look for RU or EN on the floating panel. Click a blank test field. Hold **F8** on Windows or **right ⌥ Option** on Mac, wait for **Listening**, say a phrase and release. **Esc** cancels the phrase. Stop recording or live captions before using dictation.
+Stop recording and live captions. In **Dictation**, select a microphone and a key. The default is **F8** on Windows and **right ⌥ Option** on Mac. Leave **Speech** on **Auto** to dictate in both languages in one gesture. Look for RU or EN on the floating panel.
+
+Click a blank test field. Hold your chosen key, wait for **Listening**, say a phrase and release. **Esc** cancels the phrase. If the panel asks you to press again while the model loads, wait until it’s ready and hold the key again.
 
 On Mac, you can also open **Open Dictation** in the microphone menu. Locking your Mac clears the test field. If you see **Mic disconnected**, reconnect it or choose another input.
 
-Automatic insertion is optional. If you see **Text ready**, click **Copy** within 30 seconds. For **Check pasted text**, inspect the editor first. DickTator never retries insertion automatically or presses Enter. Check names, dates and numbers before sending.
+Automatic insertion is optional. If you see **Text ready** or **Copy and press again**, click **Copy** within 30 seconds before starting the next phrase. For **Check pasted text**, inspect the editor first. DickTator never retries insertion automatically or presses Enter. Check names, dates and numbers before sending.
 
 | Action | Windows | macOS |
 | --- | --- | --- |

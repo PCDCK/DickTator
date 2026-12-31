@@ -196,7 +196,7 @@ private struct StudioTransportFace: View {
     HStack(spacing: 18) {
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 10) {
-          StudioLamp(color: running && !preparing && !paused ? PulsePalette.pink : PulsePalette.sea)
+          StudioLamp(color: capturing && !paused ? PulsePalette.pink : PulsePalette.sea)
           Text(activity).font(.system(size: 12, weight: .semibold))
         }
         .lineLimit(1).padding(.leading, 5)
@@ -242,7 +242,7 @@ private struct StudioTransportFace: View {
       }
       .buttonStyle(StudioPress()).disabled(stopping || saving)
       .keyboardShortcut(.return, modifiers: .command)
-      .help("\(action) · ⌘↩")
+      .help("\(action) · \(preparing ? "Esc" : "⌘↩")")
     }
     .padding(.horizontal, 22)
     .frame(height: 100)

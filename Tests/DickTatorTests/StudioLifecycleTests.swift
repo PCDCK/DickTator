@@ -284,6 +284,68 @@ final class StudioLifecycleTests: XCTestCase {
     }
   }
 
+  func testDelayedDeviceCannotStartAfterCancelLockOrDriverFailure() throws {
+    final class Delayed: StudioInput {
+      let opening = DispatchSemaphore(value: 0)
+      let ready = DispatchSemaphore(value: 0)
+      let stopped = DispatchSemaphore(value: 0)
+      var fail = false
+      var attached = false
+      func prepare() {}
+      func activate() throws {
+        opening.signal()
+        guard ready.wait(timeout: .now() + 5) == .success else { throw StudioCaptureIssue.changed }
+        if fail { throw StudioCaptureIssue.noTap }
+      }
+      func attach(_ session: StudioSession) { attached = true }
+      func check() {}
+      func stop() { stopped.signal() }
+    }
+    try withPreferences { prefs in
+      for scenario in ["escape", "stop", "lock", "failure"] {
+        let input = Delayed()
+        input.fail = scenario == "failure"
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let job = StudioJob(.record, preferences: prefs, resources: output) {
+          StudioCapture { _, _ in input }
+        }
+        job.setSource(nil, index: 0)
+        job.setSource(.system, index: 1)
+        job.output = output
+        job.start()
+        XCTAssertEqual(input.opening.wait(timeout: .now() + 3), .success)
+        XCTAssertTrue(job.preparingAudio)
+        XCTAssertFalse(job.capturing)
+        XCTAssertEqual(job.activity, tr("Подключаю…", "Connecting…"))
+        job.setPresented(false)
+        job.cancelVisiblePreparation()
+        job.setSource(nil, index: 1)
+        XCTAssertTrue(job.running)
+        XCTAssertEqual(job.lanes[1].source, .system)
+        job.setPresented(true)
+        switch scenario {
+        case "escape": job.cancelVisiblePreparation()
+        case "stop": job.stop()
+        case "lock": job.suspend()
+        default: break
+        }
+        if !input.fail { XCTAssertFalse(job.running) }
+        input.ready.signal()
+        XCTAssertEqual(input.stopped.wait(timeout: .now() + 3), .success)
+        let deadline = Date().addingTimeInterval(3)
+        while job.running && Date() < deadline {
+          RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertFalse(input.attached)
+        XCTAssertFalse(job.running)
+        XCTAssertFalse(job.snapshot.loading)
+        XCTAssertEqual(!job.error.isEmpty, input.fail)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+      }
+    }
+  }
+
   func testCompactWorkspaceDoesNotInitializeJobsOrDuplicateRecordingLabel() throws {
     try withPreferences { prefs in
       let status = WelcomeStatus()

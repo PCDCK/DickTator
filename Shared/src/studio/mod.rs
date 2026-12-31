@@ -128,7 +128,9 @@ pub struct Config {
 }
 
 impl Config {
-    fn validate(&self) -> Result<()> {
+    /// Capture adapters can reject invalid settings before starting devices.
+    /// Session startup still validates every caller, including file imports.
+    pub fn validate(&self) -> Result<()> {
         if self.tracks.is_empty()
             || self.tracks.len() > 4
             || (!self.mode.streams() && self.tracks.len() != 1)
@@ -427,6 +429,13 @@ fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
 
 impl Studio {
     pub fn start(config: Config, assets: Assets) -> Result<Self> {
+        Self::start_with_origin(config, assets, Instant::now())
+    }
+
+    /// For drivers that queue packets during startup, use the instant just
+    /// before the first device started. This preserves the first frames while
+    /// allowing all devices to start before any recording files are created.
+    pub fn start_with_origin(config: Config, assets: Assets, origin: Instant) -> Result<Self> {
         config.validate()?;
         if config.mode == Mode::File
             && let Some(file) = config.input.as_deref().filter(|p| is_project(p))
@@ -448,7 +457,7 @@ impl Studio {
             media: OnceLock::new(),
             stop: AtomicBool::new(false),
             clock: Mutex::new(Clock {
-                start: Some(Instant::now()),
+                start: Some(origin),
                 before: Duration::ZERO,
                 gains: (0..config.tracks.len())
                     .map(|i| Gain {
@@ -885,16 +894,22 @@ mod tests {
         config.initial_gain.push(201);
         assert!(config.validate().is_err());
         config.initial_gain[1] = 25;
-        let job = Studio::start(
+        // The first device queued audio while the second was starting.
+        // Its packet predates Studio creation but belongs to this capture.
+        let origin = Instant::now() - Duration::from_millis(250);
+        let job = Studio::start_with_origin(
             config,
             Assets {
                 speech: SpeechModel::Files("../.build/Models".into()),
                 translations: "unused".into(),
             },
+            origin,
         )
         .unwrap();
         for track in 0..2 {
-            assert!(job.feed(track, 48000, 1, &[0.5; 9600]));
+            assert!(job.feed(track, 48000, 1, &[]));
+            let age = origin.elapsed() - Duration::from_millis(10);
+            assert!(job.feed_timed(track, 48000, 1, &[0.5; 9600], Some(age)));
         }
         // Simulate a backlogged device. This packet was entirely captured
         // while muted, even though it arrives after the user enables sound.

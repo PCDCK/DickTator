@@ -22,10 +22,13 @@ enum ProcessAudioCheck {
       print("Track \(number) · waiting for audio access")
       fflush(stdout)
       try device.prepare()
+    }
+    func activate() throws {
+      try device.activate()
       print("Track \(number) · ready")
       fflush(stdout)
     }
-    func start(_ session: StudioSession) throws { try device.start(session) }
+    func attach(_ session: StudioSession) { device.attach(session) }
     func check() throws { try device.check() }
     func stop() { device.stop() }
   }
@@ -125,7 +128,8 @@ enum ProcessAudioCheck {
       }
     }
     func prepare() {}
-    func start(_ session: StudioSession) {
+    func activate() {}
+    func attach(_ session: StudioSession) {
       pipe.attach(session)
       let timer = DispatchSource.makeTimerSource(queue: queue)
       timer.schedule(deadline: .now() + 0.05, repeating: .milliseconds(50))
