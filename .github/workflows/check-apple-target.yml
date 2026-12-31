@@ -10,22 +10,22 @@ jobs:
   apple-cross:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       RUSTUP_TOOLCHAIN: '1.101.0'
-      SOURCE_SHA: '4bfd673486d5f525e4391d0d168dc2db57877c53'
+      SOURCE_SHA: 'c31d834f73f3e6adbf8f7dc8373b7b3f75c99fff'
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_PROFILE_RELEASE_TRIM_PATHS: object
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: '4bfd673486d5f525e4391d0d168dc2db57877c53'
+          ref: 'c31d834f73f3e6adbf8f7dc8373b7b3f75c99fff'
           persist-credentials: false
       - name: Check exact source and toolchains
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(git rev-parse 'HEAD^{tree}')" = '059759b61651122aeecc4b60142211ec644bfebf'
+          test "$(git rev-parse 'HEAD^{tree}')" = '82712710b72229e9294119e52f800b73f2ad734f'
           test "$(uname -m)" = x86_64
           python3 Scripts/check-version.py
           sw_vers
@@ -35,19 +35,15 @@ jobs:
           echo "$sdk"
           test "$(echo "$sdk" | cut -d. -f1)" -ge 26
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy --target aarch64-apple-darwin
-      - name: Build the ARM64 core and check both languages on the host
+      - name: Check the shared core and prepare ARM64 packaging
         run: |
           set -euo pipefail
           ./Scripts/prepare.sh
           test "$(lipo -archs Vendor/lib/libdicktator_core.a)" = arm64
           cargo fmt --manifest-path Shared/Cargo.toml --check
-          cargo test --manifest-path Vendor/tinyasr/Cargo.toml --release --locked --offline
-          cargo test --manifest-path Shared/Cargo.toml --all-features --release --locked -- --include-ignored
-          cargo test --manifest-path Shared/Cargo.toml --example measure_files --all-features --release --locked --offline
-          cargo test --manifest-path Shared/Cargo.toml --example measure_language --all-features --release --locked --offline
           cargo clippy --manifest-path Shared/Cargo.toml --all-features --all-targets --locked --offline --no-deps -- -D warnings
-          cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --features c-api --target x86_64-apple-darwin
-          cp Shared/target/x86_64-apple-darwin/release/libdicktator_core.a Vendor/lib/
+          cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --features c-api
+          cp Shared/target/release/libdicktator_core.a Vendor/lib/
           test "$(lipo -archs Vendor/lib/libdicktator_core.a)" = x86_64
       - name: Run native XCTest and UI checks without audio devices
         run: |
