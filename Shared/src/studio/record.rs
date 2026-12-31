@@ -300,6 +300,46 @@ mod tests {
     }
 
     #[test]
+    fn speech_uses_inverted_stereo_without_rewriting_recorded_audio() {
+        use crate::studio::export::create_folder;
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut source = Source::new(0, 16000, 2, Some(&dir)).unwrap();
+        let mut behind = false;
+        let input = (0..1607)
+            .map(|n| if n % 2 == 0 { 0.5 } else { -0.25 })
+            .collect::<Vec<_>>();
+        let stereo = input.iter().flat_map(|&v| [v, -v]).collect::<Vec<_>>();
+        for packet in stereo.chunks(234) {
+            source.write(packet, false, &tx, &mut behind).unwrap();
+        }
+        source.write(&[], true, &tx, &mut behind).unwrap();
+        assert!(!behind);
+        let pcm = rx
+            .try_iter()
+            .flat_map(|block| block.pcm)
+            .collect::<Vec<_>>();
+        assert_eq!(pcm, input);
+        let file = dir.join("track-01.wav");
+        let mut wav = hound::WavReader::open(&file).unwrap();
+        assert_eq!(wav.spec().channels, 2);
+        let recorded = wav
+            .samples::<i16>()
+            .map(|v| v.unwrap() as f32 / 32768.)
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, stereo);
+        drop(wav);
+        let mut imported = Vec::new();
+        audio::decode_file(&file, None, |samples, _, _| {
+            imported.extend_from_slice(samples);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(imported, input);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn device_times_preserve_small_gaps_and_limit_clock_drift() {
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
         // Simulate the file writer without speech so no inference or device

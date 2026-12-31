@@ -54,13 +54,15 @@ When both a microphone and app audio are selected, DickTator connects the apps f
 
 ## Record a bilingual conversation
 
-1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB.
+1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB. Allow about 2.07 GB for a stereo microphone and two stereo apps.
 2. Select a microphone and set **RU** for a Russian speaker. Choose **Микрофон выключен** to exclude the microphone entirely.
 3. Have the other app play sound, refresh the list and select its audio process. Choose **EN** for English. You can add a second app. Each source gets one track and one spoken language. Browser tabs can share an audio process.
 4. Enable **Перевод RU ⇄ EN** (Translate), click **Записать** (Record) and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Субтитры** (Captions) and **Поверх окон** (Always on top).
 5. Closing or minimizing the window leaves the controls in the Windows tray or Mac menu bar. Click **Стоп** (Stop) and let the recording finish before removing the drive.
 
 **Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **Весь звук Windows** captures the default output device and **Весь звук Mac** captures system audio. If a selected source disconnects, check the message and select a source again.
+
+When Windows or macOS provides a stereo microphone stream, Studio keeps both channels in one WAV. Recognition uses speech from either side, including a copy with reversed polarity on the right. Choose one language for the whole track.
 
 **Заглушить** (Mute) keeps the device connected and records silence in its timeline. To exclude an input entirely, disable it before starting. **Пауза** (Pause) removes that interval from all tracks.
 

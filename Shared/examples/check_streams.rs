@@ -1,5 +1,6 @@
 //! Real-time, three-source recording check. Reads only synthetic signed PCM,
-//! never the microphone or system audio. Run from the repository root:
+//! never the microphone or system audio. The third track has inverted
+//! polarity on the right to check the speech mix. Run from the repository root:
 //! cargo run --manifest-path Shared/Cargo.toml --release --example check_streams -- DIR 60
 //! DIR must contain ru.pcm and en.pcm in 16 kHz mono s16le. Use 3660 seconds
 //! to cross the hour boundary. Budget about 1.5 GB per hour.
@@ -56,6 +57,9 @@ fn main() {
                 break;
             }
             cycle[frame * channels..(frame + 1) * channels].fill(speech[at]);
+            if i == 2 {
+                cycle[frame * channels + 1] = -speech[at];
+            }
         }
         samples.push(cycle);
         tracks.push(Track {
