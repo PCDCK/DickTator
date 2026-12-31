@@ -21,7 +21,7 @@ use windows_sys::{
 
 #[derive(Copy, Clone)]
 enum Part {
-    Time,
+    Time(usize),
     Speaker(usize),
     Original,
     Draft,
@@ -132,7 +132,7 @@ impl Transcript {
                 track,
             });
         }
-        self.push(Part::Time, &format!("{time}\t"));
+        self.push(Part::Time(track), &format!("{time}\t"));
         if tracks.len() > 1 {
             self.push(Part::Speaker(track), &format!("{}\n", tracks[track].name));
         }
@@ -150,6 +150,14 @@ impl Transcript {
     }
 
     fn rtf(&self, colors: [u32; 6], interactive: bool) -> String {
+        fn track_color(track: usize) -> &'static str {
+            match track {
+                1 => r"\cf4 ",
+                2 => r"\cf5 ",
+                _ => r"\cf3 ",
+            }
+        }
+
         let mut out = String::from(r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Segoe UI;}}{\colortbl ;");
         for value in &colors[1..] {
             let [r, g, b, _] = value.to_le_bytes();
@@ -160,12 +168,19 @@ impl Transcript {
         for &(part, end) in &self.parts {
             let text = &self.plain[index..end];
             index = end;
-            out.push_str(match part {
-                Part::Time if interactive => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf3 ",
-                Part::Time => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf2 ",
-                Part::Speaker(1) => r"\f0\fs18\b\cf4 ",
-                Part::Speaker(2) => r"\f0\fs18\b\cf5 ",
-                Part::Speaker(_) => r"\f0\fs18\b\cf3 ",
+            let style = match part {
+                Part::Time(track) => {
+                    out.push_str(r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0");
+                    if interactive {
+                        track_color(track)
+                    } else {
+                        r"\cf2 "
+                    }
+                }
+                Part::Speaker(track) => {
+                    out.push_str(r"\f0\fs18\b");
+                    track_color(track)
+                }
                 Part::Original => r"\f0\fs22\b0\cf1 ",
                 Part::Draft => r"\f0\fs22\b0\cf2 ",
                 Part::Translation => r"\f0\fs22\b0\cf4 ",
@@ -174,7 +189,8 @@ impl Transcript {
                     out.push_str(r"\par ");
                     continue;
                 }
-            });
+            };
+            out.push_str(style);
             if matches!(part, Part::Text) {
                 for (i, line) in text.split('\n').enumerate() {
                     if i != 0 {
@@ -399,6 +415,19 @@ mod tests {
         assert_eq!(t.timestamp_at(offset + 7), Some(8900));
         t.clear();
         assert_eq!(t.timestamp_at(offset), None);
+    }
+
+    #[test]
+    fn time_links_match_tracks_and_text_only_times_stay_neutral() {
+        let mut t = Transcript::default();
+        for track in 0..3 {
+            t.line(&[], track, Some((1000, 2000)), "hello", "привет");
+        }
+        let links = t.rtf([0; 6], true);
+        for color in 3..=5 {
+            assert!(links.contains(&format!(r"\cf{color} 00:00:01")));
+        }
+        assert_eq!(t.rtf([0; 6], false).matches(r"\cf2 00:00:01").count(), 3);
     }
 
     #[test]

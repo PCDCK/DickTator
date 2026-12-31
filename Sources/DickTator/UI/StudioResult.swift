@@ -185,7 +185,7 @@ struct StudioResult: View {
         if let time, job.reviewable {
           Button(StudioSnapshot.timestamp(time)) {
             job.seek(time, play: true)
-          }.buttonStyle(.plain).foregroundStyle(current ? p.onAccent : p.accent)
+          }.buttonStyle(.plain).foregroundStyle(current ? p.onAccent : p.track(track))
             .background {
               if current {
                 RoundedRectangle(cornerRadius: 4).fill(p.track(track)).padding(-3)

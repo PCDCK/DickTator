@@ -208,7 +208,14 @@ pub fn timestamp_colors(track: usize, current: bool) -> (u32, u32) {
         };
         (p.on_accent, fill)
     } else {
-        (if p.contrast { p.ink } else { p.accent }, p.field)
+        (
+            if p.contrast {
+                p.ink
+            } else {
+                timeline::color(track)
+            },
+            p.field,
+        )
     }
 }
 

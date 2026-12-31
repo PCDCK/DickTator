@@ -245,6 +245,11 @@ import Foundation
   static func run() throws {
     let command = CommandLine.arguments.dropFirst().first
     if command == "--play-test-tone" { return try ProcessAudioCheck.playTone() }
+    let checks = ["--offline-isolation", "--check-process-audio", "--check-process-audio-with-mic"]
+    guard CommandLine.arguments.count <= 2,
+          command.map({ !$0.hasPrefix("-") || checks.contains($0) }) ?? true else {
+      throw StudioError("Укажи каталог ресурсов или один из режимов " + checks.joined(separator: ", "))
+    }
     ProcessAudioCheck.checkAnalysis()
     checkTapBuffers()
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

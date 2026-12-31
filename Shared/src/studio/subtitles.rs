@@ -225,15 +225,25 @@ pub(super) fn run(path: &Path, translator: Option<&Translator>, control: &Contro
     let cues = parse(&decode(&data, vtt)?, vtt, check)?;
     let count = cues.len();
     control.lock().view.loading = false;
-    for (i, mut cue) in cues.into_iter().enumerate() {
+    let mut pending = cues.into_iter();
+    let mut context = std::vec::IntoIter::default();
+    while let Some(mut cue) = pending.next() {
         check()?;
         if let Some(engine) = translator {
-            cue.translated = document::translate_phrase(&cue.original, engine, check)?;
+            if context.len() == 0 {
+                context =
+                    document::sentence(std::iter::once(&cue).chain(pending.as_slice()), engine)
+                        .unwrap_or_default();
+            }
+            cue.translated = match context.next() {
+                Some(line) => line,
+                None => document::translate_phrase(&cue.original, engine, check)?,
+            };
         }
         check()?;
         let mut state = control.lock();
         state.view.duration_ms = state.view.duration_ms.max(cue.end);
-        state.view.progress = Some(((i + 1) * 100 / count) as u8);
+        state.view.progress = Some(((count - pending.len()) * 100 / count) as u8);
         state.commit(cue);
     }
     Ok(())
@@ -364,6 +374,59 @@ mod tests {
             assert_eq!(other.cues(), session.cues());
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), SRT);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned translation files"]
+    fn subtitle_import_and_gap_translation_share_a_sentence_without_changing_its_timing() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("DICKTATOR_TEST_TRANSLATIONS")
+                .unwrap_or_else(|| "../Vendor/Models".into()),
+        );
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let file = dir.join("sentence.srt");
+        let parts = [
+            "I will not send the recording",
+            "until you give me permission.",
+        ];
+        let input = format!(
+            "1\n00:00:00,012 --> 00:00:02,543\n{}\n\n2\n00:00:02,600 --> 00:00:06,010\n{}\n",
+            parts[0], parts[1]
+        );
+        fs::write(&file, &input).unwrap();
+        let expected = Translator::load(&root, "en")
+            .unwrap()
+            .translate(&parts.join(" "));
+        let import = open(&file, true).cues();
+        assert_eq!(import.len(), 2);
+        assert_eq!((import[0].start, import[0].end), (12, 2543));
+        assert_eq!((import[1].start, import[1].end), (2600, 6010));
+        assert_eq!(
+            format!("{} {}", import[0].translated, import[1].translated),
+            expected
+        );
+        let original = open(&file, false);
+        let mut job = original.suggest(root, &[]).unwrap();
+        let limit = Instant::now() + Duration::from_secs(30);
+        let completed = loop {
+            let state = job.poll();
+            if state.done {
+                break state;
+            }
+            assert!(Instant::now() < limit);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(completed.error, "");
+        assert_eq!(completed.completed, 2);
+        assert_eq!(completed.suggestions.len(), 2);
+        for (i, suggested) in completed.suggestions.iter().enumerate() {
+            assert_eq!(suggested.index, i);
+            assert_eq!(suggested.translated, import[i].translated);
+            assert_eq!(import[i].original, parts[i]);
+        }
+        assert!(original.cues().iter().all(|c| c.translated.is_empty()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), input);
         fs::remove_dir_all(dir).unwrap();
     }
 

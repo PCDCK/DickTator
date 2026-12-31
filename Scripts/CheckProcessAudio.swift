@@ -166,6 +166,8 @@ enum ProcessAudioCheck {
   }
 
   static func measure(_ root: URL, microphone: Bool) throws {
+    print(ProcessInfo.processInfo.operatingSystemVersionString)
+    fflush(stdout)
     guard OutputProcess.supported else { throw StudioError("Нужна macOS 14.2 или новее.") }
     if microphone {
       guard !Microphone.available().isEmpty else { throw StudioError("Микрофон не подключён.") }
@@ -179,7 +181,6 @@ enum ProcessAudioCheck {
       print("Use wired headphones. Keep quiet until the test asks you to speak.")
       fflush(stdout)
     }
-    print(ProcessInfo.processInfo.operatingSystemVersionString)
     var children: [Process] = []
     defer {
       for child in children where child.isRunning { child.terminate(); child.waitUntilExit() }

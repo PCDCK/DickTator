@@ -104,7 +104,7 @@ impl<'a> Phrases<'a> {
     }
 }
 
-fn sentence_end(value: &str) -> bool {
+pub(super) fn sentence_end(value: &str) -> bool {
     value
         .trim_end_matches(['"', '»', '”', ')', ']'])
         .ends_with(['.', '?', '!', '…'])

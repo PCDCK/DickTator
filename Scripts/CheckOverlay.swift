@@ -624,14 +624,20 @@ private final class PendingAudioInput: StudioInput {
     job.snapshot.folder = "/tmp/studio-test"
     job.history = job.snapshot.recent
     // Stand-in levels for the two independent inputs in this layout fixture.
-    job.waveform = [0, 1].map { track in
-      (0..<2048).map { i in
-        let t = Double(i) / 2048
-        let phase = sin(t * 28.2 + Double(track) * 3.14)
-        let amplitude = abs(cos(t * 203.3) * sin(t * 1001.2))
-        return UInt8(max(0, phase + 0.12) * (54 + amplitude * 169))
+    func sampleWaveform() -> [[UInt8]] {
+      job.tracks.indices.map { track in
+        let segments = job.history.filter { $0.track == track }
+        return (0..<2048).map { i in
+          let t = Double(i) / 2048 * Double(job.snapshot.durationMs)
+          guard segments.contains(where: { t >= Double($0.start) && t < Double($0.end) })
+            else { return 0 }
+          let level = 0.55 + 0.22 * sin(t * 0.0031) + 0.22 * cos(t * 0.0013)
+          let amplitude = level * abs(sin(t * 0.0053) * cos(t * 0.029))
+          return UInt8(12 + amplitude * 231)
+        }
       }
     }
+    job.waveform = sampleWaveform()
     try render(view, theme + "-studio-review", small.width, small.height)
     job.seek(2310)
     job.isolate(1)
@@ -656,12 +662,16 @@ private final class PendingAudioInput: StudioInput {
             translated: "Let's record the introduction first."),
       .init(track: 1, start: 30_000, end: 35_400, original: "I'll send you the script.",
             translated: "Я пришлю тебе сценарий."),
-    ] + job.snapshot.recent
+    ]
     job.snapshot.count = job.history.count
+    job.snapshot.durationMs = 37_000
+    job.waveform = sampleWaveform()
     job.seek(23_760)
     precondition(job.history.filter(job.atPlayhead) == [job.history[2]])
     try render(view, theme + "-studio-timeline", ideal.width, ideal.height)
+    job.snapshot.durationMs = 83100
     job.history = job.snapshot.recent
+    job.waveform = sampleWaveform()
     job.snapshot.count = job.history.count
     job.edit(at: 1)
     job.update(\.translated, value: "Начнём после перерыва.")
