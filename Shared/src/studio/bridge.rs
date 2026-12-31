@@ -148,6 +148,33 @@ unsafe extern "C" fn studio_cue_indices(
     serde_json::to_vec(&s.cue_indices(query)).map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_nearest_row(
+    handle: *const Studio,
+    at: u64,
+    track: i32,
+    rows: *const usize,
+    count: usize,
+) -> isize {
+    let Some(s) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    if track < -1 || count > isize::MAX as usize / size_of::<usize>() {
+        return -1;
+    }
+    let matches = if rows.is_null() {
+        if count != 0 {
+            return -1;
+        }
+        None
+    } else {
+        // SAFETY: Swift borrows this contiguous index buffer only for the call.
+        Some(unsafe { slice::from_raw_parts(rows, count) })
+    };
+    s.nearest_row(at, usize::try_from(track).ok(), matches)
+        .map_or(-1, |row| row as isize)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_text(handle: *const Studio, translated: bool) -> *mut c_char {
     unsafe { handle.as_ref() }.map_or(ptr::null_mut(), |s| owned(s.text(translated)))
 }

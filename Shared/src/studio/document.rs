@@ -6,6 +6,8 @@ use crate::translation::Translator;
 const LIMIT: usize = 768;
 
 fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
+    let mut literals = crate::translation::literal_ranges(input).peekable();
+    let mut offset = 0;
     std::iter::from_fn(move || {
         if input.is_empty() {
             return None;
@@ -37,7 +39,25 @@ fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
                 .next_back()
                 .unwrap_or(end)
         };
-        let (part, rest) = input.split_at(length);
+        // A URL or inline code may straddle the chunk boundary. Emit a
+        // single long literal verbatim, never split it into model input.
+        let mut cut = offset + length;
+        while let Some(span) = literals.peek() {
+            if span.start >= cut {
+                break;
+            }
+            if span.end > cut {
+                cut = if span.start > offset {
+                    span.start
+                } else {
+                    span.end
+                };
+                break;
+            }
+            literals.next();
+        }
+        let (part, rest) = input.split_at(cut - offset);
+        offset = cut;
         input = rest;
         Some(part)
     })
@@ -50,7 +70,7 @@ fn translate(piece: &str, translator: &Translator) -> String {
     }
     let start = piece.len() - piece.trim_start().len();
     let mut out = piece[..start].to_owned();
-    out.push_str(&translator.translate(content));
+    out.push_str(&translator.translate_document(content));
     out.push_str(&piece[start + content.len()..]);
     out
 }
@@ -66,6 +86,57 @@ pub(super) fn translate_phrase(
         output.push_str(&translate(piece, translator));
     }
     super::revision::line(&output)
+}
+
+// Subtitle files often wrap a single sentence across two or three cues.
+// Only borrow context across a short, unambiguous continuation. Preserve
+// overlapping speakers, voice labels, technical values and manual edits.
+fn continuation(previous: &Cue, next: &Cue) -> bool {
+    let plain = |s: &str| {
+        s.len() <= 320
+            && !s.contains(['·', ':', '\n', '♪'])
+            && !s.starts_with(['-', '–', '—', '[', '('])
+            && crate::translation::literal_ranges(s).next().is_none()
+    };
+    previous.track == next.track
+        && next
+            .start
+            .checked_sub(previous.end)
+            .is_some_and(|gap| gap <= 500)
+        && previous.translated.is_empty()
+        && next.translated.is_empty()
+        && next.original.chars().next().is_some_and(char::is_lowercase)
+        && previous
+            .original
+            .ends_with(|c: char| c.is_alphanumeric() || c == ',')
+        && plain(&previous.original)
+        && plain(&next.original)
+}
+
+pub(super) fn sentence<'a>(
+    mut cues: impl Iterator<Item = &'a Cue>,
+    translator: &Translator,
+) -> Option<std::vec::IntoIter<String>> {
+    let first = cues.next()?;
+    let mut previous = first;
+    let mut parts = vec![first.original.as_str()];
+    for cue in cues.take(5) {
+        if !continuation(previous, cue) {
+            break;
+        }
+        parts.push(&cue.original);
+        previous = cue;
+    }
+    if parts.len() < 2 || !super::speech::sentence_end(&previous.original) {
+        return None;
+    }
+    let translated = translator.sentence(&parts)?;
+    let lines = translated
+        .iter()
+        .map(|s| super::revision::line(s))
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
+    (lines.len() == parts.len() && lines.iter().all(|s| !s.is_empty())).then(|| lines.into_iter())
 }
 
 pub(super) fn run(input: &str, translator: &Translator, control: &Control) -> Result<()> {
@@ -106,6 +177,55 @@ pub(super) fn text(cues: &[Cue], translated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_context_stops_at_speakers_gaps_and_literal_text() {
+        let first = Cue {
+            original: "We agreed".into(),
+            start: 0,
+            end: 1000,
+            ..Cue::default()
+        };
+        let mut next = Cue {
+            original: "to meet on Monday.".into(),
+            start: 1001,
+            end: 2000,
+            ..Cue::default()
+        };
+        assert!(continuation(&first, &next));
+        next.track = 1;
+        assert!(!continuation(&first, &next));
+        next.track = 0;
+        next.start = 999;
+        assert!(!continuation(&first, &next));
+        next.start = 1501;
+        assert!(!continuation(&first, &next));
+        next.start = 1020;
+        next.translated = "Ручная правка".into();
+        assert!(!continuation(&first, &next));
+        next.translated.clear();
+        for text in [
+            "Good morning!",
+            "alex · yes.",
+            "bob: sure",
+            "— нет.",
+            "open https://example.org",
+        ] {
+            next.original = text.into();
+            assert!(!continuation(&first, &next));
+        }
+    }
+
+    #[test]
+    fn long_literal_is_not_split_or_sent_to_the_model() {
+        let link = format!("https://example.org/{}", "любой".repeat(512));
+        let text = format!("До {link} после.");
+        assert_eq!(pieces(&text).collect::<Vec<_>>(), ["До ", &link, " после."]);
+        let code = format!("{}{}", "a".repeat(LIMIT - 6), " \x60app --example\x60 end");
+        let blocks = pieces(&code).collect::<Vec<_>>();
+        assert_eq!(blocks.concat(), code);
+        assert!(blocks.iter().any(|s| s.contains("\x60app --example\x60")));
+    }
 
     #[test]
     fn preserves_paragraphs_and_limits_single_long_lines() {

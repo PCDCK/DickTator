@@ -137,6 +137,7 @@ impl Colors {
             | PLAY..=RESET_QUERY
             | BACK_FIVE..=FORWARD_FIVE
             | FIND
+            | LOCATE
             | HEADER..=RESULT
             | EMPTY
             | TYPED
@@ -208,7 +209,14 @@ pub fn timestamp_colors(track: usize, current: bool) -> (u32, u32) {
         };
         (p.on_accent, fill)
     } else {
-        (if p.contrast { p.ink } else { p.accent }, p.field)
+        (
+            if p.contrast {
+                p.ink
+            } else {
+                timeline::color(track)
+            },
+            p.field,
+        )
     }
 }
 
@@ -244,8 +252,8 @@ pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
             dc,
             match id {
                 103 | 104 | TRANS_LABEL => p.mint,
-                114 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO | MATCHES | FIND | ORIGINAL_LABEL
-                | EDIT_INFO => p.dim,
+                114 | 119 | 120 | SUBTITLE | EMPTY | PROGRESS | MIX_INFO | MATCHES | FIND
+                | ORIGINAL_LABEL | EDIT_INFO => p.dim,
                 EDIT_COUNT => p.accent,
                 ACTIVITY | CLOCK => WHITE,
                 MESSAGE if SIGNAL.get().confirmed => p.mint,
@@ -519,6 +527,26 @@ pub fn background(hwnd: HWND) {
     }
 }
 
+// Composite the original transparent icon on the actual rail. SS_ICON
+// otherwise draws an opaque system-colored tile on some Windows themes.
+pub fn logo(draw: &DRAWITEMSTRUCT, icon: HICON) {
+    let area = draw.rcItem;
+    Canvas(draw.hDC).fill(area, colors().rail);
+    unsafe {
+        DrawIconEx(
+            draw.hDC,
+            area.left,
+            area.top,
+            icon,
+            area.right - area.left,
+            area.bottom - area.top,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+    }
+}
+
 pub fn meter(draw: &DRAWITEMSTRUCT) {
     let canvas = Canvas(draw.hDC);
     let g = layout::get();
@@ -593,7 +621,7 @@ fn button(id: i32) -> bool {
     matches!(id,
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
-        | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
+        | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY | LOCATE
         | BACK_FIVE..=LAST_WAVE
         | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV | WAV_FOLDER
     )
@@ -1033,6 +1061,9 @@ impl Fonts {
                     113 | SOURCES | HEADER | CHOOSE => 2,
                     103
                     | 114
+                    | 119
+                    | 120
+                    | LOCATE
                     | SUBTITLE
                     | ACTIVITY
                     | REFRESH

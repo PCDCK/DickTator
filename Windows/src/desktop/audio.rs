@@ -95,7 +95,28 @@ pub struct Capture {
     _com: Com,
 }
 
+// Ask a two-channel endpoint for both channels. Letting the OS make mono
+// here can suppress an inverted copy of the voice before the speech mixer.
+// Keep the previous mono request for other layouts or an unknown format.
+fn microphone_channels(client: &IAudioClient) -> usize {
+    unsafe {
+        let Ok(format) = client.GetMixFormat() else {
+            return 1;
+        };
+        if format.is_null() {
+            return 1;
+        }
+        let channels = (*format).nChannels;
+        CoTaskMemFree(Some(format.cast()));
+        if channels == 2 { 2 } else { 1 }
+    }
+}
+
 impl Capture {
+    pub fn is_microphone(&self) -> bool {
+        !self.loopback
+    }
+
     pub fn open(id: &str) -> Result<Self> {
         let mut input = Self::prepare(&Source::Mic(id.into()), true)?;
         input.start()?;
@@ -126,7 +147,11 @@ impl Capture {
                     client
                 }
             };
-            let channels = if loopback { 2 } else { 1 };
+            let channels = if loopback {
+                2
+            } else {
+                microphone_channels(&client)
+            };
             let rate = if dictation {
                 dicktator_core::SAMPLE_RATE
             } else {

@@ -104,7 +104,7 @@ impl<'a> Phrases<'a> {
     }
 }
 
-fn sentence_end(value: &str) -> bool {
+pub(super) fn sentence_end(value: &str) -> bool {
     value
         .trim_end_matches(['"', '»', '”', ')', ']'])
         .ends_with(['.', '?', '!', '…'])
@@ -328,6 +328,17 @@ fn infer(
     Ok(())
 }
 
+const FILE_WINDOW: usize = SAMPLE_RATE as usize * 8;
+
+fn file_decoder<'a>(models: &'a Models, language: &str) -> Result<(Transcription<'a>, u64)> {
+    let mut decoder = Transcription::new(models, language, DEFAULT_BEAM).map_err(|_| INFERENCE)?;
+    // On the FLEURS development split a shorter pre-roll reduced Russian
+    // word errors. Keep the full 200 ms for English and all live streams.
+    let lead_ms = if language == "ru" { 80 } else { PRIME_MS };
+    decoder.push(&PRIMING[..lead_ms as usize * SAMPLE_RATE as usize / 1000]);
+    Ok((decoder, lead_ms))
+}
+
 // A finished recording has no use for repeated live previews. Drain decoded
 // pieces as PCM arrives so the recognizer can discard its older audio window.
 fn transcribe(
@@ -337,15 +348,9 @@ fn transcribe(
     translator: Option<&Translator>,
 ) -> Result<()> {
     let path = config.input.as_deref().ok_or("Выбери аудиофайл")?;
-    let language = &config.tracks[0].language;
-    let mut decoder = Transcription::new(models, language, DEFAULT_BEAM).map_err(|_| INFERENCE)?;
-    // On the FLEURS development split a shorter pre-roll reduced Russian
-    // word errors. Keep the full 200 ms for English and all live streams.
+    let (mut decoder, lead_ms) = file_decoder(models, &config.tracks[0].language)?;
     let mut phrases = Phrases::new(0, translator);
-    if language == "ru" {
-        phrases.lead_ms = 80;
-    }
-    decoder.push(&PRIMING[..phrases.lead_ms as usize * SAMPLE_RATE as usize / 1000]);
+    phrases.lead_ms = lead_ms;
     let mut count = 0_u64;
     control.lock().view.loading = false;
     let mut drain = |decoder: &mut Transcription<'_>, count: u64| {
@@ -363,8 +368,7 @@ fn transcribe(
     // A pull during a short VAD lead-in can discard the unvoiced onset.
     // Give it context and use exactly the same boundaries for WAV, Opus,
     // AAC etc. Only the recognizer holds the PCM, never a second buffer.
-    const WINDOW: usize = SAMPLE_RATE as usize * 8;
-    let mut remaining = WINDOW;
+    let mut remaining = FILE_WINDOW;
     let (index, envelope) =
         audio::decode_file(path, config.audio_track, |mut pcm, frames, total| {
             if control.stopped() {
@@ -378,7 +382,7 @@ fn transcribe(
                 remaining -= chunk.len();
                 if remaining == 0 {
                     drain(&mut decoder, count)?;
-                    remaining = WINDOW;
+                    remaining = FILE_WINDOW;
                 }
             }
             let mut state = control.lock();
@@ -400,6 +404,38 @@ fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the verified speech models"]
+    fn silence_noise_and_tones_do_not_create_subtitles() {
+        let models = super::super::SpeechModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let rate = SAMPLE_RATE as usize;
+        let mut seed = 7_u32;
+        let samples = (0..rate * 10)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match i / rate {
+                    2..=4 => ((seed >> 8) as f32 / 16_777_216. - 0.5) * 0.04,
+                    6..=8 => (std::f32::consts::TAU * 520. * t).sin() * 0.012,
+                    _ => 0.,
+                }
+            })
+            .collect::<Vec<_>>();
+        for language in ["ru", "en"] {
+            let (mut file, _) = file_decoder(&models, language).unwrap();
+            for chunk in samples.chunks(FILE_WINDOW) {
+                file.push(chunk);
+                if chunk.len() == FILE_WINDOW {
+                    assert!(file.next().is_none());
+                }
+            }
+            file.finish();
+            assert!(file.next().is_none());
+        }
+    }
 
     #[test]
     fn captions_prefer_pauses_and_do_not_leave_orphan_words() {

@@ -14,6 +14,14 @@ bool dictation_push(dictation_session *session, const float *pcm, size_t count, 
 const char *dictation_finish(dictation_session *session);
 void dictation_free(dictation_session *session);
 
+// Two planar 16 kHz inputs of up to 4096 frames. Send count = 0 to flush.
+// The returned mono samples are borrowed until the next push or free.
+typedef struct dictation_stereo dictation_stereo;
+dictation_stereo *dictation_stereo_new(void);
+const float *dictation_stereo_push(dictation_stereo *, const float *left, const float *right,
+                                   size_t count, size_t *written);
+void dictation_stereo_free(dictation_stereo *);
+
 // The Swift object owns the studio handle through its last capture callback.
 // Every returned string (including an error) must be freed with studio_string_free.
 typedef struct studio_handle studio_handle;
@@ -25,6 +33,10 @@ char *studio_snapshot(const studio_handle *);
 char *studio_waveform(const studio_handle *);
 char *studio_cues(const studio_handle *, const char *query);
 char *studio_cue_indices(const studio_handle *, const char *query);
+// Return the closest visible row, or -1. Track -1 selects the whole mix.
+// Pass NULL and 0 for no filter, otherwise borrow count original cue indices.
+intptr_t studio_nearest_row(const studio_handle *, uint64_t at_ms, int32_t track,
+                            const size_t *rows, size_t count);
 char *studio_audio_tracks(const char *path, char **error);
 // 1 = Russian, 2 = English, 0 = ambiguous or no letters.
 uint8_t studio_text_language(const char *text);

@@ -136,6 +136,11 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 1
             }
             WM_ERASEBKGND => 1,
+            WM_DRAWITEM if w == 101 && l != 0 => {
+                let draw = &*(l as *const DRAWITEMSTRUCT);
+                paint::logo(draw, icon(draw.rcItem.right - draw.rcItem.left));
+                1
+            }
             WM_DRAWITEM
                 if l != 0 && (w == WAVE as usize || (METER..=LAST_METER).contains(&(w as i32))) =>
             {
@@ -296,6 +301,16 @@ fn tray_badge(base: HICON, paused: bool) -> HICON {
     }
 }
 
+// Save character positions, never a second copy of the user's text.
+// Rich Edit also resets the scroll offset when a new color table is loaded.
+pub struct TranscriptView {
+    start: u32,
+    end: u32,
+    first: isize,
+    scroll: Option<POINT>,
+    dpi: u32,
+}
+
 pub struct Ui {
     pub main: HWND,
     pub overlay: HWND,
@@ -362,6 +377,8 @@ impl Ui {
                 (116, "Доступ к микрофону"),
                 (117, "Выйти"),
                 (118, "Очистить"),
+                (119, "Диктовка и субтитры держат звук в памяти."),
+                (120, "«Запись» сохраняет WAV и текст в выбранную папку."),
                 (1, "Свернуть в трей"),
                 (205, "Скопировать"),
                 (206, "Закрыть"),
@@ -372,6 +389,7 @@ impl Ui {
                 (DICTATION, "Диктовка"),
                 (TITLE, "Запись"),
                 (FIND, "Поиск"),
+                (LOCATE, "К фразе"),
                 (RESET_QUERY, "Сбросить"),
                 (
                     SUBTITLE,
@@ -445,7 +463,6 @@ impl Ui {
 
     pub fn style(&mut self) {
         unsafe {
-            let dpi = layout::dpi(self.main);
             let fonts = paint::Fonts::apply(self.main);
             fonts.popup(self.overlay, self.caption);
             self.fonts = Some(fonts);
@@ -453,13 +470,7 @@ impl Ui {
                 transcript::style(self.main);
             }
             layout::apply(self.main, layout::get().screen, true);
-            SendDlgItemMessageW(
-                self.main,
-                101,
-                STM_SETICON,
-                icon(scale(40, dpi)) as usize,
-                0,
-            );
+            InvalidateRect(GetDlgItem(self.main, 101), null_mut(), 0);
             SendMessageW(self.main, WM_SETICON, ICON_BIG as usize, icon(32) as isize);
             SendMessageW(
                 self.main,
@@ -649,10 +660,18 @@ impl Ui {
         }
     }
 
-    pub fn selected_phrase(&self, transcript: &Transcript) -> usize {
-        if !self.rich {
-            return 0;
+    pub fn reveal(&self, transcript: &Transcript, row: usize) {
+        if let Some((start, end)) = transcript.range(row, self.rich) {
+            unsafe {
+                let edit = GetDlgItem(self.main, RESULT);
+                SetFocus(edit);
+                SendMessageW(edit, EM_SETSEL, start as usize, end as isize);
+                SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+            }
         }
+    }
+
+    pub fn selected_phrase(&self, transcript: &Transcript) -> usize {
         let mut position = 0u32;
         unsafe {
             SendDlgItemMessageW(
@@ -663,7 +682,64 @@ impl Ui {
                 0,
             );
         }
-        transcript.phrase_at(position)
+        transcript.phrase_at(position, self.rich)
+    }
+
+    pub fn transcript_view(&self) -> TranscriptView {
+        unsafe {
+            let edit = GetDlgItem(self.main, RESULT);
+            let (mut start, mut end) = (0u32, 0u32);
+            SendMessageW(
+                edit,
+                EM_GETSEL,
+                (&raw mut start) as usize,
+                (&raw mut end) as isize,
+            );
+            let line = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+            let first = SendMessageW(edit, EM_LINEINDEX, line as usize, 0);
+            let mut point = POINT::default();
+            let scroll = if self.rich {
+                use windows::Win32::UI::Controls::RichEdit::EM_GETSCROLLPOS;
+                (SendMessageW(edit, EM_GETSCROLLPOS, 0, (&raw mut point) as isize) != 0)
+                    .then_some(point)
+            } else {
+                None
+            };
+            TranscriptView {
+                start,
+                end,
+                first,
+                scroll,
+                dpi: GetDpiForWindow(edit),
+            }
+        }
+    }
+
+    pub fn restore_transcript_view(&self, view: TranscriptView) {
+        unsafe {
+            let edit = GetDlgItem(self.main, RESULT);
+            SendMessageW(edit, EM_SETSEL, view.start as usize, view.end as isize);
+            // Restore partial lines exactly on a theme change. When moving
+            // between displays, re-anchor by character after the text reflows.
+            if let Some(point) = view.scroll
+                && view.dpi == GetDpiForWindow(edit)
+            {
+                use windows::Win32::UI::Controls::RichEdit::EM_SETSCROLLPOS;
+                SendMessageW(edit, EM_SETSCROLLPOS, 0, (&raw const point) as isize);
+            }
+            if view.first >= 0 {
+                let target = if self.rich {
+                    use windows::Win32::UI::Controls::RichEdit::EM_EXLINEFROMCHAR;
+                    SendMessageW(edit, EM_EXLINEFROMCHAR, 0, view.first)
+                } else {
+                    SendMessageW(edit, EM_LINEFROMCHAR, view.first as usize, 0)
+                };
+                let now = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                if target >= 0 && target != now {
+                    SendMessageW(edit, EM_LINESCROLL, 0, target - now);
+                }
+            }
+        }
     }
 
     pub fn highlight(&self, previous: &[transcript::Marker], active: &[transcript::Marker]) {
@@ -675,23 +751,15 @@ impl Ui {
     pub fn result(&self, text: &Transcript, tail: bool, interactive: bool) {
         unsafe {
             let edit = GetDlgItem(self.main, RESULT);
-            let mut start = 0u32;
-            let mut end = 0u32;
-            SendMessageW(
-                edit,
-                EM_GETSEL,
-                (&raw mut start) as usize,
-                (&raw mut end) as isize,
-            );
-            let scroll = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-            let selecting = GetFocus() == edit && start != end;
+            let selection = (GetFocus() == edit)
+                .then(|| self.transcript_view())
+                .filter(|view| view.start != view.end);
             SendMessageW(edit, WM_SETREDRAW, 0, 0);
             if !self.rich || !text.stream(edit, interactive) {
                 self.title(RESULT, &text.plain.replace('\n', "\r\n"));
             }
-            if selecting {
-                SendMessageW(edit, EM_SETSEL, start as usize, end as isize);
-                SendMessageW(edit, EM_LINESCROLL, 0, scroll);
+            if let Some(view) = selection {
+                self.restore_transcript_view(view);
             } else if tail {
                 let len = GetWindowTextLengthW(edit);
                 SendMessageW(edit, EM_SETSEL, len as usize, len as isize);

@@ -23,7 +23,9 @@ Translations и Licenses. Интернет, установщик и права �
    часа разбиваются на части. При переводе двуязычного разговора ru.* и
    en.* содержат все реплики на одном языке. Проверь свободное место.
    Час с монофоническим микрофоном и двумя стереоприложениями при 48 кГц
-   занимает около 1,73 ГБ. Для переноса копируй папку целиком.
+   занимает около 1,73 ГБ. Со стереомикрофоном потребуется около 2,07 ГБ.
+   Для стереовхода оба канала сохраняются в одном WAV. Распознавание
+   учитывает речь слева и справа. Для переноса копируй папку целиком.
 5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
    титров. Сохрани нужный текст перед новой сессией или выходом.
 
@@ -39,11 +41,14 @@ Translations и Licenses. Интернет, установщик и права �
   реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
   дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
   Нажми на имя дорожки для прослушивания только её, ещё раз для возврата
-  к общему миксу. Кнопка «В WAV»
-  сохранит весь выбранный звук в новой папке, стерео 48 кГц.
+  к общему миксу. Кнопка «В WAV» сохранит весь выбранный звук в новой
+  папке, стерео 48 кГц.
   Для перехода между страницами по 200 реплик выбери диапазон над текстом
   или нажми Ctrl+Page Up / Page Down. Поиск, кнопки копирования и экспорт
   охватывают весь текст.
+• «К фразе» или Ctrl+J в развёрнутой расшифровке покажет ближайшую реплику
+  с учётом поиска и дорожки. Позиция звука сохранится. Нажми Ctrl+E,
+  чтобы отредактировать найденную фразу.
 • «Правка» открывает редактор. Ctrl+[ и Ctrl+] переключают реплики.
   «Перевести пустые поля» сохраняет введённые переводы. Чтобы перевести
   фразу заново, очисти её перевод. Ctrl+S сохраняет копию без изменения
@@ -58,6 +63,8 @@ Translations и Licenses. Интернет, установщик и права �
 • В «Файлах» можно открыть или перевести готовые субтитры SRT и WebVTT
   в UTF-8 и SRT в UTF-16 с BOM. До 8 МиБ и 50 000 реплик. Точность до
   миллисекунды. Оформление и расположение строк в копию не переносятся.
+  При переводе частей одного предложения учитывается продолжение в соседних
+  репликах той же дорожки. Время строк и ручные переводы сохраняются.
 • Во вкладке «Перевод» введи текст и нажми «Перевести». «Авто» выбирает
   направление по кириллице и латинице. Проверь короткие и смешанные тексты.
   Кнопка направления до перевода отключает «Авто» и меняет язык вручную,
@@ -102,7 +109,9 @@ This unsigned preview runs locally without an installer or administrator rights.
   and TXT, SRT and WebVTT files if speech was detected. For translated
   two-language sessions, ru.* and en.* also present the full conversation
   in each language. At 48 kHz, one hour with a mono microphone and two stereo
-  apps needs about 1.73 GB. Copy the entire session folder to move a project.
+  apps needs about 1.73 GB, or 2.07 GB with a stereo microphone.
+  Stereo microphone channels share one WAV. Speech on either side is used
+  for recognition. Copy the entire session folder to move a project.
 • Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
   floating caption panel. Save text before starting over or quitting.
 • Файлы (Files). Drop or select a media file, choose an audio stream if
@@ -111,6 +120,8 @@ This unsigned preview runs locally without an installer or administrator rights.
   CAF support depends on the codec. Open UTF-8 SRT or WebVTT files, or
   UTF-16 SRT files with a BOM. The limits are 8 MiB and 50,000 cues.
   Copies preserve millisecond timing and discard styles and layout.
+  Translation can use the rest of a sentence across consecutive cues on
+  the same track. Timestamps and manual translations stay intact.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
@@ -123,6 +134,9 @@ This unsigned preview runs locally without an installer or administrator rights.
   track or mix to 48 kHz stereo.
   Pick a range or use Ctrl+Page Up / Page Down for pages of 200 cues.
   Search, copy buttons and export include every page.
+• In the expanded transcript, click К фразе or press Ctrl+J to show the
+  closest cue for the current search and track without moving playback.
+  Press Ctrl+E to edit it.
 • Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.
   Перевести пустые поля translates only empty fields. Clear a translation
   to repeat it. Ctrl+S saves a copy with the same timing. A new project next

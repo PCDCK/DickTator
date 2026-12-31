@@ -47,14 +47,14 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 
 1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
 2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
-3. A normal launch opens the compact dictation window. Click **Открыть студию** (Open Studio) there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
+3. A normal launch opens the [compact dictation window](Design/Interface.png). Click **Открыть студию** (Open Studio) there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
 4. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
 When both a microphone and app audio are selected, DickTator connects the apps first. While macOS waits for approval, DickTator keeps the microphone off and creates no recording folder. Choose **Отмена** (Cancel) to stop setup. Approving the system prompt later will not start a recording. Press **Записать** (Record) again to start.
 
 ## Record a bilingual conversation
 
-1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB.
+1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB. Allow about 2.07 GB for a stereo microphone and two stereo apps.
 2. Select a microphone and set **RU** for a Russian speaker. Choose **Микрофон выключен** to exclude the microphone entirely.
 3. Have the other app play sound, refresh the list and select its audio process. Choose **EN** for English. You can add a second app. Each source gets one track and one spoken language. Browser tabs can share an audio process.
 4. Enable **Перевод RU ⇄ EN** (Translate), click **Записать** (Record) and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Субтитры** (Captions) and **Поверх окон** (Always on top).
@@ -62,17 +62,22 @@ When both a microphone and app audio are selected, DickTator connects the apps f
 
 **Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **Весь звук Windows** captures the default output device and **Весь звук Mac** captures system audio. If a selected source disconnects, check the message and select a source again.
 
+When Windows or macOS provides a stereo microphone stream, Studio keeps both channels in one WAV. Recognition uses speech from either side, including a copy with reversed polarity on the right. Choose one language for the whole track.
+
 **Заглушить** (Mute) keeps the device connected and records silence in its timeline. To exclude an input entirely, disable it before starting. **Пауза** (Pause) removes that interval from all tracks.
 
 ## Review and correct a recording
 
 ![Two audio tracks and a translated transcript in the Windows player](Design/Studio-Windows.png)
 
+[Reviewing a recording in macOS dark mode](Design/Timeline-macOS.png)
+
 Open `session.dicktator` under **Файлы** (Files) or drop it into the window. Copy the entire session folder when moving between computers. Text and search work without audio. Keep all WAV parts beside the project for playback.
 
 In Finder, open a project with DickTator. In Windows Explorer, choose **Open with** and select the extracted `DickTator.exe`. If that copy is already running in the tray, it restores the original window. Projects open immediately. For media and subtitles, check the language and start processing manually. Finish any ongoing task or edits in Files before opening another item.
 
 - Expand the transcript, search the source or translation and click a timecode to listen. Drag along the waveform or use **−5 с** and **+5 с** to skip five seconds. Active timecodes use their track colors. When two speakers overlap, both timecodes are highlighted.
+- If you scrolled away while listening, click **К фразе** (Locate) in the expanded transcript. This reveals the closest cue at the playhead, respecting the current search and solo track. Playback continues at the same position. Choose **Правка** (Edit) to correct that cue.
 - Click a track name to hear it alone. Click again to return to the mix. **В WAV** exports the entire selected track or mix to a new folder as 48 kHz stereo.
 - On Windows, long transcripts display 200 cues per page. Select a range above the transcript or press **Ctrl + Page Up** or **Ctrl + Page Down**. Search covers all pages. Copy and export buttons include the full transcript even with an active filter. On Mac, scroll continuously.
 - Select **Правка** (Edit) and correct either text field. **Перевести пустые поля** translates missing fields from the current originals, preserving existing translations. To translate an edited phrase again, clear its translation first.
@@ -94,6 +99,10 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 - **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
 
+When a sentence spans several consecutive subtitle cues, translation can use the rest of the sentence without changing the timestamps. Manual translations, overlapping cues, a change of track or a long pause end the group.
+
+For text and subtitles, the app tries to keep URLs, email addresses and version numbers intact. Put commands or file names in backticks, such as `` `cargo test` ``, to keep them verbatim. Check names, numbers and negations before sharing.
+
 ## Dictation
 
 In **Диктовка** (Dictation), select a microphone, language and key. Click a blank test field. Hold **F8** on Windows or **right ⌥ Option** on Mac, wait for **Слушаю** (Listening), say a phrase and release. **Esc** cancels the phrase. Stop recording or live captions before using dictation.
@@ -107,6 +116,7 @@ Automatic insertion is optional. If you see **Текст готов** (Text read
 | Switch sections | Ctrl + 1…5 | ⌘ + 1…5 |
 | Start or stop processing | Ctrl + Enter | ⌘ + Return |
 | Search the result | Ctrl + F | ⌘ + F |
+| Locate the current cue in the expanded transcript | Ctrl + J | ⌘ + J |
 | Edit in the expanded view | Ctrl + E | ⌘ + E |
 | Previous or next phrase | Ctrl + [ or ] | ⌘ + [ or ] |
 | Save a copy in the editor | Ctrl + S | ⌘ + S |

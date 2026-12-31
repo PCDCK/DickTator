@@ -95,7 +95,8 @@ fn translate(
 ) -> Result<Vec<Suggestion>> {
     let mut models = BTreeMap::new();
     let mut result = Vec::with_capacity(phrases.len());
-    for (index, cue) in phrases {
+    let mut context = std::vec::IntoIter::default();
+    for (i, &(index, ref cue)) in phrases.iter().enumerate() {
         progress.check()?;
         let lang = tracks
             .get(cue.track)
@@ -106,8 +107,20 @@ fn translate(
             Entry::Vacant(slot) => slot.insert(Translator::load(root, lang)?),
             Entry::Occupied(slot) => slot.into_mut(),
         };
-        let translated =
-            document::translate_phrase(&cue.original, translator, || progress.check())?;
+        if context.len() == 0 {
+            // The filtered list omits manual translations. Only adjacent
+            // original indices may belong to the same sentence.
+            let adjacent = phrases[i..]
+                .iter()
+                .enumerate()
+                .take_while(|(offset, (at, _))| index + offset == *at)
+                .map(|(_, (_, item))| item);
+            context = document::sentence(adjacent, translator).unwrap_or_default();
+        }
+        let translated = match context.next() {
+            Some(line) => line,
+            None => document::translate_phrase(&cue.original, translator, || progress.check())?,
+        };
         if !translated.is_empty() {
             result.push(Suggestion { index, translated });
         }

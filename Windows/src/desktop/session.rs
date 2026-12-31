@@ -161,7 +161,7 @@ fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result
                 if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
                     return Ok(());
                 }
-            } else if client.channels == 1 && last[i].elapsed() > Duration::from_secs(3) {
+            } else if client.is_microphone() && last[i].elapsed() > Duration::from_secs(3) {
                 return Err("Нет данных от микрофона. Проверь доступ в настройках Windows.");
             }
         }

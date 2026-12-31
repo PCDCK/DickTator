@@ -203,7 +203,7 @@ try:
     assert wr(main,C.byref(win)) and rect(main,C.byref(r))
     fw=win.right-win.left-r.right
     fh=win.bottom-win.top-r.bottom
-    for width,height in [(884,650),(1120,768),(1020,780)]:
+    for width,height in [(872,636),(884,650),(1120,768),(990,704)]:
         assert sizing(main,None,0,0,width+fw,height+fh,6)
         time.sleep(.4)
         assert read(455)==source
@@ -229,16 +229,33 @@ try:
                 time.sleep(.6)
                 active=message(455,0xb0)
                 print(color,'selection after theme change',active&65535,active>>16)
+                assert active==(19<<16)|12
                 assert read(455)==source
                 message(455,0xb1,0,0)
                 current=snapshot("timeline-"+color)
                 pixels=current.count(bytes.fromhex("2e1d20" if not mode else "fefafb"))
                 print(color,'surface coverage',pixels)
                 assert pixels>8000
+                assert read(535)=="К фразе" and ready(535)
+                click(535)
+                wait(lambda:message(455,0xb0)&65535>40,"jump to third cue")
+                clicked=message(455,0xb0)
+                assert (clicked>>16)-(clicked&65535)==8 and read(455)==source
+                assert "00:00:23" in read(443)
+                print(color, "located timestamp", clicked&65535, clicked>>16)
+                snapshot("located-"+color)
+                message(455,0xb1,0,0)
                 for page in [400,401,403,404,402]:
                     click(page)
                     time.sleep(.55)
                     snapshot(f"view-{page}-{color}")
+                    if page==404:
+                        assert "памяти" in read(119) and "WAV" in read(120)
+                        assert sizing(main,None,0,0,872+fw,636+fh,6)
+                        time.sleep(.32)
+                        snapshot("dictation-narrow-"+color)
+                        assert sizing(main,None,0,0,990+fw,704+fh,6)
+                        time.sleep(.32)
                 wait(lambda:ready(442) and read(455)==source,"project after navigation")
                 scrub(64)
             print("Both Windows themes, all five screens and intact project text OK")

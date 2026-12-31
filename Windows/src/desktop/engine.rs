@@ -133,6 +133,12 @@ fn record(
     let _ = ui.send(Event::Listening);
     let mut last = Instant::now();
     let mut pcm = Vec::with_capacity(960);
+    let mut stereo = (capture.channels == 2).then(|| {
+        (
+            dicktator_core::studio::StereoSpeech::default(),
+            Vec::with_capacity(1920),
+        )
+    });
     loop {
         // A native move/resize loop or a slow accessibility provider must
         // never keep the mic open after key-up. No UI timer is needed here.
@@ -144,7 +150,13 @@ fn record(
             let _ = ui.send(Event::Released(started.elapsed()));
             capture.stop().map_err(|_| DEVICE)?;
         }
-        capture.read(&mut pcm).map_err(|_| DEVICE)?;
+        if let Some((mixer, input)) = &mut stereo {
+            input.clear();
+            capture.read(input).map_err(|_| DEVICE)?;
+            mixer.push(input, finish, &mut pcm);
+        } else {
+            capture.read(&mut pcm).map_err(|_| DEVICE)?;
+        }
         if pcm.len() >= 800 || (finish && !pcm.is_empty()) {
             let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len() as f32).sqrt();
             let _ = ui.send(Event::Level((rms.sqrt() * 180.0).min(100.0) as u8));

@@ -11,7 +11,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::{
-        Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+        Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_REPLACESEL, EM_SETSEL},
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::*,
     },
@@ -171,6 +171,9 @@ fn packaged_ui() {
     ] {
         ui.click(page);
         wait(title, || ui.text(TITLE) == title);
+        if page == DICTATION {
+            assert!(ui.text(119).contains("памяти") && ui.text(120).contains("WAV"));
+        }
     }
     ui.enter_text("A short message.");
     wait("English source", || {
@@ -327,6 +330,9 @@ fn files(app: &std::path::Path) {
             ui.send(SEEK, WM_USER, 0, 0).abs_diff(part as usize * 2500) < 500
         });
     }
+    // A theme or DPI refresh reloads the Rich Edit color table. The view
+    // must survive with focus on the timeline or on an unrelated button.
+    ui.notify(WM_THEMECHANGED, 0);
     ui.click(FORWARD_FIVE);
     wait("seek clamped to end", || {
         ui.text(POSITION) == "00:00:01 / 00:00:01"
@@ -337,7 +343,23 @@ fn files(app: &std::path::Path) {
     });
     assert_eq!(ui.send(RESULT, EM_GETSEL, 0, 0), selected);
     assert_eq!(ui.text(RESULT), transcript);
-    eprintln!("Extracted app: playhead movement preserved the selection and transcript");
+    assert_ne!(
+        unsafe { GetWindowLongW(ui.child(RESULT), GWL_STYLE) } & ES_READONLY,
+        0
+    );
+    eprintln!("Extracted app: theme and playhead changes preserved the selection and transcript");
+    ui.click(FORWARD_FIVE);
+    wait("seek before locate", || {
+        ui.text(POSITION).starts_with("00:00:01")
+    });
+    ui.click(LOCATE);
+    wait("locating the last phrase", || {
+        ui.send(RESULT, EM_GETSEL, 0, 0) & 0xffff > 9
+    });
+    assert!(ui.text(POSITION).starts_with("00:00:01"));
+    ui.click(EDIT);
+    wait("editing the located phrase", || ui.text(PHRASE) == "2 / 2");
+    ui.click(DISCARD);
     // Hide only our own test window. A headless runner may not have a tray.
     ui.click(TEXT);
     unsafe { ShowWindowAsync(ui.handle, SW_HIDE) };
@@ -376,6 +398,14 @@ fn files(app: &std::path::Path) {
     .unwrap();
     reopen(&repeated);
     wait("bounded transcript", || ui.text(MATCHES) == "430 / 430");
+    ui.send(RESULT, EM_LINESCROLL, 0, 44);
+    let line = ui.send(RESULT, EM_GETFIRSTVISIBLELINE, 0, 0);
+    assert!(line > 0);
+    ui.notify(WM_SETTINGCHANGE, 0);
+    // Let the queued restyle complete before checking the viewport.
+    ui.notify(WM_COMMAND, super::ui::SHOW as u32);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(ui.send(RESULT, EM_GETFIRSTVISIBLELINE, 0, 0), line);
     let query = wide("again");
     ui.send(QUERY, EM_REPLACESEL, 1, query.as_ptr() as isize);
     wait("search across every page", || {
@@ -401,6 +431,50 @@ fn files(app: &std::path::Path) {
     });
     ui.click(DISCARD);
     println!("Extracted app: filtered pages and editing identical cues OK");
+
+    // The very last search hit is on the third visible page. Reuse the
+    // silent WAV to navigate without opening an audio endpoint.
+    let timeline = root.join("Timeline.dicktator");
+    let rows = (0..900)
+        .map(|i| {
+            let text = if i % 2 == 0 { "Skip" } else { "Line" };
+            format!(
+                r#"{{"track":0,"start":{i},"end":{},"original":"{text} {i}","translated":""}}"#,
+                i + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(
+        &timeline,
+        format!(
+            r#"{{"version":1,"audio":true,"duration_ms":1000,
+          "tracks":[{{"name":"Speaker","language":"en"}}],"cues":[{rows}]}}"#
+        ),
+    )
+    .unwrap();
+    reopen(&timeline);
+    wait("timed transcript", || ui.text(MATCHES) == "900 / 900");
+    let q = wide("line");
+    ui.send(QUERY, EM_REPLACESEL, 1, q.as_ptr() as isize);
+    wait("filtered timeline", || ui.text(MATCHES) == "450 / 900");
+    ui.click(FORWARD_FIVE);
+    wait("end of timeline", || {
+        ui.text(POSITION).starts_with("00:00:01")
+    });
+    ui.click(LOCATE);
+    wait("last search page", || {
+        ui.send(PAGE_RANGE, CB_GETCURSEL, 0, 0) == 2
+    });
+    assert_eq!(ui.text(QUERY), "line");
+    assert!(ui.send(RESULT, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
+    ui.click(EDIT);
+    wait("original row behind filtered page", || {
+        ui.text(PHRASE) == "900 / 900"
+    });
+    assert_eq!(ui.text(ORIGINAL), "Line 899");
+    ui.click(DISCARD);
+    println!("Extracted app: locate and edit across search pages without audio OK");
     ui.exit(&mut child);
     fs::remove_dir_all(root).unwrap();
     println!("Extracted app: SRT, project launch, translations, manual edits and safe save OK");

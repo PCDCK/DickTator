@@ -1,6 +1,8 @@
 //! Offline RU ↔ EN using the original compressed Firefox model attachments.
 //! No discovery or network features are linked into the translation engine.
 mod context;
+mod literal;
+pub(crate) use literal::ranges as literal_ranges;
 
 use crate::weights::{Weights, verified_file};
 use fxtranslate::engine::Engine;
@@ -28,10 +30,15 @@ struct Archive {
 pub fn text_language(value: &str) -> Option<&'static str> {
     let value = &value[..value.floor_char_boundary(value.len().min(4096))];
     let (mut ru, mut en) = (0, 0);
-    for token in value.split_whitespace() {
-        if token.contains("://") || token.contains('@') || token.starts_with("www.") {
-            continue;
-        }
+    let mut cursor = 0;
+    let prose = literal_ranges(value)
+        .chain(std::iter::once(value.len()..value.len()))
+        .map(|span| {
+            let part = &value[cursor..span.start];
+            cursor = span.end;
+            part
+        });
+    for token in prose.flat_map(str::split_whitespace) {
         let (mut cyrillic, mut latin) = (0, 0);
         for c in token.chars() {
             match c {
@@ -123,7 +130,11 @@ impl Translator {
         if source.trim().is_empty() {
             return String::new();
         }
-        self.0.translate_long(source.trim())
+        literal::detokenize(self.0.translate_long(source.trim()), source)
+    }
+
+    pub(crate) fn translate_document(&self, source: &str) -> String {
+        literal::translate(source, |sentence| self.translate(sentence))
     }
 }
 
@@ -152,6 +163,8 @@ mod tests {
             "Привет из Windows, как дела?",
             "Привет https://example.org/path/to/resource",
             "тест test@example.org",
+            "Запусти \x60cargo test --release --offline\x60",
+            "Открой /Users/test/Documents/file.txt",
         ] {
             assert_eq!(text_language(text), Some("ru"));
         }
@@ -162,6 +175,30 @@ mod tests {
             assert_eq!(text_language(text), None);
         }
         assert_eq!(text_language(&"  Ёж".repeat(3000)), Some("ru"));
+    }
+
+    #[test]
+    #[ignore = "requires the pinned translation files"]
+    fn typed_technical_values_survive_translation_in_both_directions() {
+        let root = std::env::var_os("DICKTATOR_TEST_TRANSLATIONS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new("../Vendor/Models").to_owned());
+        for (language, phrase) in [("ru", "Открой"), ("en", "Open")] {
+            let model = Translator::load(&root, language).unwrap();
+            for literal in [
+                "https://example.org/test/ru?q=1&b=2",
+                "hello+test@example.org",
+                "@studio_test",
+                "0.5.0-preview.1",
+                "\x60cargo test --locked\x60",
+                r"C:\Audio\example.wav",
+            ] {
+                let source = format!("{phrase} {literal}.");
+                let result = model.translate_document(&source);
+                assert_eq!(result.matches(literal).count(), 1, "{result}");
+                assert!(!result.contains("<0x") && !result.contains("941807"));
+            }
+        }
     }
 
     #[test]

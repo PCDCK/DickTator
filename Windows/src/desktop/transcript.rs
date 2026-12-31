@@ -11,7 +11,7 @@ use std::{fmt::Write, ptr, sync::OnceLock};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows_core::{IUnknown, Interface};
 use windows_sys::Win32::UI::{
-    Controls::EM_GETSEL,
+    Controls::{EM_GETSEL, EM_SETREADONLY},
     Shell::{DefSubclassProc, SetWindowSubclass},
 };
 use windows_sys::{
@@ -21,7 +21,7 @@ use windows_sys::{
 
 #[derive(Copy, Clone)]
 enum Part {
-    Time,
+    Time(usize),
     Speaker(usize),
     Original,
     Draft,
@@ -33,6 +33,7 @@ enum Part {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
     offset: u32,
+    plain_offset: u32,
     width: u32,
     start: u64,
     end: u64,
@@ -45,6 +46,7 @@ pub struct Transcript {
     parts: Vec<(Part, usize)>,
     markers: Vec<Marker>,
     units: u32,
+    plain_units: u32,
 }
 
 impl Transcript {
@@ -76,15 +78,21 @@ impl Transcript {
         self.parts.clear();
         self.markers.clear();
         self.units = 0;
+        self.plain_units = 0;
     }
     pub fn timestamp_at(&self, offset: u32) -> Option<u64> {
         let end = self.markers.partition_point(|mark| mark.offset <= offset);
         let mark = self.markers.get(end.checked_sub(1)?)?;
         (offset - mark.offset <= mark.width).then_some(mark.start)
     }
-    pub fn phrase_at(&self, offset: u32) -> usize {
+    pub fn range(&self, row: usize, rich: bool) -> Option<(u32, u32)> {
+        let mark = self.markers.get(row)?;
+        let start = if rich { mark.offset } else { mark.plain_offset };
+        Some((start, start + mark.width))
+    }
+    pub fn phrase_at(&self, offset: u32, rich: bool) -> usize {
         self.markers
-            .partition_point(|mark| mark.offset <= offset)
+            .partition_point(|mark| (if rich { mark.offset } else { mark.plain_offset }) <= offset)
             .saturating_sub(1)
     }
 
@@ -101,12 +109,15 @@ impl Transcript {
     fn push(&mut self, part: Part, text: &str) {
         self.plain.push_str(text);
         self.parts.push((part, self.plain.len()));
-        // Rich Edit counts a paragraph separator as one UTF-16 unit.
-        self.units += if matches!(part, Part::Break) {
-            1
-        } else {
-            text.encode_utf16().filter(|&unit| unit != 13).count() as u32
-        };
+        // The standard Edit fallback expands newlines to CRLF. In Rich Edit
+        // a paragraph break is one unit and embedded CRs are stripped.
+        for unit in text.encode_utf16() {
+            self.plain_units += 1 + u32::from(unit == 10);
+            self.units += u32::from(unit != 13);
+        }
+        if matches!(part, Part::Break) {
+            self.units -= 1; // "\n\n" becomes one RTF paragraph.
+        }
     }
 
     fn line(
@@ -126,13 +137,14 @@ impl Transcript {
         if let Some((start, end)) = interval {
             self.markers.push(Marker {
                 offset: self.units,
+                plain_offset: self.plain_units,
                 width: time.len() as u32,
                 start,
                 end,
                 track,
             });
         }
-        self.push(Part::Time, &format!("{time}\t"));
+        self.push(Part::Time(track), &format!("{time}\t"));
         if tracks.len() > 1 {
             self.push(Part::Speaker(track), &format!("{}\n", tracks[track].name));
         }
@@ -150,6 +162,14 @@ impl Transcript {
     }
 
     fn rtf(&self, colors: [u32; 6], interactive: bool) -> String {
+        fn track_color(track: usize) -> &'static str {
+            match track {
+                1 => r"\cf4 ",
+                2 => r"\cf5 ",
+                _ => r"\cf3 ",
+            }
+        }
+
         let mut out = String::from(r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Segoe UI;}}{\colortbl ;");
         for value in &colors[1..] {
             let [r, g, b, _] = value.to_le_bytes();
@@ -160,12 +180,19 @@ impl Transcript {
         for &(part, end) in &self.parts {
             let text = &self.plain[index..end];
             index = end;
-            out.push_str(match part {
-                Part::Time if interactive => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf3 ",
-                Part::Time => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf2 ",
-                Part::Speaker(1) => r"\f0\fs18\b\cf4 ",
-                Part::Speaker(2) => r"\f0\fs18\b\cf5 ",
-                Part::Speaker(_) => r"\f0\fs18\b\cf3 ",
+            let style = match part {
+                Part::Time(track) => {
+                    out.push_str(r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0");
+                    if interactive {
+                        track_color(track)
+                    } else {
+                        r"\cf2 "
+                    }
+                }
+                Part::Speaker(track) => {
+                    out.push_str(r"\f0\fs18\b");
+                    track_color(track)
+                }
                 Part::Original => r"\f0\fs22\b0\cf1 ",
                 Part::Draft => r"\f0\fs22\b0\cf2 ",
                 Part::Translation => r"\f0\fs22\b0\cf4 ",
@@ -174,7 +201,8 @@ impl Transcript {
                     out.push_str(r"\par ");
                     continue;
                 }
-            });
+            };
+            out.push_str(style);
             if matches!(part, Part::Text) {
                 for (i, line) in text.split('\n').enumerate() {
                     if i != 0 {
@@ -211,6 +239,17 @@ impl Transcript {
     }
 }
 
+// Native Rich Edit denies TOM formatting while ES_READONLY is set. This
+// guard lives only for the synchronous UI-thread formatting calls below,
+// never across input handling, a message pump or an asynchronous operation.
+struct ReadOnly(HWND);
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        unsafe { SendMessageW(self.0, EM_SETREADONLY, 1, 0) };
+    }
+}
+
 // Use a separate Text Object Model range for the timestamp. Changing the
 // control's selection would disrupt copying and could scroll a long result.
 // EM_GETOLEINTERFACE returns an owned reference. Release it on this thread.
@@ -221,6 +260,10 @@ pub fn highlight(edit: HWND, previous: &[Marker], active: &[Marker]) {
         let Some(document) = ole.and_then(|value| value.cast::<ITextDocument>().ok()) else {
             return;
         };
+        let _restore = ReadOnly(edit);
+        if SendMessageW(edit, EM_SETREADONLY, 0, 0) == 0 {
+            return;
+        }
         for (group, other, current) in [(previous, active, false), (active, previous, true)] {
             for m in group {
                 if other.contains(m) {
@@ -231,8 +274,11 @@ pub fn highlight(edit: HWND, previous: &[Marker], active: &[Marker]) {
                     && let Ok(font) = range.GetFont()
                 {
                     let (ink, fill) = timestamp_colors(m.track, current);
-                    let _ = font.SetBackColor(fill as i32);
-                    let _ = font.SetForeColor(ink as i32);
+                    if font.SetBackColor(fill as i32).is_ok()
+                        && font.SetForeColor(ink as i32).is_err()
+                    {
+                        let _ = font.SetBackColor(tomAutoColor.0);
+                    }
                 }
             }
         }
@@ -384,6 +430,19 @@ mod tests {
     }
 
     #[test]
+    fn time_links_match_tracks_and_text_only_times_stay_neutral() {
+        let mut t = Transcript::default();
+        for track in 0..3 {
+            t.line(&[], track, Some((1000, 2000)), "hello", "привет");
+        }
+        let links = t.rtf([0; 6], true);
+        for color in 3..=5 {
+            assert!(links.contains(&format!(r"\cf{color} 00:00:01")));
+        }
+        assert_eq!(t.rtf([0; 6], false).matches(r"\cf2 00:00:01").count(), 3);
+    }
+
+    #[test]
     fn playhead_matches_overlapping_rows_with_half_open_intervals_and_solo() {
         let mut t = Transcript::default();
         t.line(&[], 0, Some((1200, 3200)), "пример\r\n🙂", "example");
@@ -397,6 +456,23 @@ mod tests {
         assert!(at(3900, None).is_empty());
         let second = "00:00:01\tпример\n🙂\nexample\n".encode_utf16().count() as u32;
         assert_eq!(t.timestamp_at(second), Some(2400));
+    }
+
+    #[test]
+    fn reveal_and_edit_agree_on_the_row_in_both_native_controls() {
+        let mut t = Transcript::default();
+        t.line(&[], 1, Some((0, 500)), "🙂\nтест", "line");
+        t.line(&[], 1, Some((501, 999)), "да", "yes");
+        let rich = "00:00:00\t🙂\nтест\nline\n".encode_utf16().count() as u32;
+        let plain = "00:00:00\t🙂\r\nтест\r\nline\r\n\r\n"
+            .encode_utf16()
+            .count() as u32;
+        for (is_rich, at) in [(true, rich), (false, plain)] {
+            assert_eq!(t.range(1, is_rich), Some((at, at + 8)));
+            assert_eq!(t.phrase_at(at - 1, is_rich), 0);
+            assert_eq!(t.phrase_at(at, is_rich), 1);
+            assert_eq!(t.range(2, is_rich), None);
+        }
     }
 
     #[test]

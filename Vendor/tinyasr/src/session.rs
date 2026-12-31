@@ -36,7 +36,8 @@ const REFRESH: i64 = 5120;
 /// Frames of speech (0.2 s) a re-decode waits for when a sound begins.
 const ONSET: usize = 5;
 /// Frames of speech (0.4 s) behind words that stay when the next re-decode writes nothing.
-const HEARD: usize = 10;
+// DickTator modification: share the same voice threshold with file recovery.
+pub(crate) const HEARD: usize = 10;
 /// Audio a re-decode must have heard after a sentence end it writes before that sentence is frozen (s).
 const SURE: f64 = 1.5;
 /// Re-decoded length that forces a cut at the longest pause.
