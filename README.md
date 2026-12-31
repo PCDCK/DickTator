@@ -16,9 +16,13 @@
 
 <p align="center">Версия 0.4 · macOS 14+ · Apple silicon (M1 и новее)</p>
 
+[Исходники на GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Предложить изменение](https://github.com/elaylama/DickTator/pulls)
+
+GitVerse получает ветки и теги с GitHub каждый час. Установщик для Mac и контрольную сумму я публикую в [GitHub Releases](https://github.com/elaylama/DickTator/releases/latest). Оттуда же DickTator получает обновления по твоей команде.
+
 ## Windows x64
 
-Для Windows 10 и 11 есть [предварительная версия на Rust](Windows/README.txt). В ней уже есть обе модели. Интерфейс на русском. Автоматической проверки обновлений нет.
+Для Windows 10 и 11 есть [предварительная версия на Rust](Windows/README.txt). Интерфейс на русском. [Собери ZIP из исходников](CONTRIBUTING.md#windows-x64). Сборка включает обе модели. Обновления устанавливаются вручную.
 
 1. Распакуй `DickTator-windows-x64.zip` и открой **DickTator.exe**. Дождись надписи «Можно диктовать».
 2. Поставь курсор в поле проверки, зажми **F8** и после появления «Слушаю» скажи «Привет, как дела?». Отпусти F8 для вставки. **Esc** отменяет запись.

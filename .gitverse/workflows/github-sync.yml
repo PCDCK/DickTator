@@ -1,8 +1,6 @@
 name: Sync DickTator from GitHub
 
 on:
-  push:
-    branches: [sync/gitverse]
   schedule:
     - cron: '38 * * * *'
   workflow_dispatch:

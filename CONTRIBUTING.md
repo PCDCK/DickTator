@@ -52,6 +52,23 @@ open ./DickTator.app
 - Включай только нужные файлы. Используй синтетические данные и пустые тестовые документы. Исключи записи речи, переписку, личные пути, ключи подписи и журналы. Проверь почту автора и коммитера до отправки. Для приватности можно использовать GitHub noreply.
 - При изменении поведения обнови обе версии README и соответствующие разделы [архитектуры](ARCHITECTURE.md) и [проверок](TESTING.md). Сохрани ручную отправку сообщений и защиту от повторной вставки.
 
+## Синхронизация с GitVerse
+
+Изменения проходят через [pull request на GitHub](https://github.com/elaylama/DickTator/pulls). Для чтения и сборки можно клонировать [копию на GitVerse](https://gitverse.ru/elay/DickTator).
+
+```sh
+git clone https://gitverse.ru/elay/DickTator.git
+```
+
+[Задача GitVerse CI](.gitverse/workflows/github-sync.yml) запускается каждый час на 38-й минуте. Её можно запустить вручную из [CI/CD](https://gitverse.ru/elay/DickTator/cicd) для ветки `main`. Она читает публичные ветки и теги GitHub, отправляет их одной атомарной операцией и сверяет SHA. Для записи используется временный доступ задачи к этому репозиторию.
+
+Чтобы сохранить историю, задача пропускает удаления. При расхождении истории или замене тега Git отменяет всю отправку. Сверь обе стороны командами ниже, сохрани независимые изменения через PR на GitHub и повтори запуск. Обсуждения, PR и файлы релизов остаются на GitHub. Это сохраняет адрес проверки обновлений для уже установленных копий приложения.
+
+```sh
+git ls-remote --refs --heads --tags https://github.com/elaylama/DickTator.git | sort
+git ls-remote --refs --heads --tags https://gitverse.ru/elay/DickTator.git | sort
+```
+
 ## Выпуск
 
 Следующие инструкции относятся к стабильным версиям для macOS.
@@ -65,6 +82,8 @@ open ./DickTator.app
 See [Windows x64](#windows-x64) above for the Windows build and verification steps.
 
 Use a native Apple silicon shell on macOS 14 or newer with Xcode, its command-line tools, Swift 5.10+ and Rust 1.101.0 supporting edition 2024 and the `aarch64-apple-darwin` target. The build commands at the top download and verify pinned models, cache them in `Vendor/Models` and create a locally signed app. Quit the app before replacing it. For Xcode, run `./Scripts/prepare.sh` before opening [Package.swift](Package.swift).
+
+Submit changes on [GitHub](https://github.com/elaylama/DickTator/pulls). [GitVerse CI](https://gitverse.ru/elay/DickTator/cicd) pulls all public branches and tags at minute 38 of every hour. You can also run the [workflow](.gitverse/workflows/github-sync.yml) manually on `main`. It checks the resulting commit IDs, keeps GitVerse-only refs and rejects the entire push on a history or tag conflict. Compare both remotes with the commands above before retrying. GitHub hosts pull requests, discussions and release assets so installed clients can keep using the same update URL.
 
 Start a branch from current `main`, using a fork for external contributions. Submit changes by pull request. Describe the behavior, include reproduction steps and run `swift test -c release` after preparing the dependencies. For UI changes run `./Scripts/check-ui.sh`. For performance changes include comparable before and after results. Update both READMEs and relevant technical documentation. Keep message sending manual and prevent duplicate insertion.
 
