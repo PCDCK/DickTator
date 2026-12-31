@@ -1,4 +1,4 @@
-name: Measure isolated Windows audio on a virtual output
+name: Verify native windows, startup, memory and idle CPU
 on:
   push:
     branches: ['qa/studio-ui-0.5']
@@ -7,70 +7,51 @@ permissions:
   contents: read
   actions: read
 jobs:
-  render:
+  review:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
     runs-on: windows-2025
-    timeout-minutes: 16
+    timeout-minutes: 12
     env:
-      RUSTUP_TOOLCHAIN: '1.101.0'
       DICKTATOR_UI_LANGUAGE: 'ru'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify the exact portable executable from the fork
+      - name: Check both exact portable archives
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           gh run download 52998100475 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
-          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Preview download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
           if ((Get-FileHash $zip).Hash -ne '539c3f151c0aa14eab1fb4595fffdb241f3c81372922cb3ae6cf2f61d2d580fb') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
-      - name: Create one Microsoft-signed virtual output on this ephemeral host
-        shell: pwsh
-        run: ./.github/review-check/VirtualOutput.ps1
-      - name: Measure the actual release EXE with two bilingual players switching in opposite directions
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $out = Join-Path $env:RUNNER_TEMP 'two-signals'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          Add-Type -AssemblyName System.Speech
-          $speech = @(
-            'Hello, how are you? The weather is nice today. This is a test of local voice recognition.',
-            'Please send me a message. I will travel to London by train tomorrow. Thank you for your help.'
-          )
-          for ($i=0; $i -lt 2; $i++) {
-            $tts=New-Object System.Speech.Synthesis.SpeechSynthesizer
-            try {
-              $voices = @($tts.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'en' })
-              $tts.SelectVoice($voices[$i % $voices.Count].VoiceInfo.Name)
-              $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
-              $tts.SetOutputToWaveFile((Join-Path $out "speech-$i.wav"), $format)
-              $tts.Speak($speech[$i])
-              $tts.SetOutputToNull()
-            } finally { $tts.Dispose() }
-          }
-          python -u .github/review-check/players.py
-          if ($LASTEXITCODE -ne 0) { throw "Native process audio check failed" }
-      - name: Generate the offline two-player test kit and check positive and negative fixtures
+          New-Item -ItemType Directory old | Out-Null
+          $zip = 'old/DickTator-windows-x64.zip'
+          curl.exe --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --max-time 180 --output $zip "https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Published archive download failed' }
+          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Published hash failed' }
+          Expand-Archive $zip -DestinationPath old/preview
+      - name: Draw both themes on native Win32 controls with synthetic project data
         shell: pwsh
         run: |
-          python .github/review-check/build.py sound-kit
-          if ($LASTEXITCODE -ne 0) { throw 'Test kit failed to build' }
-          node .github/review-check/test.cjs sound-kit
-          if ($LASTEXITCODE -ne 0) { throw 'Offline meter tests failed' }
-      - name: Test the downloadable kit by recording both players and closing one
-        shell: pwsh
-        run: python -u .github/review-check/hardware.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          python -u .github/review-check/layout.py
+          if ($LASTEXITCODE -ne 0) { throw 'UI review failed' }
+          $env:DICKTATOR_UI_LANGUAGE = 'en'
+          python -u .github/review-check/layout.py
+          if ($LASTEXITCODE -ne 0) { throw 'English review failed' }
+      - name: Save synthetic client-area snapshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: DickTator-AudioCheck
-          path: |
-            sound-kit/DickTator-AudioCheck.zip
-            sound-kit/DickTator-AudioCheck.zip.sha256
+          name: Studio-screens
+          path: shots/*.png
           if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+          retention-days: 12
+      - name: Compare startup, resource use and tray behavior
+        if: always()
+        shell: pwsh
+        run: |
+          python -u .github/review-check/startup.py
+          if ($LASTEXITCODE -ne 0) { throw 'Launch review failed' }
