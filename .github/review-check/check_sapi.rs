@@ -61,9 +61,8 @@ fn main() -> Result<()> {
     let mut text_bad = 0;
     // Four Silero frames around the captured alignment. Try the exact 16 kHz
     // samples and a first-order 48k loopback resampling approximation.
-    let offsets: &[usize] = &[40, 56, 114, 120, 39, 41, 55, 57, 113, 115, 119, 121];
-    let trials = offsets.len();
-    for &trial in offsets {
+    let trials = 128;
+    for trial in 0..trials {
         let lead = 6740 + trial;
         let mut pcm = vec![0f32; lead * 16];
         for (j, x) in pcm.iter_mut().enumerate().take((lead - 500) * 16) {
@@ -131,7 +130,7 @@ fn main() -> Result<()> {
         if text != first {
             text_bad += 1
         }
-        if !language || text != first || cfg!(target_os = "windows") {
+        if !language || text != first || trial % 24 == 0 {
             let times: Vec<_> = cues
                 .iter()
                 .map(|c| {

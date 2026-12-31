@@ -660,7 +660,7 @@ index 984b800..9ccb0da 100644
          let m = self.m;
          let win = self.window();
 diff --git a/Vendor/tinyasr/src/session.rs b/Vendor/tinyasr/src/session.rs
-index 9606f57..d52d4f0 100644
+index 9606f57..624695d 100644
 --- a/Vendor/tinyasr/src/session.rs
 +++ b/Vendor/tinyasr/src/session.rs
 @@ -45,6 +45,14 @@ pub(crate) const CAP: i64 = 20 * SR;
@@ -758,7 +758,20 @@ index 9606f57..d52d4f0 100644
          let prev = core::mem::take(&mut self.open);
          // the left context's own words are dropped
          let o0 = self.open0 as f64 / SR as f64 - 0.02;
-@@ -507,9 +532,19 @@ impl<'m> Session<'m> {
+@@ -477,8 +502,10 @@ impl<'m> Session<'m> {
+         let o0 = self.open0 as f64 / SR as f64;
+         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+         let lim = p0 as f64 / SR as f64 + 0.5;
+-        let extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
+-        self.open.extend(extra);
++        let stream = self.stream_words();
++        if !late_stream_copy(&self.open, &stream, after.max(o0), lim) {
++            self.open.extend(stream.into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim));
++        }
+         self.spoke = false;
+         self.unfinished = false;
+         self.turn0 = self.pos;
+@@ -507,9 +534,19 @@ impl<'m> Session<'m> {
          }
          let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
          let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
@@ -781,7 +794,7 @@ index 9606f57..d52d4f0 100644
          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
          if let Some(last) = self.open.last_mut() {
              last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
-@@ -518,6 +553,8 @@ impl<'m> Session<'m> {
+@@ -518,6 +555,8 @@ impl<'m> Session<'m> {
  
      /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
      fn frame(&mut self, fr: &[f32]) {
@@ -790,7 +803,7 @@ index 9606f57..d52d4f0 100644
          let mut f = vec![0.0; FR as usize];
          f[..fr.len()].copy_from_slice(fr);
          self.aud.extend_from_slice(&f);
-@@ -562,6 +599,7 @@ impl<'m> Session<'m> {
+@@ -562,6 +601,7 @@ impl<'m> Session<'m> {
              if head && !self.opt.low_cpu && q == 6 {
                  let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
                  if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
@@ -798,7 +811,7 @@ index 9606f57..d52d4f0 100644
                      self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                      if p > 0.5 {
                          self.eou = true;
-@@ -585,6 +623,7 @@ impl<'m> Session<'m> {
+@@ -585,6 +625,7 @@ impl<'m> Session<'m> {
                              };
                              self.gap += 3.0 * secs * SR as f64;
                          }
@@ -806,3 +819,59 @@ index 9606f57..d52d4f0 100644
                          self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                          end = p > 0.5;
                          self.unfinished = !end;
+@@ -672,6 +713,26 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
+     best
+ }
+ 
++// A full pass can already have ended a sentence when the stream emits
++// the very same word one or two 40 ms frames later. At commit, accept a
++// narrower match than the fuzzy preview rule: a single unpunctuated
++// one-frame word, identical spelling and no second copy in the stream.
++// Never remove a word written by the full pass.
++fn late_stream_copy(open: &[W], stream: &[W], after: f64, limit: f64) -> bool {
++    let ([.., _, last], [prior @ .., tail]) = (open, stream) else { return false };
++    if last.join || tail.join || tail.t < after || tail.t >= limit || tail.te != tail.t {
++        return false;
++    }
++    let frames = ((tail.t - last.tw) * SR as f64 / FR as f64).round() as i64;
++    if !(1..=2).contains(&frames)
++        || last.w.strip_suffix(['.', '?', '!']) != Some(tail.w.as_str())
++        || tail.w.chars().count() < 4 || !tail.w.chars().all(char::is_lowercase)
++    {
++        return false;
++    }
++    !prior.last().is_some_and(|w| w.t >= after || norm(&w.w) == tail.w)
++}
++
+ /// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
+ /// style has no mark at the end of a message (and no "...").
+ pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
+@@ -690,6 +751,28 @@ mod tests {
+     use super::*;
+     use crate::model::LangInfo;
+ 
++    #[test]
++    fn a_late_copy_from_the_stream_is_not_an_extra_spoken_word() {
++        let word = |s: &str, t| W { w: s.into(), t, tw: t, te: t, ..W::default() };
++        for (left, end, tail) in [("nice", "today.", "today"), ("до", "завтра!", "завтра")] {
++            let open = [word(left, 10.36), word(end, 10.44)];
++            let test = |stream: &[W]| late_stream_copy(&open, stream, 10.48, 10.96);
++            for t in [10.48, 10.52] {
++                assert!(test(&[word(left, 10.36), word(tail, t)]));
++            }
++            assert!(!test(&[word(tail, 10.56)]));
++            assert!(!test(&[word(tail, 10.40), word(tail, 10.52)]));
++            assert!(!test(&[word("more", 10.48), word(tail, 10.52)]));
++            assert!(!test(&[word(end, 10.48)]));
++            assert!(!test(&[W { te: 10.52, ..word(tail, 10.48) }]));
++            assert!(!test(&[word("toda", 10.48)]));
++        }
++        for reply in ["да", "нет", "no", "yes"] {
++            let open = [word("...", 10.), word(&crate::compat::cat_char(reply, '.'), 10.44)];
++            assert!(!late_stream_copy(&open, &[word(reply, 10.48)], 10.48, 10.96));
++        }
++    }
++
+     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
+     /// Khmer is never closed.
+     #[test]
