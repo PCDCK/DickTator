@@ -2,8 +2,8 @@ import AVFoundation
 import AudioFIFO
 import Foundation
 
-// Exercises the app's actual Swift / C / Rust boundary and capture FIFO without
-// opening any device, changing the user's audio route or requesting permissions.
+// The default check exercises the Swift / C / Rust boundary and capture FIFO
+// without opening any devices. The process audio check requires explicit opt-in.
 @main struct StudioCheck {
   static func wait(_ session: StudioSession) throws -> StudioSnapshot {
     let limit = Date().addingTimeInterval(60)
@@ -125,6 +125,9 @@ import Foundation
     precondition(!session.gain(201, track: 0) && !session.gain(100, track: 2))
     for value: UInt16 in [50, 0, 200] {
       if value != 50 { precondition(session.gain(value, track: 0)) }
+      // A 100 ms synthetic packet ending immediately after unmute would
+      // still belong to the muted interval. Advance the capture clock first.
+      if value == 200 { Thread.sleep(forTimeInterval: 0.110) }
       for i in 0..<2 {
         precondition(session.feed(i, rate: 48000, channels: 1, pcm: pcm, count: pcm.count))
       }
@@ -178,6 +181,9 @@ import Foundation
   }
 
   static func main() throws {
+    let command = CommandLine.arguments.dropFirst().first
+    if command == "--play-test-tone" { return try ProcessAudioCheck.playTone() }
+    ProcessAudioCheck.checkAnalysis()
     checkTapBuffers()
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -187,7 +193,8 @@ import Foundation
       try FileManager.default.createSymbolicLink(
         at: temp.appendingPathComponent(directory), withDestinationURL: root.appendingPathComponent(target))
     }
-    let assets = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) } ?? temp
+    if command == "--check-process-audio" { return try ProcessAudioCheck.measure(temp) }
+    let assets = command.map { URL(fileURLWithPath: $0) } ?? temp
     let ru = StudioTrack(name: "Микрофон", language: "ru")
     let en = StudioTrack(name: "Player", language: "en")
     try checkMix(assets, temp, [ru, en])

@@ -167,6 +167,7 @@ private final class StudioTap: StudioInput {
       desc.muteBehavior = .unmuted
       if #available(macOS 26.0, *) { desc.isProcessRestoreEnabled = false }
       guard AudioHardwareCreateProcessTap(desc, &tap) == noErr else { throw noTap }
+      let uid = try tapUID()
       format = try tapFormat()
       guard format.mFormatID == kAudioFormatLinearPCM,
         format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
@@ -179,7 +180,7 @@ private final class StudioTap: StudioInput {
         kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceIsStackedKey: false,
         kAudioAggregateDeviceTapAutoStartKey: false,
         kAudioAggregateDeviceTapListKey: [
-          [kAudioSubTapUIDKey: desc.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]
+          [kAudioSubTapUIDKey: uid, kAudioSubTapDriftCompensationKey: true]
         ],
       ]
       guard AudioHardwareCreateAggregateDevice(description as CFDictionary, &device) == noErr
@@ -196,6 +197,20 @@ private final class StudioTap: StudioInput {
       stop()
       throw error
     }
+  }
+
+  // Bind to the identifier actually assigned by Core Audio. Do not infer
+  // the UID of the live tap from the description used to request it.
+  private func tapUID() throws -> String {
+    var property = AudioObjectPropertyAddress(
+      mSelector: kAudioTapPropertyUID, mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    var identifier: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout.size(ofValue: identifier))
+    guard AudioObjectGetPropertyData(tap, &property, 0, nil, &size, &identifier) == noErr,
+      let uid = identifier?.takeRetainedValue() as String?, !uid.isEmpty
+    else { throw changed }
+    return uid
   }
 
   private func tapFormat() throws -> AudioStreamBasicDescription {

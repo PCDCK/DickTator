@@ -6,7 +6,8 @@ printf '%s\n' 'module AudioFIFO { header "AudioFIFO.h" export * }' > .build/ui/A
 cp Sources/AudioFIFO/include/AudioFIFO.h .build/ui/AudioFIFO/
 xcrun --sdk macosx clang -O2 -c -I Sources/AudioFIFO/include Sources/AudioFIFO/AudioFIFO.c -o .build/ui/AudioFIFO.o
 swiftc -O -parse-as-library -I Sources/CTinyASR -I .build/ui/AudioFIFO .build/ui/AudioFIFO.o \
-  Vendor/lib/libdicktator_core.a Scripts/CheckStudio.swift Sources/DickTator/Audio/Microphones.swift \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Scripts/CheckStudio.plist \
+  Vendor/lib/libdicktator_core.a Scripts/{CheckStudio,CheckProcessAudio}.swift Sources/DickTator/Audio/Microphones.swift \
   Sources/DickTator/Studio/{StudioSession,StudioPlayback,StudioCapture,StudioSources}.swift -o .build/ui/CheckStudio
 .build/ui/CheckStudio
 swiftc -parse-as-library -O -whole-module-optimization -I Sources/CTinyASR -module-name Core -emit-module -emit-object Sources/Core/*.swift \

@@ -173,6 +173,7 @@ impl Studio {
             clock: Mutex::new(Clock {
                 start: None,
                 before: Duration::ZERO,
+                gains: vec![],
             }),
         });
         let (tx, _) = mpsc::sync_channel(0);
@@ -182,7 +183,6 @@ impl Studio {
             tx,
             mode,
             tracks,
-            gain: vec![],
             input: None,
             audio_track: None,
         })

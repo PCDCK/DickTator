@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -252,6 +252,36 @@ impl State {
 struct Clock {
     start: Option<Instant>,
     before: Duration,
+    gains: Vec<Gain>,
+}
+
+// The audio callback can trail the user's mute/unmute action. Keep the level
+// and the last unmute boundary on the same timeline as pause and resume.
+struct Gain {
+    percent: u16,
+    audible_from: Option<Duration>,
+}
+
+impl Gain {
+    fn set(&mut self, percent: u16, now: Duration) {
+        if self.percent == 0 && percent != 0 {
+            self.audible_from = Some(now);
+        }
+        self.percent = percent;
+    }
+
+    fn render(&self, samples: &[f32], channels: usize, rate: u32, end: Duration) -> Vec<f32> {
+        let mut pcm = mixed(samples, self.percent);
+        if let Some(boundary) = self.audible_from {
+            // Include only complete frames captured since unmute. For a
+            // device without timestamps, end is the packet arrival time.
+            let elapsed = end.saturating_sub(boundary).as_nanos();
+            let frames = elapsed * u128::from(rate) / 1_000_000_000;
+            let kept = frames.min((samples.len() / channels) as u128) as usize;
+            pcm[..samples.len() - kept * channels].fill(0.);
+        }
+        pcm
+    }
 }
 
 impl Clock {
@@ -274,15 +304,21 @@ impl Clock {
     ) -> (usize, Duration, bool) {
         let now = self.before + elapsed;
         let span = Duration::from_secs_f64(frames as f64 / f64::from(rate));
-        let Some(age) = age.filter(|age| {
+        let first = age.filter(|age| {
             *age <= Duration::from_secs(30) && *age + Duration::from_millis(20) >= span
-        }) else {
-            return (0, now, false);
+        });
+        // Some drivers occasionally omit timestamps. On resume only keep
+        // complete frames that can fit after the pause, even in that case.
+        // An untimed initial feed can also come from an offline PCM fixture.
+        let age = match (first, self.before.is_zero()) {
+            (None, true) => return (0, now, false),
+            (Some(age), true) => age,
+            (age, false) => age.unwrap_or(span).max(span),
         };
         let skip = (age.saturating_sub(elapsed).as_nanos() * u128::from(rate))
             .div_ceil(1_000_000_000)
             .min(frames as u128) as usize;
-        (skip, (now + span).saturating_sub(age), true)
+        (skip, (now + span).saturating_sub(age), first.is_some())
     }
 }
 
@@ -316,7 +352,6 @@ pub struct Studio {
     tx: SyncSender<record::Packet>,
     mode: Mode,
     tracks: Vec<Track>,
-    gain: Vec<AtomicU16>,
     input: Option<PathBuf>,
     audio_track: Option<u32>,
 }
@@ -354,6 +389,12 @@ impl Studio {
             clock: Mutex::new(Clock {
                 start: Some(Instant::now()),
                 before: Duration::ZERO,
+                gains: (0..config.tracks.len())
+                    .map(|i| Gain {
+                        percent: config.initial_gain.get(i).copied().unwrap_or(100),
+                        audible_from: None,
+                    })
+                    .collect(),
             }),
         });
         let (tx, rx) = mpsc::sync_channel(512);
@@ -361,9 +402,6 @@ impl Studio {
         let input = config.input.clone().filter(|path| !is_subtitle(path));
         let audio_track = config.audio_track;
         let tracks = config.tracks.clone();
-        let gain = (0..tracks.len())
-            .map(|i| AtomicU16::new(config.initial_gain.get(i).copied().unwrap_or(100)))
-            .collect();
         let worker = control.clone();
         thread::Builder::new()
             .name("studio".into())
@@ -410,7 +448,6 @@ impl Studio {
             revision_gate: Mutex::new(()),
             tx,
             mode,
-            gain,
             tracks,
             input,
             audio_track,
@@ -421,13 +458,15 @@ impl Studio {
     /// recognition. A mute keeps the timebase and queues only silence. We
     /// never change the microphone, speaker or other application's volume.
     pub fn set_gain(&self, track: usize, percent: u16) -> bool {
+        let mut clock = self.control.time();
         if !self.mode.streams() || self.stopping() || percent > 200 {
             return false;
         }
-        let Some(gain) = self.gain.get(track) else {
+        let now = clock.duration();
+        let Some(gain) = clock.gains.get_mut(track) else {
             return false;
         };
-        gain.store(percent, Ordering::Release);
+        gain.set(percent, now);
         true
     }
 
@@ -464,7 +503,8 @@ impl Studio {
             return !self.stopping();
         };
         let frames = samples.len() / channels;
-        let (skip, end, timed) = clock.placement(start.elapsed(), age, rate, frames);
+        let elapsed = start.elapsed();
+        let (skip, end, timed) = clock.placement(elapsed, age, rate, frames);
         if frames > 0 && skip == frames {
             return !self.stopping();
         }
@@ -474,9 +514,11 @@ impl Studio {
             channels,
             end,
             timed,
-            samples: mixed(
+            samples: clock.gains[track].render(
                 &samples[skip * channels..],
-                self.gain[track].load(Ordering::Acquire),
+                channels,
+                rate,
+                end.min(clock.before + elapsed),
             ),
         };
         let ok = self.tx.try_send(packet).is_ok();
@@ -597,7 +639,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the pinned speech models"]
-    fn first_packet_obeys_the_mix_before_any_live_control_change() {
+    fn initial_mute_includes_packets_delivered_after_unmuting() {
         let dir = export::create_folder(&std::env::temp_dir()).unwrap();
         let mut config = Config {
             mode: Mode::Record,
@@ -629,6 +671,11 @@ mod tests {
         for track in 0..2 {
             assert!(job.feed(track, 48000, 1, &[0.5; 9600]));
         }
+        // Simulate a backlogged device. This packet was entirely captured
+        // while muted, even though it arrives after the user enables sound.
+        job.control.time().start = Some(Instant::now() - Duration::from_secs(2));
+        assert!(job.set_gain(0, 100));
+        assert!(job.feed_timed(0, 48000, 1, &[0.5; 9600], Some(Duration::from_secs(1)),));
         job.stop();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !job.snapshot().done {
@@ -663,10 +710,36 @@ mod tests {
     }
 
     #[test]
+    fn unmute_keeps_the_tail_of_a_stereo_packet_and_respects_repeated_mutes() {
+        let mut gain = Gain {
+            percent: 0,
+            audible_from: None,
+        };
+        let ms = Duration::from_millis;
+        let stereo = [0.5, -0.5].repeat(480);
+        gain.set(100, ms(105));
+        gain.set(50, ms(106));
+        for end in [95, 105] {
+            assert_eq!(gain.render(&stereo, 2, 48000, ms(end)), vec![0.; 960]);
+        }
+        let out = gain.render(&stereo, 2, 48000, ms(110));
+        assert_eq!(&out[..480], &[0.; 480]);
+        assert_eq!(&out[480..], [0.25, -0.25].repeat(240));
+        gain.set(0, ms(115));
+        assert_eq!(gain.render(&stereo, 2, 48000, ms(120)), vec![0.; 960]);
+        gain.set(100, ms(130));
+        let mono = gain.render(&[0.5; 441], 1, 44100, ms(131));
+        assert_eq!(&mono[..397], &[0.; 397]);
+        assert_eq!(&mono[397..], &[0.5; 44]);
+        assert_eq!(gain.render(&stereo, 2, 48000, ms(140)), stereo);
+    }
+
+    #[test]
     fn resume_cuts_pre_boundary_samples_out_of_a_delayed_device_buffer() {
         let paused = Clock {
             start: None,
             before: Duration::from_secs(8),
+            gains: vec![],
         };
         let elapsed = Duration::from_millis(50);
         let (skip, end, timed) =
@@ -684,5 +757,11 @@ mod tests {
             paused.placement(elapsed, None, 48000, 2400),
             (0, Duration::from_millis(8050), false)
         );
+        for missing in [None, Some(Duration::from_secs(31)), Some(Duration::ZERO)] {
+            assert_eq!(
+                paused.placement(elapsed, missing, 48000, 4800),
+                (2400, Duration::from_millis(8050), false)
+            );
+        }
     }
 }
