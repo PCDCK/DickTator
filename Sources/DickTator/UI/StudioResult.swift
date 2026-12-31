@@ -110,6 +110,7 @@ struct StudioResult: View {
     let hint: String = {
       if job.matches != nil { return "Совпадений нет" }
       if job.snapshot.done { return "Нет распознанных фраз" }
+      if let hint = job.preparationHint { return hint }
       if job.snapshot.loading { return "Загружаю локальные модели…" }
       if job.snapshot.paused { return "На паузе" }
       if job.running { return job.page.streams ? "Ожидаю речь…" : job.activity }

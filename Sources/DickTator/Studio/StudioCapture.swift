@@ -26,6 +26,7 @@ final class StudioPipe: @unchecked Sendable {
     guard rate.isFinite, (8000...192000).contains(rate), let ring = fifo_create(channels)
     else { throw StudioError("Выбери источник звука с частотой от 8 до 192 кГц.") }
     self.ring = ring
+    fifo_enable(ring, false)
     self.index = index
     self.rate = UInt32(rate.rounded())
     self.channels = Int(min(2, channels))
@@ -41,6 +42,7 @@ final class StudioPipe: @unchecked Sendable {
     queue.sync {
       self.session = session
       _ = session.feed(index, rate: rate, channels: channels, pcm: samples, count: 0)
+      fifo_enable(ring, true)
     }
   }
   func push(_ audio: UnsafePointer<AudioBufferList>, frames: UInt32, hostTime: UInt64 = 0) {
@@ -78,7 +80,8 @@ final class StudioPipe: @unchecked Sendable {
   }
 }
 
-private protocol StudioInput: AnyObject {
+protocol StudioInput: AnyObject {
+  func prepare() throws
   func start(_ session: StudioSession) throws
   func check() throws
   func stop()
@@ -108,6 +111,8 @@ private final class StudioMicrophone: StudioInput {
     guard format.commonFormat == .pcmFormatFloat32, format.channelCount > 0 else { throw noInput }
     pipe = try StudioPipe(index: index, rate: format.sampleRate, channels: format.channelCount)
   }
+
+  func prepare() throws {}
 
   func start(_ session: StudioSession) throws {
     pipe.attach(session)
@@ -223,11 +228,18 @@ private final class StudioTap: StudioInput {
     else { throw changed }
     return result
   }
-  func start(_ session: StudioSession) throws {
+  // AudioDeviceStart can wait for the macOS system-audio permission sheet.
+  // Leave the FIFO closed until all selected sources have been prepared.
+  func prepare() throws {
     guard process?.exists != false, let proc else { throw changed }
-    pipe?.attach(session)
     guard AudioDeviceStart(device, proc) == noErr else { throw noTap }
     started = true
+    try check()
+  }
+  func start(_ session: StudioSession) throws {
+    guard started, let pipe else { throw noTap }
+    try check()
+    pipe.attach(session)
   }
   func check() throws {
     let now = try tapFormat()
@@ -254,12 +266,41 @@ private final class StudioTap: StudioInput {
 // consent dialogs which can take an arbitrary amount of time. No default
 // device or system volume is changed.
 final class StudioCapture {
+  typealias MakeInput = (StudioSource, Int) throws -> StudioInput
+  private let makeInput: MakeInput
   private let queue = DispatchQueue(label: "DickTator.studio.devices", qos: .userInitiated)
   private var inputs: [StudioInput] = []
   private var monitor: DispatchSourceTimer?
   private var session: StudioSession?
   private let cancelled = NSLock()
   private var stopping = false
+  private var preparing = true
+
+  init(makeInput: @escaping MakeInput = StudioCapture.device) {
+    self.makeInput = makeInput
+  }
+
+  static func device(_ source: StudioSource, index: Int) throws -> StudioInput {
+    switch source {
+    case .microphone(let uid): return try StudioMicrophone(uid, index: index)
+    case .application(let process):
+      guard #available(macOS 14.2, *) else { throw noTap }
+      return try StudioTap(process, index: index)
+    case .system:
+      guard #available(macOS 14.2, *) else { throw noTap }
+      return try StudioTap(nil, index: index)
+    }
+  }
+
+  // Cancellation and opening the session are mutually exclusive. A pending
+  // system dialog need not finish before the window can return to idle.
+  func cancelPreparation() -> Bool {
+    cancelled.withLock {
+      guard preparing else { return false }
+      stopping = true
+      return true
+    }
+  }
 
   private var isStopping: Bool { cancelled.withLock { stopping } }
 
@@ -270,20 +311,22 @@ final class StudioCapture {
     queue.async { [self] in
       do {
         if !sources.isEmpty { try StudioSource.validate(sources) }
-        for (i, item) in sources.enumerated() {
-          guard !isStopping else { throw StudioError("Запись отменена.") }
-          switch item {
-          case .microphone(let uid):
-            inputs.append(try StudioMicrophone(uid, index: i))
-          case .application(let process):
-            guard #available(macOS 14.2, *) else { throw noTap }
-            inputs.append(try StudioTap(process, index: i))
-          case .system:
-            guard #available(macOS 14.2, *) else { throw noTap }
-            inputs.append(try StudioTap(nil, index: i))
+        // Start taps before opening a microphone or creating any files.
+        // Preserve the original indices for the mixer, WAVs and languages.
+        for microphone in [false, true] {
+          for (i, item) in sources.enumerated() where item.mic == microphone {
+            guard !isStopping else { throw StudioError("Запись отменена.") }
+            let input = try makeInput(item, i)
+            inputs.append(input)
+            guard !isStopping else { throw StudioError("Запись отменена.") }
+            try input.prepare()
           }
         }
-        guard !isStopping else { throw StudioError("Запись отменена.") }
+        let proceed = cancelled.withLock {
+          preparing = false
+          return !stopping
+        }
+        guard proceed else { throw StudioError("Запись отменена.") }
         let session = try StudioSession(config, resources: resources)
         self.session = session
         for input in inputs {

@@ -99,6 +99,18 @@ struct StudioLane: Identifiable, Equatable {
   var capturing: Bool {
     page.streams && running && !stopping && !closing && consent == nil && session != nil
   }
+  var preparingAudio: Bool {
+    page.streams && running && !stopping && !closing &&
+      (consent != nil || (session == nil && capture != nil))
+  }
+  var preparationHint: String? {
+    guard preparingAudio else { return nil }
+    if consent != nil { return "Разреши доступ к микрофону в окне macOS." }
+    if lanes.contains(where: { $0.source?.mic == false }) {
+      return "Подключаю звук. Если macOS запросит доступ, подтверди его в системном окне."
+    }
+    return "Подключаю микрофон…"
+  }
   var activity: String {
     if consent != nil { return "Жду разрешения…" }
     if stopping || snapshot.finishing { return "Завершаю…" }
@@ -125,6 +137,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   private var capture: StudioCapture?
+  private let makeCapture: () -> StudioCapture
   private var player: StudioPlayback?
   private var session: StudioSession?
   private var wav: StudioAudioExport?
@@ -138,8 +151,10 @@ struct StudioLane: Identifiable, Equatable {
   private var suppressResults = false
   private var resources: URL?
 
-  init(_ page: StudioPage, preferences: UserDefaults = .standard, resources: URL? = Bundle.main.resourceURL) {
+  init(_ page: StudioPage, preferences: UserDefaults = .standard,
+       resources: URL? = Bundle.main.resourceURL, makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
     self.page = page
+    self.makeCapture = makeCapture
     self.preferences = preferences
     self.resources = resources
     language = Language(rawValue: preferences.string(forKey: "studio.\(page.rawValue).language") ?? "") ?? .russian
@@ -347,11 +362,11 @@ struct StudioLane: Identifiable, Equatable {
       tracks = config.tracks
       running = true
       snapshot.loading = true
-      let capture = StudioCapture()
+      let capture = makeCapture()
       self.capture = capture
       stateChanged()
       capture.start(config: config, sources: sources, resources: resources) { [weak self] result in
-        guard let self else { return }
+        guard let self, self.capture === capture else { return }
         switch result {
         case .failure(let error):
           if !self.stopping { self.error = error.localizedDescription }
@@ -422,6 +437,13 @@ struct StudioLane: Identifiable, Equatable {
     if consent != nil {
       consent = nil
       running = false
+      stateChanged()
+      return
+    }
+    if preparingAudio, capture?.cancelPreparation() == true {
+      capture = nil
+      running = false
+      clear()
       stateChanged()
       return
     }

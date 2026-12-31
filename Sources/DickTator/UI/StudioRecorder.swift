@@ -5,11 +5,16 @@ struct StudioTransport: View {
   @ObservedObject var job: StudioJob
   @Environment(\.accessibilityReduceMotion) private var still
   private var paused: Bool { job.snapshot.paused }
+  private var action: String {
+    if job.preparingAudio { return "Отмена" }
+    if job.running { return "Стоп" }
+    return job.page == .record ? "Записать" : "Начать"
+  }
   var body: some View {
     HStack(spacing: 18) {
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 7) {
-          Circle().fill(job.running && !paused ? PulsePalette.pink : PulsePalette.sea)
+          Circle().fill(job.running && !job.preparingAudio && !paused ? PulsePalette.pink : PulsePalette.sea)
             .frame(width: 7, height: 7)
           Text(job.activity).font(.system(size: 12, weight: .medium))
         }
@@ -51,11 +56,11 @@ struct StudioTransport: View {
         HStack(spacing: 7) {
           if job.stopping { ProgressView().controlSize(.small) }
           else {
-            Image(systemName: job.running ? "stop.fill" : (job.page == .record
-                  ? "record.circle.fill" : "captions.bubble.fill"))
+            Image(systemName: job.preparingAudio ? "xmark" : job.running ? "stop.fill"
+                  : (job.page == .record ? "record.circle.fill" : "captions.bubble.fill"))
               .font(.system(size: 16, weight: .medium))
           }
-          Text(job.running ? "Стоп" : (job.page == .record ? "Записать" : "Начать"))
+          Text(action)
             .font(.system(size: 14, weight: .semibold))
         }
         .frame(width: job.running ? 98 : 130, height: 41)
@@ -64,7 +69,7 @@ struct StudioTransport: View {
       }
       .buttonStyle(.plain).disabled(job.stopping || job.saving)
       .keyboardShortcut(.return, modifiers: .command)
-      .help(job.running ? "Остановить · ⌘↩" : "Начать · ⌘↩")
+      .help("\(action) · ⌘↩")
     }
     .padding(.horizontal, 22)
     .frame(height: 99)

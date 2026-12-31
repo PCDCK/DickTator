@@ -1,6 +1,19 @@
 import AppKit
 import SwiftUI
 
+private final class PendingAudioInput: StudioInput {
+  let pending = DispatchSemaphore(value: 0)
+  let answer = DispatchSemaphore(value: 0)
+  let closed = DispatchSemaphore(value: 0)
+  func prepare() {
+    pending.signal()
+    precondition(answer.wait(timeout: .now() + 10) == .success)
+  }
+  func start(_ session: StudioSession) { fatalError("Cancelled audio input started") }
+  func check() {}
+  func stop() { closed.signal() }
+}
+
 /// Only this test process changes its appearance. Capture its own views, never the desktop.
 @main @MainActor struct OverlayCheck {
   static let output = URL(fileURLWithPath: ".build/ui/pulse", isDirectory: true)
@@ -191,6 +204,41 @@ import SwiftUI
     print("50,000 subtitles · last cue found, edited and saved without changing any timing")
   }
 
+  static func checkPendingAudio(_ defaults: UserDefaults, _ temp: URL) {
+    let first = PendingAudioInput(), second = PendingAudioInput()
+    var devices = [first, second]
+    let job = StudioJob(.record, preferences: defaults, resources: temp) {
+      let device = devices.removeFirst()
+      return StudioCapture { source, i in
+        precondition(source == .system && i == 0)
+        return device
+      }
+    }
+    job.output = temp.appendingPathComponent("cancelled")
+    job.setSource(nil, index: 0)
+    job.setSource(.system, index: 1)
+    job.start()
+    precondition(first.pending.wait(timeout: .now() + 5) == .success)
+    precondition(job.preparingAudio && job.preparationHint != nil && !job.capturing)
+    job.stop()
+    precondition(!job.running && !job.stopping && job.preparationHint == nil)
+    // The first dialog returns after a second attempt has already started.
+    job.start()
+    precondition(second.pending.wait(timeout: .now() + 5) == .success)
+    first.answer.signal()
+    precondition(first.closed.wait(timeout: .now() + 5) == .success)
+    wait(0.05)
+    precondition(job.preparingAudio && !job.capturing && job.error.isEmpty)
+    job.suspend()
+    precondition(!job.running && !job.stopping)
+    second.answer.signal()
+    precondition(second.closed.wait(timeout: .now() + 5) == .success)
+    wait(0.05)
+    precondition(!job.running && job.error.isEmpty && !job.capturing)
+    precondition(!FileManager.default.fileExists(atPath: job.output.path))
+    print("Pending audio consent · cancel, retry, late response and suspend left no recording")
+  }
+
   static func checkJobs() throws {
     let name = "DickTator.Jobs." + UUID().uuidString
     let defaults = UserDefaults(suiteName: name)!
@@ -205,6 +253,7 @@ import SwiftUI
                                  withDestinationURL: URL(fileURLWithPath: "Vendor/Models"))
     try manager.createSymbolicLink(at: temp.appendingPathComponent("Models"),
                                  withDestinationURL: URL(fileURLWithPath: ".build/Models"))
+    checkPendingAudio(defaults, temp)
     let job = StudioJob(.text, preferences: defaults, resources: temp)
     let setup = StudioJob(.record, preferences: defaults, resources: temp)
     setup.mix(index: 0, percent: 50, muted: true)

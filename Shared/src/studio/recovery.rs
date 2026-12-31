@@ -128,6 +128,57 @@ mod tests {
     use crate::studio::{AudioExport, Correction, Studio, export::Wave};
 
     #[test]
+    fn recovery_spans_an_hour_boundary_when_only_one_track_rolled_over() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let tracks = ["ru", "en"].map(|lang| Track {
+            name: lang.into(),
+            language: lang.into(),
+        });
+        // Create a short second part for track 1. Track 2 stopped 100 ms
+        // before the split. Extend the two header-only WAVs without having
+        // to generate an actual hour of PCM in this unit test.
+        let mut tail = Wave::new(&dir, 0, 8000, 1).unwrap();
+        tail.write(&[0.25; 800]).unwrap();
+        tail.finish().unwrap();
+        fs::rename(
+            dir.join(export::wave_name(0, 1)),
+            dir.join(export::wave_name(0, 2)),
+        )
+        .unwrap();
+        for (i, ms) in [HOUR, HOUR - 100].into_iter().enumerate() {
+            Wave::new(&dir, i, 8000, 1).unwrap().finish().unwrap();
+            let n = (ms * 16) as u32;
+            let mut file = File::options()
+                .write(true)
+                .open(dir.join(export::wave_name(i, 1)))
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().len(), 44);
+            file.seek(SeekFrom::Start(4)).unwrap();
+            file.write_all(&(n + 36).to_le_bytes()).unwrap();
+            file.seek(SeekFrom::Start(40)).unwrap();
+            file.write_all(&n.to_le_bytes()).unwrap();
+            file.set_len(u64::from(n) + 44).unwrap();
+        }
+        let mut recovery = Recovery::default();
+        recovery.save(&dir, HOUR - 2000, &tracks, &[]).unwrap();
+        let project = Studio::open_project(recovery.last.as_ref().unwrap()).unwrap();
+        assert_eq!(project.snapshot().duration_ms, HOUR + 100);
+        for (track, expected) in [(Some(0), 0.25), (Some(1), 0.), (None, 0.125)] {
+            for start in [HOUR - 200, HOUR + 20] {
+                let mut player = project.playback(start, track).unwrap();
+                let mut audio = vec![0.; 32768];
+                let frames = player.read(&mut audio).unwrap();
+                assert_eq!(frames as u64, (HOUR + 100 - start) * 48);
+                assert!((audio[frames * 2 - 800] - expected).abs() < 0.0001);
+                assert_eq!(player.read(&mut audio).unwrap(), 0);
+            }
+        }
+        assert!(!dir.join(export::wave_name(1, 2)).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unequal_flushed_tails_keep_the_longest_audio_and_pad_only_the_derived_output() {
         let dir = export::create_folder(&std::env::temp_dir()).unwrap();
         let mut recovery = Recovery::default();

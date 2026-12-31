@@ -49,6 +49,8 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
 3. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
+When both a microphone and app audio are selected, DickTator connects the apps first. While macOS waits for approval, DickTator keeps the microphone off and creates no recording folder. Choose **Отмена** (Cancel) to stop setup. Approving the system prompt later will not start a recording. Press **Записать** (Record) again to start.
+
 ## Record a bilingual conversation
 
 1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB.

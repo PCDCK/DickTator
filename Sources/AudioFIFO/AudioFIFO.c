@@ -6,7 +6,7 @@
 enum { capacity = 32, limit = 8192 };
 struct AudioFIFO {
     atomic_uint write, read;
-    atomic_bool failed, cancelled;
+    atomic_bool failed, cancelled, enabled;
     unsigned channels, length[capacity];
     uint64_t host_time[capacity];
     float samples[];
@@ -21,17 +21,19 @@ AudioFIFO *fifo_create(unsigned channels) {
         atomic_init(&q->read, 0);
         atomic_init(&q->failed, false);
         atomic_init(&q->cancelled, false);
+        atomic_init(&q->enabled, true);
     }
     return q;
 }
 void fifo_destroy(AudioFIFO *q) { free(q); }
+void fifo_enable(AudioFIFO *q, bool enabled) { atomic_store(&q->enabled, enabled); }
 bool fifo_failed(AudioFIFO *q) { return atomic_load(&q->failed); }
 void fifo_cancel(AudioFIFO *q) { atomic_store(&q->cancelled, true); }
 bool fifo_cancelled(AudioFIFO *q) { return atomic_load(&q->cancelled); }
 unsigned fifo_count(AudioFIFO *q) { return atomic_load(&q->write); }
 
 void fifo_push_tap(AudioFIFO *q, const AudioBufferList *source, uint64_t host_time) {
-    if (!source || !source->mNumberBuffers) return;
+    if (!atomic_load(&q->enabled) || !source || !source->mNumberBuffers) return;
     const AudioBuffer *first = &source->mBuffers[0];
     if (!first->mData || !first->mDataByteSize) return;
     // An aggregate device may pack the tap's stereo signal differently.
@@ -50,7 +52,7 @@ void fifo_push(AudioFIFO *q, const AudioBufferList *source, unsigned frames) {
 }
 
 void fifo_push_at(AudioFIFO *q, const AudioBufferList *source, unsigned frames, uint64_t host_time) {
-    if (!frames || fifo_cancelled(q) || fifo_failed(q)) return;
+    if (!atomic_load(&q->enabled) || !frames || fifo_cancelled(q) || fifo_failed(q)) return;
     unsigned w = atomic_load_explicit(&q->write, memory_order_relaxed);
     unsigned slot = w % capacity;
     const bool packed = source->mNumberBuffers == 1 && source->mBuffers[0].mNumberChannels == q->channels;
