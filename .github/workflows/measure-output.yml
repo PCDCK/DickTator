@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify source and the exact portable executable from the fork
+      - name: Verify the exact portable executable from the fork
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -30,16 +30,26 @@ jobs:
       - name: Create one Microsoft-signed virtual output on this ephemeral host
         shell: pwsh
         run: ./.github/output-check/VirtualOutput.ps1
-      - name: Measure two independent players using the native process capture code
-        shell: pwsh
+      - name: Measure the actual release EXE with two separate voices and frequencies
+        shell: powershell
         run: |
-          rustup toolchain install 1.101.0 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install Rust' }
-          ./Windows/Build.ps1 -PrepareOnly
-          Push-Location Windows
-          try {
-            cargo test --target x86_64-pc-windows-msvc --release --locked -- --ignored --exact desktop::loopback::check::process_capture --nocapture | Tee-Object -FilePath signal.log
-            if ($LASTEXITCODE -ne 0 -or !(Select-String -Path signal.log -SimpleMatch 'Isolated two playing process trees')) {
-              throw 'Both active processes have to pass signal validation'
-            }
-          } finally { Pop-Location }
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP 'two-signals'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Add-Type -AssemblyName System.Speech
+          $speech = @(
+            'Hello, how are you? The weather is nice today. This is a test of local voice recognition.',
+            'Please send me a message. I will travel to London by train tomorrow. Thank you for your help.'
+          )
+          for ($i=0; $i -lt 2; $i++) {
+            $tts=New-Object System.Speech.Synthesis.SpeechSynthesizer
+            try {
+              $voices = @($tts.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'en' })
+              $tts.SelectVoice($voices[$i % $voices.Count].VoiceInfo.Name)
+              $tts.SetOutputToWaveFile((Join-Path $out "speech-$i.wav"))
+              $tts.Speak($speech[$i])
+              $tts.SetOutputToNull()
+            } finally { $tts.Dispose() }
+          }
+          python -u .github/output-check/players.py
+          if ($LASTEXITCODE -ne 0) { throw "Native process audio check failed" }
