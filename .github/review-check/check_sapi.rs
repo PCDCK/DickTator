@@ -59,18 +59,18 @@ fn main() -> Result<()> {
         "hello how are you the weather is nice today this is a test of local voice recognition";
     let mut lang_bad = 0;
     let mut text_bad = 0;
-    // Every millisecond position of a Silero frame. Try the exact 16 kHz
+    // Four Silero frames around the captured alignment. Try the exact 16 kHz
     // samples and a first-order 48k loopback resampling approximation.
-    let trials = 64;
+    let trials = 128;
     for trial in 0..trials {
-        let lead = 6700 + trial % 32;
+        let lead = 6740 + trial;
         let mut pcm = vec![0f32; lead * 16];
         for (j, x) in pcm.iter_mut().enumerate().take((lead - 500) * 16) {
             if j < 2400 * 16 || j >= 3880 * 16 {
                 *x = 0.073 * (std::f32::consts::TAU * 520. * ((j % 16000) as f32) / 16000.).sin();
             }
         }
-        if trial < 32 {
+        if trial % 2 == 0 {
             pcm.extend_from_slice(&input)
         } else {
             pcm.extend(input.windows(2).map(|b| (b[0] * 2. + b[1]) / 3.));
@@ -130,7 +130,7 @@ fn main() -> Result<()> {
         if text != first {
             text_bad += 1
         }
-        if !language || text != first || trial % 8 == 0 {
+        if !language || text != first || trial % 24 == 0 {
             let times: Vec<_> = cues
                 .iter()
                 .map(|c| {
