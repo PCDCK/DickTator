@@ -15,6 +15,32 @@ type Saved = Result<PathBuf, &'static str>;
 type Probed = Result<Vec<MediaTrack>, &'static str>;
 
 #[derive(Default)]
+pub struct Notice {
+    pub text: String,
+    pub success: bool,
+}
+
+impl From<&str> for Notice {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            success: false,
+        }
+    }
+}
+
+impl Notice {
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.success = false;
+    }
+    pub fn confirm(&mut self, text: String) {
+        self.text = text;
+        self.success = true;
+    }
+}
+
+#[derive(Default)]
 pub struct Media {
     pub tracks: Vec<MediaTrack>,
     pub selected: Option<usize>,
@@ -59,7 +85,7 @@ pub struct Project {
     pub stopping: bool,
     pub session: Option<Session>,
     pub tracks: Vec<Track>,
-    pub notice: String,
+    pub notice: Notice,
     pub signal: Signal,
     pub result: Transcript,
     pub search: Search,
@@ -122,7 +148,7 @@ impl Project {
             stopping: false,
             session: None,
             tracks: vec![],
-            notice: String::new(),
+            notice: Notice::default(),
             signal: Signal::default(),
             result: Transcript::default(),
             search: Search::default(),
@@ -366,7 +392,7 @@ impl Project {
             file_streams: self.mode == Mode::File && self.media.tracks.len() > 1,
             multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
-            message: !self.notice.is_empty() || !self.playback_error.is_empty(),
+            message: !self.notice.text.is_empty() || !self.playback_error.is_empty(),
         }
     }
 
@@ -549,7 +575,7 @@ impl Project {
                     if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) {
                         self.state = studio.snapshot();
                         if let Some(name) = &self.state.revision {
-                            self.notice = format!("Копия сохранена · {name}");
+                            self.notice.confirm(format!("Копия сохранена · {name}"));
                         }
                     }
                     self.filter();
@@ -622,7 +648,7 @@ impl Project {
             self.result = Transcript::from_cues(self.mode, &self.tracks, &studio.cues(), &[]);
             if !state.error.is_empty() {
                 if state.error != "Обработка отменена" {
-                    self.notice = state.error.clone();
+                    self.notice = state.error.as_str().into();
                 }
             } else if state.count == 0 {
                 self.notice = if self.mode.streams() && state.meters.iter().all(|m| !m.active) {
@@ -639,7 +665,7 @@ impl Project {
                     .map(|(track, _)| track.name.clone())
                     .collect::<Vec<_>>();
                 if !quiet.is_empty() {
-                    self.notice = format!("Без звука · {}", quiet.join(", "));
+                    self.notice = format!("Без звука · {}", quiet.join(", ")).as_str().into();
                 }
             }
         } else if !self.discard && draft_changed {

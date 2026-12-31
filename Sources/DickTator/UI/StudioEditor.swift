@@ -42,7 +42,7 @@ struct StudioEditor: View {
           Spacer()
           Button("Вернуть исходный текст", action: job.resetPhrase)
             .buttonStyle(.plain).foregroundStyle(p.secondary)
-            .disabled(job.corrections[index] == nil)
+            .disabled(job.translationProgress != nil || job.corrections[index] == nil)
         }
         field("Оригинал · " + code, key: \.original)
         field("Перевод · " + (code == "RU" ? "EN" : "RU"), key: \.translated)
@@ -57,13 +57,15 @@ struct StudioEditor: View {
       HStack(spacing: 12) {
         Spacer()
         Button("Отмена") {
-          if job.corrections.isEmpty { job.endEditing() }
+          if job.translationProgress != nil { job.translateGaps() }
+          else if job.corrections.isEmpty { job.endEditing() }
           else { discarding = true }
         }
         .buttonStyle(PulseButton()).keyboardShortcut(.cancelAction)
+          .help(job.translationProgress == nil ? "Выйти из редактора" : "Остановить перевод")
         Button(job.saving ? "Сохраняю…" : "Сохранить копию", action: job.saveCorrections)
           .buttonStyle(PulseButton(primary: true)).keyboardShortcut("s", modifiers: .command)
-          .disabled(job.corrections.isEmpty)
+          .disabled(job.translationProgress != nil || job.corrections.isEmpty)
       }
       .frame(height: 62).padding(.horizontal, 16)
     }
@@ -85,7 +87,7 @@ struct StudioEditor: View {
     }
     .buttonStyle(.plain)
     .keyboardShortcut(previous ? "[" : "]", modifiers: .command)
-    .disabled(!job.history.indices.contains(destination))
+    .disabled(job.translationProgress != nil || !job.history.indices.contains(destination))
     .accessibilityLabel(previous ? "Предыдущая фраза" : "Следующая фраза")
   }
 
@@ -94,7 +96,16 @@ struct StudioEditor: View {
       get: { job.draft?[keyPath: key] ?? "" },
       set: { job.update(key, value: $0) })
     return VStack(alignment: .leading, spacing: 6) {
-      Text(title).foregroundStyle(key == \.original ? p.secondary : p.mint)
+      HStack {
+        Text(title).foregroundStyle(key == \.original ? p.secondary : p.mint)
+        if key == \.translated {
+          Spacer()
+          Button(job.translationProgress ?? "Перевести пустые поля", action: job.translateGaps)
+            .buttonStyle(.plain).foregroundStyle(p.accent).monospacedDigit()
+            .help(job.translationProgress != nil ? "Остановить перевод без изменений"
+                  : "Перевести все фразы без перевода. Заполненные поля сохранятся.")
+        }
+      }
       TextEditor(text: text)
         .font(.system(size: 15)).scrollContentBackground(.hidden)
         .frame(minHeight: 40, maxHeight: .infinity)
@@ -102,6 +113,7 @@ struct StudioEditor: View {
         .background(p.surface, in: RoundedRectangle(cornerRadius: 9))
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(p.border) }
         .accessibilityLabel(title)
+        .disabled(job.translationProgress != nil)
         .id(index)
     }
   }

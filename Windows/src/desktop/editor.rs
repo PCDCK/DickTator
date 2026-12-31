@@ -6,7 +6,7 @@ use super::{
     project::{Project, timestamp},
     ui::Ui,
 };
-use dicktator_core::studio::{Correction, Cue, Mode};
+use dicktator_core::studio::{Correction, Cue, Mode, SuggestionJob};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
 
@@ -14,6 +14,8 @@ pub struct Editor {
     cues: Vec<Cue>,
     index: usize,
     changes: BTreeMap<usize, Correction>,
+    translation: Option<SuggestionJob>,
+    progress: String,
 }
 
 impl Editor {
@@ -22,7 +24,10 @@ impl Editor {
     }
 
     fn update(&mut self, original: String, translated: String) {
-        let index = self.index;
+        self.set(self.index, original, translated);
+    }
+
+    fn set(&mut self, index: usize, original: String, translated: String) {
         let cue = &self.cues[index];
         if original == cue.original && translated == cue.translated {
             self.changes.remove(&index);
@@ -53,6 +58,7 @@ impl Editor {
 
     pub fn render(&self, ui: &Ui, job: &Project) {
         let i = self.index;
+        let locked = job.busy() || self.translation.is_some();
         let cue = &self.cues[i];
         let track = &job.tracks[cue.track];
         let ru = track.language == "ru";
@@ -86,7 +92,7 @@ impl Editor {
             if ui.read(id).replace("\r\n", "\n") != *value {
                 ui.title(id, &value.replace('\n', "\r\n"));
             }
-            ui.enable(id, !job.busy());
+            ui.enable(id, !locked);
         }
         ui.title(
             EDIT_INFO,
@@ -96,10 +102,19 @@ impl Editor {
                 "Выбери папку для копии с текстом и субтитрами. Звук в копию не входит."
             },
         );
-        ui.enable(PREVIOUS, !job.busy() && i > 0);
-        ui.enable(NEXT, !job.busy() && i + 1 < self.cues.len());
+        ui.enable(PREVIOUS, !locked && i > 0);
+        ui.enable(NEXT, !locked && i + 1 < self.cues.len());
         ui.enable(REPLAY, job.reviewable() && !job.busy());
-        ui.enable(DISCARD, !job.busy());
+        ui.enable(DISCARD, !locked);
+        ui.enable(SUGGEST, !job.busy());
+        ui.title(
+            SUGGEST,
+            if self.translation.is_some() {
+                &self.progress
+            } else {
+                "Перевести пустые поля"
+            },
+        );
         ui.title(
             SAVE_COPY,
             if job.busy() {
@@ -108,7 +123,7 @@ impl Editor {
                 "Сохранить копию"
             },
         );
-        if job.busy() {
+        if locked {
             ui.enable(SAVE_COPY, false);
             ui.enable(RESET_PHRASE, false);
         } else {
@@ -118,6 +133,50 @@ impl Editor {
 }
 
 impl Project {
+    pub fn translating_gaps(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|e| e.translation.is_some())
+    }
+
+    pub fn poll_translation(&mut self) -> bool {
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
+        let Some(worker) = editor.translation.as_mut() else {
+            return false;
+        };
+        let state = worker.poll();
+        if !state.done {
+            let title = format!("Стоп · {} / {}", state.completed, state.total);
+            if editor.progress == title {
+                return false;
+            }
+            editor.progress = title;
+            return true;
+        }
+        editor.translation = None;
+        if !state.error.is_empty() {
+            self.notice = state.error.into();
+            return true;
+        }
+        self.notice.confirm(format!(
+            "Заполнено переводов · {} из {}",
+            state.suggestions.len(),
+            state.total
+        ));
+        for suggestion in state.suggestions {
+            let i = suggestion.index;
+            let original = editor
+                .changes
+                .get(&i)
+                .map_or(&editor.cues[i].original, |c| &c.original)
+                .clone();
+            editor.set(i, original, suggestion.translated);
+        }
+        true
+    }
+
     fn has_recording(&self) -> bool {
         self.mode == Mode::Record || self.state.restored.as_ref().is_some_and(|r| r.audio)
     }
@@ -150,6 +209,8 @@ impl Project {
             cues,
             index,
             changes: BTreeMap::new(),
+            translation: None,
+            progress: String::new(),
         });
         self.go_to(index);
         true
@@ -172,7 +233,7 @@ impl Project {
     }
 
     pub fn editor_action(&mut self, ui: &Ui, id: i32, capturing: bool) -> bool {
-        if self.busy() {
+        if self.busy() || (self.translating_gaps() && !matches!(id, SUGGEST | REPLAY)) {
             return false;
         }
         let Some(editor) = &mut self.editor else {
@@ -218,9 +279,13 @@ impl Project {
                 self.pause_playback();
                 self.notice.clear();
             }
-            SAVE_COPY => {
+            SAVE_COPY | SUGGEST => {
+                if id == SUGGEST && editor.translation.take().is_some() {
+                    self.notice.clear();
+                    return true;
+                }
                 editor.read(ui);
-                if !editor.pending() {
+                if id == SAVE_COPY && !editor.pending() {
                     return false;
                 }
                 if let Some(bad) = editor
@@ -234,6 +299,23 @@ impl Project {
                     return true;
                 }
                 let patches = editor.changes.values().cloned().collect::<Vec<_>>();
+                if id == SUGGEST {
+                    let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
+                        return false;
+                    };
+                    self.notice.clear();
+                    self.playback_error.clear();
+                    match crate::recognition::assets()
+                        .and_then(|assets| studio.suggest(assets.translations, &patches))
+                    {
+                        Ok(job) => {
+                            editor.progress = "Остановить".into();
+                            editor.translation = Some(job);
+                        }
+                        Err(error) => self.notice = error.into(),
+                    }
+                    return true;
+                }
                 self.pause_playback();
                 let dest = if self.has_recording() {
                     None
@@ -273,6 +355,8 @@ mod tests {
             ],
             index: 0,
             changes: BTreeMap::new(),
+            translation: None,
+            progress: String::new(),
         };
         editor.update("После".into(), "After".into());
         editor.index = 1;

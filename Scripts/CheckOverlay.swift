@@ -244,9 +244,33 @@ import SwiftUI
     files.resetPhrase()
     precondition(files.corrections.isEmpty)
     if fromWindows == nil {
+      files.translateGaps()
+      precondition(files.translationProgress == nil && !files.error.isEmpty)
+      files.edit(at: 0)
+      files.update(\.translated, value: "Manual translation")
+      files.edit(at: entry)
+      files.update(\.original, value: "The weather is nice today.")
+      files.update(\.translated, value: "")
+      files.translateGaps()
+      precondition(files.translationProgress != nil)
+      files.translateGaps() // cancel before polling, then immediately retry
+      precondition(files.translationProgress == nil && files.draft?.translated == "")
+      files.translateGaps()
+      let until = Date().addingTimeInterval(20)
+      while files.translationProgress != nil && Date() < until { wait(0.04) }
+      precondition(files.draft?.translated.lowercased().contains("погод") == true, files.error)
+      precondition(files.corrections[0]?.translated == "Manual translation")
+      precondition(files.history[entry] == cue && files.snapshot.revision == nil)
+      print("Translation of gaps, cancellation and manual drafts OK")
       files.update(\.translated, value: "Прогноз погоды")
+      // Passing a file as a directory must leave all drafts intact for retry.
+      files.persistCorrections(to: manifest)
+      while files.saving && Date() < until { wait(0.05) }
+      precondition(!files.error.isEmpty && files.editing == entry && !files.confirmed)
+      precondition(files.history[entry] == cue && files.draft?.translated == "Прогноз погоды")
       files.persistCorrections(to: temp)
-      while files.saving && Date() < deadline { wait(0.05) }
+      while files.saving && Date() < until { wait(0.05) }
+      precondition(files.confirmed && files.corrections.isEmpty)
       precondition(files.history[entry].translated == "Прогноз погоды")
       precondition(files.snapshot.revision != nil && files.snapshot.folder != temp.path)
       precondition(files.query.isEmpty && files.matches == nil)
@@ -261,8 +285,12 @@ import SwiftUI
     files.query = "погод"
     files.edit(at: 0)
     files.update(\.original, value: "Forget on suspend")
+    files.update(\.translated, value: "")
+    files.translateGaps()
+    precondition(files.translationProgress != nil)
     files.suspend()
     wait(0.25)
+    precondition(files.translationProgress == nil)
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")

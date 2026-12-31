@@ -62,13 +62,20 @@ impl Workspace {
     pub fn timer_needed(&self) -> bool {
         self.busy()
             || self.copied_at.is_some()
-            || self
-                .jobs
-                .iter()
-                .any(|j| j.player.is_some() || j.search.pending.is_some() || j.media.probing())
+            || self.jobs.iter().any(|j| {
+                j.player.is_some()
+                    || j.search.pending.is_some()
+                    || j.media.probing()
+                    || j.translating_gaps()
+            })
     }
     pub fn streaming(&self) -> bool {
         self.jobs[..2].iter().any(|p| p.running)
+    }
+    pub fn translating_selection(&self) -> bool {
+        self.jobs
+            .get(self.index())
+            .is_some_and(Project::translating_gaps)
     }
     pub fn can_pause(&self) -> bool {
         self.jobs[..2].iter().any(Project::capturing)
@@ -94,21 +101,32 @@ impl Workspace {
             self.render(ui, true);
         }
     }
-    pub fn stop_all(&mut self) {
+    pub fn finish_for_quit(&mut self) {
         for job in &mut self.jobs {
+            // Uncommitted edits have been explicitly discarded. Keep drafts
+            // being saved until the writer reports success.
+            if job.save.is_none() {
+                job.editor = None;
+            }
             job.pause_playback();
             job.stop();
         }
     }
-    pub fn confirm_quit(&mut self, ui: &Ui) -> bool {
-        use windows_sys::core::w;
+    pub fn show_unsaved(&mut self, ui: &Ui) -> bool {
         let pending = self
             .jobs
             .iter()
             .position(|job| !job.busy() && job.editor.as_ref().is_some_and(|e| e.pending()));
-        let Some(i) = pending else { return true };
+        let Some(i) = pending else { return false };
         self.select(RECORD + i as i32, ui);
         ui.show();
+        true
+    }
+    pub fn confirm_quit(&mut self, ui: &Ui) -> bool {
+        use windows_sys::core::w;
+        if !self.show_unsaved(ui) {
+            return true;
+        }
         unsafe {
             MessageBoxW(
                 ui.main,
@@ -274,7 +292,7 @@ impl Workspace {
         if job.editor.is_some() {
             match id {
                 ORIGINAL | TRANS => {
-                    if notification == EN_CHANGE && !job.busy() {
+                    if notification == EN_CHANGE && !job.busy() && !job.translating_gaps() {
                         if let Some(editor) = &mut job.editor {
                             editor.read(ui);
                         }
@@ -490,7 +508,7 @@ impl Workspace {
                 ui.title(TYPED, "");
             }
             TYPED if notification == EN_CHANGE && self.page == TEXT => {
-                if !job.state.done && job.notice.is_empty() {
+                if !job.state.done && job.notice.text.is_empty() {
                     return;
                 }
                 job.clear();
@@ -516,6 +534,9 @@ impl Workspace {
         }
         let i = self.index();
         for (index, job) in self.jobs.iter_mut().enumerate() {
+            if job.poll_translation() && index == i {
+                changed = true;
+            }
             if job.poll_media() && index == i {
                 changed = true;
             }
@@ -653,6 +674,7 @@ impl Workspace {
         layout::apply(ui.main, screen, false);
         let signal = paint::Signal {
             active,
+            confirmed: job.notice.success && job.playback_error.is_empty(),
             ..job.signal
         };
         paint::update_signal(ui.main, signal);
@@ -865,7 +887,7 @@ fn controls(ui: &Ui, job: &Project) {
     ui.title(
         MESSAGE,
         if job.playback_error.is_empty() {
-            &job.notice
+            &job.notice.text
         } else {
             &job.playback_error
         },

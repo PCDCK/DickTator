@@ -97,7 +97,7 @@ struct StudioCorrection: Codable, Equatable, Sendable {
 final class StudioSession: @unchecked Sendable {
   private let handle: OpaquePointer
 
-  private static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
+  fileprivate static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
     guard let pointer else { return "" }
     defer { studio_string_free(pointer) }
     return String(cString: pointer)
@@ -150,6 +150,15 @@ final class StudioSession: @unchecked Sendable {
     }
   }
 
+  func suggest(_ edits: [StudioCorrection], models: URL) throws -> StudioSuggestions {
+    let json = String(decoding: try JSONEncoder().encode(edits), as: UTF8.self)
+    var error: UnsafeMutablePointer<CChar>?
+    guard let task = studio_suggest(handle, models.path, json, &error) else {
+      throw StudioError(Self.take(error))
+    }
+    return StudioSuggestions(task)
+  }
+
   func pause(_ paused: Bool) { studio_pause(handle, paused) }
   func gain(_ percent: UInt16, track: Int) -> Bool { studio_set_gain(handle, track, percent) }
   func playback(at ms: Int, track: Int) throws -> StudioPlayer {
@@ -163,6 +172,28 @@ final class StudioSession: @unchecked Sendable {
   }
   func stop() { studio_stop(handle, nil) }
   func fail(_ reason: String) { studio_stop(handle, reason) }
+}
+
+// Holds a snapshot of the draft, independent of playback and the saved project.
+final class StudioSuggestions {
+  struct Status: Decodable {
+    struct Entry: Decodable {
+      let index: Int
+      let translated: String
+    }
+    let completed: Int
+    let total: Int
+    let done: Bool
+    let error: String
+    let suggestions: [Entry]
+  }
+  private let handle: OpaquePointer
+  fileprivate init(_ handle: OpaquePointer) { self.handle = handle }
+  deinit { studio_suggestions_free(handle) }
+  func poll() throws -> Status {
+    let json = StudioSession.take(studio_suggestions_poll(handle))
+    return try JSONDecoder().decode(Status.self, from: Data(json.utf8))
+  }
 }
 
 // One worker owns this reader. Counts *frames* of stereo, unlike feed()

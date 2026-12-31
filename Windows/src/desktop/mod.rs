@@ -318,6 +318,11 @@ impl App {
             }
         }
         if self.quitting && !self.studio.busy() {
+            if self.studio.show_unsaved(&self.ui) {
+                self.quitting = false;
+                self.update_studio();
+                return;
+            }
             unsafe {
                 PostQuitMessage(0);
             }
@@ -426,7 +431,7 @@ impl App {
         }
         self.quitting = true;
         self.reset();
-        self.studio.stop_all();
+        self.studio.finish_for_quit();
         if self.studio.busy() {
             self.timer(100);
         } else {
@@ -471,7 +476,7 @@ impl App {
             }
             RECORD..=layout::TRAY_PAUSE
             | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::SAVE_COPY => {
+            | layout::EDIT..=layout::SUGGEST => {
                 self.studio.action(&self.ui, id, notification);
                 self.update_studio();
             }
@@ -535,6 +540,10 @@ impl App {
             && unsafe { IsChild(self.ui.main, msg.hwnd) } != 0
         {
             if msg.wParam == VK_ESCAPE as usize && layout::get().screen.expanded {
+                if self.studio.translating_selection() {
+                    self.action(layout::SUGGEST, 0);
+                    return true;
+                }
                 self.action(
                     if layout::get().screen.editing {
                         layout::DISCARD

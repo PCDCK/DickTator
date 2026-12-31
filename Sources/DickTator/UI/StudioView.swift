@@ -161,19 +161,17 @@ struct StudioDesk: View {
         } else if job.page == .file { fileInput }
         else { textInput }
       }
-      if !job.error.isEmpty || !job.message.isEmpty || !job.playbackError.isEmpty {
-        feedback
-      }
+      if let text = job.feedback { feedback(text) }
       StudioResult(job: job)
     }
     .padding(.horizontal, 27).padding(.top, 23).padding(.bottom, 24)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
-  private var feedback: some View {
+  private func feedback(_ text: String) -> some View {
     HStack(spacing: 8) {
-      Image(systemName: "exclamationmark.triangle.fill")
-      Text(job.playbackError.isEmpty ? (job.error.isEmpty ? job.message : job.error) : job.playbackError)
+      Image(systemName: job.confirmed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+      Text(text)
         .fixedSize(horizontal: false, vertical: true).font(.system(size: 12, weight: .medium))
       Spacer(minLength: 0)
       if job.error.contains("микрофон") && !PermissionManager.microphone {
@@ -185,7 +183,7 @@ struct StudioDesk: View {
       }
       .buttonStyle(.plain).accessibilityLabel("Закрыть сообщение")
     }
-    .foregroundStyle(p.warning)
+    .foregroundStyle(job.confirmed ? p.mint : p.warning)
   }
 
   private var fileInput: some View {

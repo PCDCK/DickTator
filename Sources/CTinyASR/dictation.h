@@ -24,6 +24,11 @@ char *studio_audio_tracks(const char *path, char **error);
 char *studio_text(const studio_handle *, bool translated);
 char *studio_export(const studio_handle *, const char *folder);
 char *studio_revise(const studio_handle *, const char *json, const char *folder);
+// Poll from one thread until done. Free to cancel or after the terminal poll.
+typedef struct studio_suggestions studio_suggestions;
+studio_suggestions *studio_suggest(const studio_handle *, const char *root, const char *json, char **error);
+char *studio_suggestions_poll(studio_suggestions *);
+void studio_suggestions_free(studio_suggestions *);
 bool studio_set_gain(const studio_handle *, size_t track, uint16_t percent);
 void studio_pause(const studio_handle *, bool paused);
 void studio_stop(const studio_handle *, const char *error);

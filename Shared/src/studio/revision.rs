@@ -19,7 +19,7 @@ pub struct Correction {
 const INVALID: &str = "Проверь правки. У каждой фразы должен быть оригинал.";
 const DESTINATION: &str = "Выбери папку для исправленной копии.";
 
-fn line(value: &str) -> Result<String> {
+pub(super) fn line(value: &str) -> Result<String> {
     if value.len() > 32 * 1024 || value.contains('\0') {
         return Err("Проверь длину и символы в исправленной фразе.");
     }
@@ -33,7 +33,7 @@ fn line(value: &str) -> Result<String> {
     Ok(text)
 }
 
-fn apply(cues: &mut [Cue], edits: &[Correction]) -> Result<()> {
+pub(super) fn apply(cues: &mut [Cue], edits: &[Correction]) -> Result<bool> {
     let mut seen = BTreeSet::new();
     let mut changed = false;
     for edit in edits {
@@ -50,10 +50,7 @@ fn apply(cues: &mut [Cue], edits: &[Correction]) -> Result<()> {
         cue.original = original;
         cue.translated = translated;
     }
-    if !changed {
-        return Err("Нет изменений для сохранения.");
-    }
-    Ok(())
+    Ok(changed)
 }
 
 impl Studio {
@@ -76,7 +73,9 @@ impl Studio {
             };
             (state.cues.clone(), state.view.duration_ms, recording)
         };
-        apply(&mut cues, edits)?;
+        if !apply(&mut cues, edits)? {
+            return Err("Нет изменений для сохранения.");
+        }
         // When there's audio, keep the new playable manifest beside its WAVs.
         // The subfolder is a text-only export that can be shared separately.
         let parent = recording.as_deref().or(destination).ok_or(DESTINATION)?;

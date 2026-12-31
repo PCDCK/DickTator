@@ -47,12 +47,14 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var matches: [StudioSnapshot.Cue]?
   @Published private(set) var editing: Int?
   @Published private(set) var corrections: [Int: StudioCorrection] = [:]
+  @Published private(set) var translationProgress: String?
   @Published var levels = [Int]()
   @Published var tracks = [StudioTrack]()
   @Published var running = false
   @Published var stopping = false
   @Published var saving = false
   @Published var message = ""
+  @Published private(set) var confirmation = ""
   @Published var error = ""
   @Published var copied: Bool?
   @Published private(set) var positionMs = 0
@@ -79,6 +81,12 @@ struct StudioLane: Identifiable, Equatable {
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
+  var feedback: String? {
+    [playbackError, error, message, confirmation].first { !$0.isEmpty }
+  }
+  var confirmed: Bool {
+    playbackError.isEmpty && error.isEmpty && message.isEmpty && !confirmation.isEmpty
+  }
   var hasTranslation: Bool { snapshot.hasTranslation || snapshot.recent.contains { !$0.translated.isEmpty } }
   var capturing: Bool {
     page.streams && running && !stopping && !closing && consent == nil && session != nil
@@ -107,6 +115,7 @@ struct StudioLane: Identifiable, Equatable {
   private var copyTimer: Timer?
   private var searchTask: Task<Void, Never>?
   private var probeTask: Task<Void, Never>?
+  private var translationTask: Task<Void, Never>?
   private var closing = false
   private var suppressResults = false
   private var resources: URL?
@@ -420,6 +429,7 @@ struct StudioLane: Identifiable, Equatable {
     // but do not repopulate the view with its path or text when it returns.
     suppressResults = running || saving
     stop()
+    confirmation = ""
     snapshot = StudioSnapshot()
     history = []
     levels = []
@@ -445,6 +455,7 @@ struct StudioLane: Identifiable, Equatable {
     message = ""
     error = ""
     copied = nil
+    confirmation = ""
     suppressResults = false
     snapshot = StudioSnapshot()
   }
@@ -468,7 +479,8 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func edit(at index: Int) {
-    guard history.indices.contains(index), snapshot.done, page != .text, !running, !saving else { return }
+    guard history.indices.contains(index), snapshot.done, page != .text, !running, !saving,
+          translationProgress == nil else { return }
     let entering = editing == nil
     expand()
     dismissFeedback()
@@ -484,7 +496,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func update(_ field: WritableKeyPath<StudioCorrection, String>, value: String) {
-    guard !saving, var edit = draft else { return }
+    guard !saving, translationProgress == nil, var edit = draft else { return }
     edit[keyPath: field] = value
     let old = history[edit.index]
     corrections[edit.index] = old.original == edit.original && old.translated == edit.translated ? nil : edit
@@ -492,13 +504,73 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func resetPhrase() {
-    guard !saving, let i = editing else { return }
+    guard !saving, translationProgress == nil, let i = editing else { return }
     corrections[i] = nil
     error = ""
   }
 
+  private func cancelTranslation() {
+    translationTask?.cancel()
+    translationTask = nil
+    translationProgress = nil
+  }
+
+  func translateGaps() {
+    guard !saving, let session, let resources, editing != nil else { return }
+    if translationProgress != nil { cancelTranslation(); return }
+    if let bad = corrections.values.first(where: {
+      $0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }) {
+      edit(at: bad.index)
+      error = "Введи текст оригинала."
+      return
+    }
+    dismissFeedback()
+    do {
+      let job = try session.suggest(Array(corrections.values),
+                                    models: resources.appendingPathComponent("Translations"))
+      translationProgress = "Остановить"
+      translationTask = Task { [weak self] in
+        while !Task.isCancelled && self != nil {
+          do {
+            let status = try job.poll()
+            if status.done {
+              self?.accept(status)
+              return
+            }
+            let label = "Стоп · \(status.completed) / \(status.total)"
+            if self?.translationProgress != label { self?.translationProgress = label }
+          } catch {
+            self?.error = "Не удалось получить перевод."
+            self?.cancelTranslation()
+            return
+          }
+          try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+      }
+    } catch { self.error = error.localizedDescription }
+  }
+
+  private func accept(_ status: StudioSuggestions.Status) {
+    cancelTranslation()
+    guard editing != nil else { return }
+    guard status.error.isEmpty else { error = status.error; return }
+    var next = corrections
+    for item in status.suggestions where history.indices.contains(item.index) {
+      let cue = history[item.index]
+      let edit = StudioCorrection(index: item.index,
+                                  original: corrections[item.index]?.original ?? cue.original,
+                                  translated: item.translated)
+      next[item.index] = edit.original == cue.original && edit.translated == cue.translated ? nil : edit
+    }
+    corrections = next
+    confirmation = "Заполнено переводов · \(status.suggestions.count) из \(status.total)"
+  }
+
   func endEditing() {
     guard editing != nil else { return }
+    cancelTranslation()
+    dismissFeedback()
     pausePlayback()
     editing = nil
     corrections.removeAll()
@@ -506,7 +578,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func saveCorrections() {
-    guard let session, editing != nil, !saving, !corrections.isEmpty else { return }
+    guard let session, editing != nil, !saving, translationProgress == nil, !corrections.isEmpty else { return }
     if recordingProject { persistCorrections(to: nil) }
     else {
       chooseFolder("Сохранить копию") { [weak self] url in
@@ -517,7 +589,7 @@ struct StudioLane: Identifiable, Equatable {
   }
 
   func persistCorrections(to folder: URL?) {
-    guard let session, editing != nil, !saving, !corrections.isEmpty else { return }
+    guard let session, editing != nil, !saving, translationProgress == nil, !corrections.isEmpty else { return }
     let edits = Array(corrections.values)
     if let empty = edits.first(where: { $0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
       edit(at: empty.index)
@@ -525,6 +597,7 @@ struct StudioLane: Identifiable, Equatable {
       return
     }
     pausePlayback()
+    dismissFeedback()
     saving = true
     stateChanged()
     DispatchQueue.global(qos: .userInitiated).async {
@@ -545,7 +618,7 @@ struct StudioLane: Identifiable, Equatable {
             self.query = ""
             self.copied = nil
             self.error = ""
-            self.message = "Копия сохранена · " + (snapshot.revision ?? "DickTator")
+            self.confirmation = "Копия сохранена · " + (snapshot.revision ?? "DickTator")
           case .failure(let error): self.error = error.localizedDescription
           }
         }
@@ -614,7 +687,7 @@ struct StudioLane: Identifiable, Equatable {
     solo = index
     seek(positionMs)
   }
-  func dismissFeedback() { error = ""; playbackError = ""; message = "" }
+  func dismissFeedback() { error = ""; playbackError = ""; message = ""; confirmation = "" }
 
   func copy(translated: Bool, board: NSPasteboard = .general) {
     guard let content = session?.text(translated: translated), !content.isEmpty else { return }

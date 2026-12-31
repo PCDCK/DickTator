@@ -88,6 +88,7 @@ pub const TRANS: i32 = 521;
 pub const EDIT_INFO: i32 = 522;
 pub const DISCARD: i32 = 523;
 pub const SAVE_COPY: i32 = 524;
+pub const SUGGEST: i32 = 525;
 
 pub const RAIL: i32 = 200;
 pub const LEFT: i32 = RAIL + 28;
@@ -321,7 +322,8 @@ impl Geometry {
             SPEAKER if t.editing => (x + 108, editor, w - 325, 30),
             RESET_PHRASE if t.editing => (r - 211, editor, 197, 30),
             ORIGINAL_LABEL if t.editing => (x + 17, editor + 34, w - 34, 24),
-            TRANS_LABEL if t.editing => (x + 17, editor + 34 + section, w - 34, 24),
+            TRANS_LABEL if t.editing => (x + 17, editor + 34 + section, w - 236, 24),
+            SUGGEST if t.editing => (r - 211, editor + 31 + section, 197, 30),
             ORIGINAL | TRANS if t.editing => (
                 x + 28,
                 editor + 68 + if id == TRANS { section } else { 0 },
@@ -503,7 +505,7 @@ mod tests {
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=SAVE_COPY {
+                        for id in 1..=SUGGEST {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(
                                     id,

@@ -130,6 +130,16 @@ private final class StudioWindow: NSWindow {
       captions = nil
     }
     if terminating && !working && !quitting {
+      // A failed save leaves its editor open. Keep that draft available
+      // even when Quit was requested while the writer was running.
+      if let failed = jobs.values.first(where: { !$0.corrections.isEmpty }) {
+        terminating = false
+        DispatchQueue.main.async { [weak self] in
+          NSApp.reply(toApplicationShouldTerminate: false)
+          self?.show(failed.page)
+        }
+        return
+      }
       quitting = true
       DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
     }
@@ -153,8 +163,8 @@ private final class StudioWindow: NSWindow {
       alert.addButton(withTitle: "Продолжить правку")
       alert.addButton(withTitle: "Выйти без сохранения")
       guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-      edits.forEach { $0.endEditing() }
     }
+    jobs.values.filter { !$0.saving }.forEach { $0.endEditing() }
     guard working else { return .terminateNow }
     terminating = true
     for job in jobs.values { job.stop() }

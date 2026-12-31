@@ -10,11 +10,13 @@ mod playback;
 mod record;
 mod revision;
 mod speech;
+mod suggestions;
 
 pub use archive::{Restored, is_project};
 pub use audio::{MediaTrack, audio_tracks};
 pub use playback::Playback;
 pub use revision::Correction;
+pub use suggestions::{Suggestion, SuggestionJob, SuggestionStatus};
 
 use crate::{Files, LANGUAGES, Models};
 use serde::{Deserialize, Serialize};

@@ -139,7 +139,7 @@ impl Colors {
             | TYPED
             | EDIT..=ORIGINAL_LABEL
             | TRANS_LABEL
-            | EDIT_INFO..=SAVE_COPY
+            | EDIT_INFO..=SUGGEST
             | GAIN..=LAST_MUTE => self.field,
             _ => self.surface,
         }
@@ -152,6 +152,7 @@ pub struct Signal {
     pub wave: [u8; 80],
     pub active: i32,
     pub paused: bool,
+    pub confirmed: bool,
 }
 
 impl Default for Signal {
@@ -161,6 +162,7 @@ impl Default for Signal {
             wave: [0; 80],
             active: 0,
             paused: false,
+            confirmed: false,
         }
     }
 }
@@ -201,6 +203,9 @@ pub fn update_signal(hwnd: HWND, signal: Signal) {
             }
             InvalidateRect(hwnd, null_mut(), 0);
         }
+        if old.confirmed != signal.confirmed {
+            InvalidateRect(GetDlgItem(hwnd, MESSAGE), null_mut(), 0);
+        }
     }
 }
 
@@ -219,6 +224,7 @@ pub fn control_color(dc: HDC, child: HWND, list: bool) -> isize {
                 | EDIT_INFO => p.dim,
                 EDIT_COUNT => p.accent,
                 ACTIVITY | CLOCK => WHITE,
+                MESSAGE if SIGNAL.get().confirmed => p.mint,
                 MESSAGE => p.warning,
                 _ => p.ink,
             },
@@ -538,7 +544,7 @@ fn button(id: i32) -> bool {
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
-        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY
+        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST
     )
 }
 

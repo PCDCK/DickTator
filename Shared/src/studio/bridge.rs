@@ -1,6 +1,6 @@
 //! Shared ownership stays in Swift. Multiple audio queues may call feed on
 //! the same handle. The Rust handle's public API requires shared access only.
-use super::{Assets, Config, Correction, Playback, SpeechModel, Studio};
+use super::{Assets, Config, Correction, Playback, SpeechModel, Studio, SuggestionJob};
 use std::{
     ffi::{CStr, CString, c_char},
     path::Path,
@@ -132,6 +132,51 @@ unsafe extern "C" fn studio_export(handle: *const Studio, folder: *const c_char)
         .err()
         .map_or(ptr::null_mut(), owned)
 }
+unsafe fn corrections(json: *const c_char) -> super::Result<Vec<Correction>> {
+    const INVALID: &str = "Не удалось прочитать правки";
+    let data = unsafe { utf8(json) }.ok_or(INVALID)?;
+    serde_json::from_str(data).map_err(|_| INVALID)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_suggest(
+    handle: *const Studio,
+    root: *const c_char,
+    json: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut SuggestionJob {
+    let start = || {
+        let session = unsafe { handle.as_ref() }.ok_or("Нет результата")?;
+        let dir = unsafe { utf8(root) }.ok_or("Проверь модели перевода.")?;
+        session.suggest(dir.into(), &unsafe { corrections(json) }?)
+    };
+    match start() {
+        Ok(job) => Box::into_raw(Box::new(job)),
+        Err(e) => {
+            if let Some(out) = unsafe { error.as_mut() } {
+                *out = owned(e);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_suggestions_poll(job: *mut SuggestionJob) -> *mut c_char {
+    // SAFETY: polled and released only from the editor's main thread.
+    let Some(job) = (unsafe { job.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(&job.poll()).map_or(ptr::null_mut(), owned)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_suggestions_free(job: *mut SuggestionJob) {
+    if !job.is_null() {
+        drop(unsafe { Box::from_raw(job) });
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_revise(
     handle: *const Studio,
@@ -140,9 +185,7 @@ unsafe extern "C" fn studio_revise(
 ) -> *mut c_char {
     let save = || {
         let session = unsafe { handle.as_ref() }.ok_or("Нет результата")?;
-        let data = unsafe { utf8(json) }.ok_or("Не удалось прочитать правки")?;
-        let edits: Vec<Correction> =
-            serde_json::from_str(data).map_err(|_| "Не удалось прочитать правки")?;
+        let edits = unsafe { corrections(json) }?;
         let dir = unsafe { utf8(folder) }
             .filter(|s| !s.is_empty())
             .map(Path::new);
