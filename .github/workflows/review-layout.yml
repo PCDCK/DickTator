@@ -22,10 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52966403589 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52969174102 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne '657f9e4d3799e220f50c91ec5c719ed5d86bd896bc327de0f515eb7b291b2cb8') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
           gh run download 52886593413 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir old
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
