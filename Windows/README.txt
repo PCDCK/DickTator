@@ -14,23 +14,45 @@ Translations и Licenses. Интернет, установщик и права �
    нужен второй язык. До старта проверь разрешения и согласие участников.
 3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
    Нажми «Записать». Для каждой дорожки доступны уровень 25–200% и кнопка
-   «Заглушить». Они меняют только запись и распознавание. Заглушённый
+   «Заглушить». Уровень и заглушение можно задать ещё до старта.
+   Они меняют только запись и распознавание. Заглушённый
    источник остаётся подключённым, на дорожке будет тишина. Общая пауза
    вырезает отрезок из всех дорожек. После «Стоп» дождись завершения.
 4. В отдельной папке сеанса появятся WAV для каждого источника, tracks.txt
    со списком дорожек и, если распознана речь, TXT, SRT и VTT. Дорожки длиннее
    часа разбиваются на части. При переводе двуязычного разговора ru.* и
    en.* содержат все реплики на одном языке. Проверь свободное место.
+   Час с монофоническим микрофоном и двумя стереоприложениями при 48 кГц
+   занимает около 1,73 ГБ. Для переноса копируй папку целиком.
 5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
    титров. Сохрани нужный текст перед новой сессией или выходом.
 
+Прослушивание и правка
+• Открой session.dicktator на вкладке «Файлы» или перетащи проект в окно.
+  Оставь WAV рядом для прослушивания. После аварийного закрытия ищи в папке
+  записи последний полный recovery-….dicktator. Последние секунды и фразы
+  могут отсутствовать. Дорожки WAV можно распознать и по отдельности.
+• Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
+  реплики, чтобы прослушать её. Выбери все дорожки или одну. Кнопка «В WAV»
+  сохранит весь выбранный звук в новой папке, стерео 48 кГц.
+• «Правка» открывает редактор. Ctrl+[ и Ctrl+] переключают реплики.
+  «Перевести пустые поля» сохраняет введённые переводы. Чтобы перевести
+  фразу заново, очисти её перевод. Ctrl+S сохраняет копию без изменения
+  исходных файлов и времени реплик. Новый проект рядом с записью использует
+  те же WAV. В одноимённой папке находится текстовая копия с субтитрами.
+
 Файлы и перевод
-• Перетащи локальный аудиофайл в окно или выбери его через «Файлы». Выбери
-  язык речи и нажми «Распознать». Программа читает основную аудиодорожку.
-  Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, WebM и OGG результат
-  зависит от кодека.
-• Во вкладке «Перевод» задай направление, введи текст и нажми «Перевести».
-  Кнопка направления меняет языки местами и переносит готовый перевод во ввод.
+• Перетащи аудио или видео в окно или выбери его через «Файлы». В файле
+  с несколькими дорожками укажи нужную. Проверь язык речи и нажми
+  «Распознать». Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, MKV,
+  WebM, OGG, AIFF и CAF результат зависит от кодека.
+• В «Файлах» можно открыть или перевести готовые субтитры SRT и WebVTT
+  в UTF-8 до 8 МиБ и 50 000 реплик. Время сохраняется с точностью до
+  миллисекунды. Оформление и расположение строк в копию не переносятся.
+• Во вкладке «Перевод» введи текст и нажми «Перевести». «Авто» выбирает
+  направление по кириллице и латинице. Проверь короткие и смешанные тексты.
+  Кнопка направления до перевода отключает «Авто» и меняет язык вручную,
+  после перевода переносит результат в поле ввода.
 • Можно скопировать текст или сохранить результат на диск. Буфер обмена может
   синхронизироваться средствами Windows. Проверяй важные имена и числа.
 
@@ -47,7 +69,8 @@ Translations и Licenses. Интернет, установщик и права �
 Управление
 Ctrl+1…5 меняет вкладки. Ctrl+Enter запускает или останавливает обработку.
 Закрытие окна сворачивает приложение в трей. Во время записи в меню значка
-есть пауза и остановка. Блокировка сеанса останавливает захват. Заверши
+есть пауза и остановка. Перед блокировкой или сном сохрани правки. Захват
+остановится, временный текст и несохранённые изменения очистятся. Заверши
 приложение через «Выйти» и дождись закрытия файлов перед извлечением диска.
 
 DickTator for Windows x64 · 0.4.0-preview.1
@@ -62,19 +85,36 @@ This unsigned preview runs locally without an installer or administrator rights.
   whole-system capture uses the default playback endpoint. Check consent and
   disk space before starting. The default location is Music\DickTator.
 • Записать starts a recording. Pause removes the interval. Стоп finishes it.
-  Per-source gain (25–200%) and mute affect recording and recognition only.
+  Set gain (25–200%) and mute per source before or during capture. Both affect
+  only recording and recognition.
   Muted tracks stay connected and keep their timing with silence.
   Each session has a new folder with separate hourly WAV tracks, tracks.txt,
   and TXT, SRT and WebVTT files if speech was detected. For translated
   two-language sessions, ru.* and en.* also present the full conversation
-  in each language.
+  in each language. At 48 kHz, one hour with a mono microphone and two stereo
+  apps needs about 1.73 GB. Copy the entire session folder to move a project.
 • Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
   floating caption panel. Save text before starting over or quitting.
-• Файлы (Files). Drop or select local audio, choose the language and press
-  Распознать. The default audio track is decoded. WAV, MP3, FLAC and Opus
-  are supported. M4A, MP4, WebM and OGG support depends on the codec.
-• Перевод (Translate). Choose the direction, enter text and press Перевести.
-  Swapping languages reuses the last result as input. Copy or save the output.
+• Файлы (Files). Drop or select a media file, choose an audio stream if
+  several are available, set its language and press Распознать (Transcribe).
+  WAV, MP3, FLAC and Opus are supported. M4A, MP4, MKV, WebM, Ogg, AIFF and
+  CAF support depends on the codec. Open or translate UTF-8 SRT and WebVTT
+  files up to 8 MiB and 50,000 cues. Copies preserve millisecond timing but
+  discard styles and layout.
+• Reopen session.dicktator under Files. Keep the WAV parts beside it for
+  playback. After an interruption look for the last complete recovery file
+  (recovery-….dicktator). The final seconds and phrases may be missing.
+• Ctrl+F searches both languages. Click a timecode to listen. Select all
+  tracks or one. В WAV exports the whole mix or track to 48 kHz stereo.
+• Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.
+  Перевести пустые поля translates only empty fields. Clear a translation
+  to repeat it. Ctrl+S saves a copy with the same timing. A new project next
+  to the recording reuses its WAV files. The folder with the same stem holds
+  a text-only copy and subtitles.
+• Перевод (Translate). Enter text and click Перевести. Авто selects a direction
+  from Cyrillic or Latin letters. Check short or mixed text. Swapping before
+  translation overrides Auto. Swapping after translation uses the result as
+  the next input. Copy or save the output.
   Clipboard history or sync can retain copied text. Check important details.
 • Диктовка (Dictation). Stop other capture sessions first. Choose F8, F9 or
   F10, hold to speak and release to insert. Esc cancels. Turn off automatic
@@ -82,5 +122,6 @@ This unsigned preview runs locally without an installer or administrator rights.
   within 30 seconds. Check the editor first to avoid inserting twice.
 • Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
   Closing the window keeps the app running in the tray. Right-click its icon
-  to pause, stop or quit. A session lock stops capture. Wait for pending writes
-  before removing the drive. Disable launch at login before moving the app.
+  to pause, stop or quit. Save edits before lock or sleep. Capture stops and
+  temporary text and edits are cleared. Wait for pending writes before
+  removing the drive. Disable launch at login before moving the app.

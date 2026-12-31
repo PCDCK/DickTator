@@ -5,95 +5,112 @@
 </p>
 
 <h1 align="center">DickTator</h1>
-
-<p align="center">Offline dictation in Russian and English</p>
+<p align="center">Local multitrack recording, captions, dictation and Russian ⇄ English translation</p>
 
 <p align="center">
-  <strong><a href="https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg">Download DickTator.dmg</a></strong> ·
-  <a href="https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256">SHA-256</a> ·
-  <a href="https://github.com/elaylama/DickTator/releases/latest">Release notes</a>
+  <a href="https://github.com/elaylama/DickTator/releases">Releases</a> ·
+  <a href="CONTRIBUTING.md#english">Build from source</a> ·
+  <a href="TESTING.md">Testing</a>
 </p>
 
-<p align="center">macOS 14+ · Apple silicon (M1 or later) · 37 MiB</p>
+The models ship with the app. Recording, speech recognition and translation run on your computer without a connection, account or subscription. The interface is in Russian. Both apps use a shared Rust engine. The Windows client is written in Rust and the Mac client uses SwiftUI and AppKit for native windows, menus and permissions.
 
-## Windows x64
+> This guide covers **0.4.0-preview.1**. The [stable 0.3 release for Mac](https://github.com/elaylama/DickTator/releases/tag/v0.3) provides dictation and manual update checks. Choose a 0.4 or newer build for the studio.
 
-The [Rust preview for Windows 10 and 11](Windows/README.txt) includes both models, has a Russian interface and runs offline. Updates are manual.
-
-1. Extract `DickTator-windows-x64.zip` and run **DickTator.exe**. Wait for **Можно диктовать** (Ready).
-2. Choose **Английский** for English. Click the test field, hold **F8**, wait for **Слушаю** (Listening) and speak. Release F8 to insert the text. **Esc** cancels.
-3. Choose a microphone, click **В трей** (Minimize to tray) and try a blank document. Click the tray icon to reopen settings.
-
-If you see **Текст готов** (Text ready), click **Скопировать** (Copy) within 30 seconds. For **Проверь вставку** (Check insertion), look in the editor first to avoid a duplicate. Only manual copying replaces clipboard contents.
-
-[Build and verify the Windows ZIP](CONTRIBUTING.md#windows-x64) · [Windows checks](TESTING.md#windows-x64)
-
-## macOS
-
-In builds from this branch, **Проверить диктовку…** (Test dictation) lets you select RU or EN, a shortcut and a microphone. Turn off **Вставлять автоматически** (Insert automatically) to copy each phrase manually. The options available in the published DMG depend on the release.
-
-Click in a text field, hold **right ⌥ Option** and speak. A live preview appears as you talk. Release the key to insert the text at your cursor. Press **Esc** while holding the key to cancel.
-
-![DickTator setup and live dictation in light and dark mode](Design/Interface.png)
-
-## Why DickTator
-
-- **Fast feedback.** On an M4 Pro, the first draft was ready in about **0.56 seconds** in both languages. That’s the median in a [recognition benchmark](TESTING.md#распознавание) with 51 Russian and 10 English synthetic phrases. The figure excludes microphone startup and text insertion.
-- **Works offline.** The app includes everything it needs for dictation. No account, subscription or internet connection required.
-- **Private by design.** Speech is processed in memory on your Mac. DickTator saves no audio files or dictation history.
-- **You decide when to send.** Replace selected text in a document or draft a chat reply. DickTator never presses Enter for you.
-- **Fits your setup.** Choose the shortcut, microphone, dictation language and launch-at-login option from the menu bar. The interface is in Russian. You select the dictation language manually.
-
-Already using DickTator? [How to update](#updates).
+![Recording a microphone and an app with live translation on macOS](Design/Studio-macOS.png)
 
 ## Installation
 
-1. Download [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) and [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). If both files are in Downloads, run the command below in Terminal. Look for `DickTator.dmg: OK`. Stop if the checksum fails.
-2. Open the disk image and drag **DickTator** to **Applications**. Eject the image and launch DickTator from Applications. Look for the microphone in the menu bar at the top of the screen.
-3. Click **Разрешить** (Allow) next to the microphone and confirm the macOS prompt. Click **Настроить** (Set up) next to Accessibility. This permission enables the global shortcut and text insertion. [Choose which apps to allow](#permissions).
-4. Russian is the default. To dictate in English, click the menu bar microphone and choose **Язык → Английский** (Language → English). Choose **Русский** to switch back.
-5. Click the test field, hold **right ⌥ Option**, say “Hello, how are you?” and release. Click **Готово** (Done) once the app has both permissions and finishes loading.
+Download the package and matching `.sha256` from the **same release**. Check the digest before opening the app. If it differs, stop and download both files again. The checksum checks file integrity. It cannot establish the publisher's identity.
+
+### Windows x64
+
+Windows 10 or 11. Isolating applications requires [Windows build 20348 or later](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). Run `winver` to check. On earlier builds you can still use the microphone, explicitly select the whole default output device, import media, translate and dictate.
+
+Run in PowerShell in the download folder
+
+```powershell
+$zip = "DickTator-windows-x64.zip"
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne (Get-Content "$zip.sha256").Split(" ")[0]) { throw "SHA-256" }
+Expand-Archive $zip -DestinationPath .\DickTator
+```
+
+Open the extracted `DickTator.exe`. Keep the `Translations` and `Licenses` folders next to it. This portable preview has no Authenticode signature. No installer or administrator rights are required. Allow desktop apps to use your microphone if you select it. [Guide included in the ZIP](Windows/README.txt).
+
+### macOS
+
+Apple silicon and macOS 14 or newer. [Capturing app or system audio](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps) requires macOS 14.2 or newer.
 
 ```sh
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 ```
 
-> **First launch.** Version 0.3 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
+1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
+2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
+3. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
-### Permissions
+## Record a bilingual conversation
 
-Go to **System Settings → Privacy & Security → Accessibility** and enable **DickTator**. If it’s missing, click **+** and select DickTator in Applications.
+1. Open **Запись** (Record). Check the folder at the top right. The default is `DickTator` under Music. Get permission to record. An hour with a mono microphone and two stereo apps at 48 kHz takes about 1.73 GB.
+2. Select a microphone and set **RU** for a Russian speaker. Choose **Микрофон выключен** to exclude the microphone entirely.
+3. Have the other app play sound, refresh the list and select its audio process. Choose **EN** for English. You can add a second app. Each source gets one track and one spoken language. Browser tabs can share an audio process.
+4. Enable **Перевод RU ⇄ EN** (Translate), click **Записать** (Record) and check each meter. Set gain from 25 to 200% before or during capture. This leaves system volume alone. For translated captions without saving audio, use **Субтитры** (Captions) and **Поверх окон** (Always on top).
+5. Closing or minimizing the window leaves the controls in the Windows tray or Mac menu bar. Click **Стоп** (Stop) and let the recording finish before removing the drive.
 
-If macOS 27.3 or later shows **System & App Protection Override**, open the settings for **DickTator**. Click **+** inside its panel to add just the apps you want to dictate into. Start with TextEdit, for example, and choose **Ask First** or **At Any Time**. [Apple explains what these permissions allow](https://support.apple.com/en-us/149699). The global shortcut has yet to be verified with app-specific access. Dictation does not require Full Disk Access or Screen Recording.
+**Source selection.** Windows captures the selected process tree. macOS captures the selected audio process. As an explicit alternative to individual apps, **Весь звук Windows** captures the default output device and **Весь звук Mac** captures system audio. If a selected source disconnects, check the message and select a source again.
 
-## If text doesn’t appear
+**Заглушить** (Mute) keeps the device connected and records silence in its timeline. To exclude an input entirely, disable it before starting. **Пауза** (Pause) removes that interval from all tracks.
 
-- **Текст готов** (Text ready) — click **Скопировать** (Copy) within 30 seconds and paste manually.
-- **Проверь вставку** (Check insertion) — check the field first. DickTator avoids retrying automatically so you don’t get duplicate text.
-- If the shortcut doesn’t respond, check permissions, microphone selection and conflicting shortcuts. Click the menu bar microphone and choose **Проверить диктовку…** (Test dictation).
+## Review and correct a recording
 
-In some editors DickTator briefly uses the system clipboard to paste. Third-party clipboard managers may retain that text. Check names, amounts and dates before sending.
+![Two audio tracks and a translated transcript in the Windows player](Design/Studio-Windows.png)
 
-## Updates
+Open `session.dicktator` under **Файлы** (Files) or drop it into the window. Copy the entire session folder when moving between computers. Text and search work without audio. Keep all WAV parts beside the project for playback.
 
-**Using 0.2?** [Download the current DMG](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) once, quit DickTator and [install](#installation) it over the old copy. Version 0.2 has no built-in update checker.
+- Expand the transcript, search the source or translation and click a timecode to listen. Choose the mix or a single track. **В WAV** exports the complete selection to a new folder as 48 kHz stereo.
+- Select **Правка** (Edit) and correct either text field. **Перевести пустые поля** translates missing fields from the current originals, preserving existing translations. To translate an edited phrase again, clear its translation first.
+- Click **Сохранить копию** (Save a copy). For recordings the new `.dicktator` beside the original project uses the existing WAV files. A folder with the same stem holds a text-only version and subtitles. Original files and timing are preserved.
 
-**Starting with 0.3**, use the menu bar microphone.
+| Recording folder | Contents |
+| --- | --- |
+| `track-01.wav`, `track-02.wav`, `tracks.txt` | Separate PCM16 per source and a part index. A second hour starts in `track-01-002.wav` and so on |
+| `session.dicktator` | Project with languages, source names, phrases and timing |
+| `transcript.*`, `translation.*` | Plain text, SRT and WebVTT for recognized phrases and their translations |
+| `ru.*`, `en.*` | The entire conversation in one language when there are RU and EN tracks and all phrases have translations |
 
-1. Choose **Проверить обновления…** (Check for updates). DickTator checks for a newer stable GitHub release.
-2. Click **Скачать DMG** (Download DMG). The file appears in Downloads once its size and SHA-256 have been verified. You can cancel the transfer.
-3. Click **Открыть DMG и выйти** (Open DMG and quit). In Finder, drag DickTator into Applications, confirm replacement and relaunch. macOS may ask for permissions again.
+After an interruption, look for `recovery-….dicktator` in the recording folder. Open the most recent complete copy under Files. Audio may extend beyond the last transcript entry. Some final seconds and unfinished phrases may be missing. Remaining WAV files can also be transcribed individually.
 
-Checks run only when requested. GitHub receives a standard network request, including your IP address. DickTator sends no audio, text or preferences. Dictation works offline. If GitHub is unavailable, try again later or visit [Releases](https://github.com/elaylama/DickTator/releases).
+## Media, subtitles and text
 
-**Uninstalling.** Quit, revoke permissions and move the app from Applications to the Trash.
+- **Audio or video.** Drop one file into the window. If it contains multiple audio streams, select one, check its language and click **Распознать** (Transcribe). Supported formats include WAV, MP3, FLAC and Opus, plus compatible streams in M4A, MP4, MKV, WebM, Ogg, AIFF and CAF. Support depends on the codec. Only the selected audio stream is processed.
+- **Existing subtitles.** Open UTF-8 SRT or WebVTT up to 8 MiB and 50,000 cues. Click **Перевести** (Translate) with translation enabled or **Открыть** (Open) with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
+- **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
+- **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
 
-## Source and license
+## Dictation
 
-I built DickTator using [Telegram Messenger’s TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) and the Rust library from the [original dkaraush/tinyasr repository](https://github.com/dkaraush/tinyasr). DickTator is an independent project for macOS and Windows.
+In **Диктовка** (Dictation), select a microphone, language and key. Click a blank test field. Hold **F8** on Windows or **right ⌥ Option** on Mac, wait for **Слушаю** (Listening), say a phrase and release. **Esc** cancels the phrase. Stop recording or live captions before using dictation.
 
-DickTator and TinyASR are available under the [Apache License 2.0](LICENSE). Voice activity detection uses [Silero VAD](https://github.com/snakers4/silero-vad) under the [MIT License](Resources/Licenses/Silero-MIT.txt). [Component versions and credits](Resources/Licenses/NOTICE.txt).
+Automatic insertion is optional. If you see **Текст готов** (Text ready), click **Скопировать** (Copy) within 30 seconds. For **Проверь вставку** (Check insertion), inspect the editor first. DickTator never retries insertion automatically or presses Enter. Check names, dates and numbers before sending.
 
-Building on Mac requires Xcode and Rust. Run `./Build.command` in the project root. Changes to `main` go through pull requests.
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Switch sections | Ctrl + 1…5 | ⌘ + 1…5 |
+| Start or stop processing | Ctrl + Enter | ⌘ + Return |
+| Search the result | Ctrl + F | ⌘ + F |
+| Edit in the expanded view | Ctrl + E | ⌘ + E |
+| Previous or next phrase | Ctrl + [ or ] | ⌘ + [ or ] |
+| Save a copy in the editor | Ctrl + S | ⌘ + S |
 
-[Build and contribute](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.md) · [Test results](TESTING.md) · [Roadmap](ROADMAP.md)
+## Data and updates
+
+- Only **Record** writes audio and a transcript automatically. Save other results explicitly. Save edits before locking, sleeping, starting a new task in the same section or quitting. Lock and sleep interrupt capture and clear temporary text.
+- OS services can sync recording folders. Pick a local folder for sensitive material. Projects and subtitles can contain app names and conversation text. Clipboard history or sync may keep copied text. On macOS, insertion in some editors temporarily uses the clipboard.
+- On Mac **Проверить обновления…** (Check for updates) contacts GitHub only on request. No audio or text is sent. For stable releases the app can download a verified DMG for manual replacement. Get previews and Windows updates manually from [Releases](https://github.com/elaylama/DickTator/releases).
+- Before moving or removing the app, turn off launch at login and quit through the menu. Your projects stay in the chosen folders.
+
+## Source and licensing
+
+DickTator and [TinyASR](https://github.com/dkaraush/tinyasr) are licensed under [Apache 2.0](LICENSE). The [Telegram Messenger speech model](https://huggingface.co/TelegramMessenger/TinyASR), [Silero VAD](Resources/Licenses/Silero-MIT.txt), [Firefox Translations, fxtranslate and Symphonia](Resources/Licenses/Translation-NOTICE.txt) run locally. [Attribution](Resources/Licenses/NOTICE.txt) · [Rust components](Resources/Licenses/Rust-NOTICES.txt).
+
+[Contributing](CONTRIBUTING.md#english) · [Architecture](ARCHITECTURE.md) · [Testing](TESTING.md) · [Roadmap](ROADMAP.md)
