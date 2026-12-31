@@ -172,6 +172,30 @@ try:
     for lane,p in enumerate(players):
         ctl=424+lane
         assert message(ctl,0x147)==app_choice(ctl,p.pid)
+    # A running process may be on exactly one lane. Move it twice and
+    # confirm language and mute belong to the process on both passes.
+    def ordered(a, b):
+        return all(
+            read(control_id).endswith(" · " + str(players[own].pid))
+            and app_choice(control_id,players[other].pid) is None
+            for control_id,own,other in [(424,a,b),(425,b,a)]
+        )
+    wait(lambda: ordered(0,1), "distinct source menus")
+    click(432)
+    click(435)
+    click(473)
+    wait(lambda: message(432,240)==1 and message(435,240)==1 and read(473)=="Включить", "before swapping")
+    click(422)
+    wait(lambda: ordered(1,0) and message(433,240)==1 and message(434,240)==1
+         and read(473)=="Заглушить" and read(474)=="Включить", "source language and mute after swap")
+    click(422)
+    wait(lambda: ordered(0,1) and message(432,240)==1 and message(435,240)==1
+         and read(473)=="Включить" and read(474)=="Заглушить","restored source order")
+    click(473)
+    click(484)
+    click(485)
+    wait(lambda: read(473)=="Заглушить" and message(484,240)==1 and message(485,240)==1, "both players Auto")
+    print("Duplicate prevention, source swap with language and mute, restore and Auto OK")
     before_start=time.monotonic()
     click(416)
     wait(lambda:ready(417),"recording active")
