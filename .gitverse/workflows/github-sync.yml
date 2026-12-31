@@ -46,6 +46,9 @@ jobs:
             exit 1
           fi
 
+      - name: Test release synchronization offline
+        run: python3 -B .gitverse/test_releases.py
+
       - name: Mirror published macOS releases and verify downloads
         env:
           GITVERSE_TOKEN: ${{ gitverse.token }}

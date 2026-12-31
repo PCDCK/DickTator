@@ -12,7 +12,6 @@ import urllib.request
 
 GITHUB = "https://github.com/elaylama/DickTator/releases"
 MIRROR = "https://gitverse.ru/elay/DickTator/releases"
-SOURCE = "https://api.github.com/repos/elaylama/DickTator/releases"
 DESTINATION = "/repos/elay/DickTator/releases"
 DMG = "DickTator.dmg"
 SUM = DMG + ".sha256"
@@ -74,15 +73,9 @@ def download(url, limit):
 
 
 def source_releases():
-    page = 1
-    while True:
-        batch = json.loads(download(f"{SOURCE}?per_page=50&page={page}", 8 * 1024 * 1024))
-        for release in batch:
-            if not release["draft"]:
-                yield release
-        if len(batch) < 50:
-            break
-        page += 1
+    # The GitHub workflow publishes a data-only branch. Never check out or run its contents.
+    raw = subprocess.check_output(["git", "show", "refs/upstream/heads/release-index:releases.json"])
+    return json.loads(raw)
 
 
 def verify(asset, data):
@@ -139,9 +132,12 @@ def sync(release, tags, full=False):
     target = gitverse("/tags/" + tag)
     source_url = f"{GITHUB}/download/{tag}/"
     notes = (release["body"] or "").replace(source_url, f"{MIRROR}/download/{tag}/")
+    notes = notes.replace(SUM, NAMES[SUM]).rstrip()
+    if "shasum -a 256 -c" not in notes:
+        notes += "\n\n### SHA-256\n\n```sh\ncd ~/Downloads && shasum -a 256 -c SHA256SUMS.txt\n```"
     metadata = {
         "name": release["name"] or tag,
-        "body": notes.replace(SUM, NAMES[SUM]).rstrip(),
+        "body": notes,
         "prerelease": release["prerelease"],
         "tag_name": tag,
         "draft": False,
