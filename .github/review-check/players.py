@@ -134,6 +134,87 @@ def measure(path,own,other,mix=False):
         else: assert a>10*b
     return count
 
+import struct,zlib
+# Render only this process's client area. No desktop grab or screen DC.
+gdi=C.WinDLL('gdi32',use_last_error=True)
+def g(name,result,*args):
+    f=getattr(gdi,name)
+    f.argtypes=args
+    f.restype=result
+    return f
+rect=func('GetClientRect',W.BOOL,W.HWND,C.POINTER(W.RECT))
+wr=func('GetWindowRect',W.BOOL,W.HWND,C.POINTER(W.RECT))
+sizing=func('SetWindowPos',W.BOOL,W.HWND,W.HWND,W.INT,W.INT,W.INT,W.INT,W.UINT)
+copy=func('PrintWindow',W.BOOL,W.HWND,W.HDC,W.UINT)
+create_dc=g('CreateCompatibleDC',W.HDC,W.HDC)
+create_dib=g('CreateDIBSection',W.HANDLE,W.HDC,C.c_void_p,W.UINT,C.POINTER(C.c_void_p),W.HANDLE,W.DWORD)
+select=g('SelectObject',W.HANDLE,W.HDC,W.HANDLE)
+delete=g('DeleteObject',W.BOOL,W.HANDLE)
+release=g('DeleteDC',W.BOOL,W.HDC)
+def png(tag,body):
+    return struct.pack('>I',len(body))+tag+body+struct.pack('>I',zlib.crc32(tag+body)&0xffffffff)
+def snapshot(label):
+    h=control(0)
+    assert owned(h)
+    b=W.RECT()
+    assert rect(h,C.byref(b))
+    width,height=b.right,b.bottom
+    assert 395<=width<=2400 and 380<=height<=1680
+    dc=create_dc(None)
+    assert dc
+    bits=C.c_void_p()
+    header=struct.pack('<IiiHHIIiiII',40,width,-height,1,32,0,0,0,0,0,0)
+    handle=create_dib(dc,header,0,C.byref(bits),None,0)
+    assert handle and bits.value
+    old=select(dc,handle)
+    try:
+        assert copy(h,dc,3)
+        data=C.string_at(bits,width*height*4)
+    finally:
+        select(dc,old);delete(handle);release(dc)
+    # Keep only the source controls, never the transcript area. The client
+    # area has no title bar. Cap at the nominal height also on high-DPI VMs.
+    height=min(322,height)
+    data=data[:4*width*height]
+    stride=4*width
+    rows=bytearray()
+    for i in range(height):
+        rgb=bytearray(width*3)
+        src=data[i*stride:i*stride+stride]
+        for c in range(3):rgb[c::3]=src[2-c::4]
+        rows.extend(b'\0');rows.extend(rgb)
+    result=b'\x89PNG\r\n\x1a\n'+png(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+png(b'IDAT',zlib.compress(rows,3))+png(b'IEND',b'')
+    assert len(result)>3200
+    Path('meters',label+'.png').write_bytes(result)
+    print(label,width,height,len(result),len(set(data)))
+
+
+def check_spoken_turns():
+    Path('meters').mkdir(exist_ok=True)
+    heard=[[],[]]
+    start=time.monotonic()
+    first=last=False
+    while True:
+        names=[read(470+lane).split()[0] for lane in range(2)]
+        for lane,lang in enumerate(names):
+            if lang in ("RU","EN") and (not heard[lane] or lang!=heard[lane][-1]):
+                heard[lane].append(lang)
+                print("Live language",lane+1,lang,"at",round(time.monotonic()-start,2))
+        if names==["EN","RU"] and not first:
+            snapshot("bilingual-before")
+            first=True
+        elif names==["RU","EN"] and not last:
+            snapshot("bilingual-after")
+            last=True
+        if all((temp/f"played-{i}").exists() for i in range(2)):break
+        if time.monotonic()-start>40:raise TimeoutError("both players")
+        assert app.poll() is None and all(p.poll() is None for p in players)
+        time.sleep(.105)
+    print("Live language sequences",heard,"first and second language pairs",first,last)
+    assert all(heard[i] and heard[i][0]==expected[0] and heard[i][-1]==expected[-1]
+               for i,expected in enumerate([["EN","RU"],["RU","EN"]])),heard
+    assert first and last
+
 from bilingual import prepare, verify
 refs = prepare(temp)
 try:
@@ -221,7 +302,7 @@ try:
     pause_seconds=time.monotonic()-pause_start
     time.sleep(1.25)
     (temp/"speak").touch()
-    wait(lambda:all((temp/f"played-{i}").exists() for i in range(2)),"two speech files played",40)
+    check_spoken_turns()
     time.sleep(1.5)
     stopping_at=time.monotonic()
     click(416)
