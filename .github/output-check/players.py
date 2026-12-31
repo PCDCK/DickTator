@@ -26,7 +26,7 @@ if len(sys.argv)==3 and sys.argv[1]=="tone":
     def play():
         winsound.PlaySound(str(tone),winsound.SND_FILENAME|winsound.SND_ASYNC|winsound.SND_LOOP|winsound.SND_NODEFAULT)
     play()
-    limit=time.monotonic()+60
+    limit=time.monotonic()+95
     (temp/f"ready-{lane}").touch()
     while not (temp/'speak').exists():
         time.sleep(.03)
@@ -37,7 +37,7 @@ if len(sys.argv)==3 and sys.argv[1]=="tone":
     time.sleep(1)
     play()
     (temp/f"played-{lane}").touch()
-    while time.monotonic()<limit and not (temp/'done').exists():time.sleep(.15)
+    while time.monotonic()<limit and not (temp/'done').exists() and not (temp/f"finish-{lane}").exists():time.sleep(.10)
     winsound.PlaySound(None,0)
     sys.exit(0)
 
@@ -59,6 +59,7 @@ assert C.windll.shell32.SHGetFolderPathW(None,0x000d,None,0,music)==0
 root=Path(music.value)/"DickTator"
 assert not root.exists() or not list(root.glob('*/session.dicktator'))
 players=[]
+ended=set()
 app=None
 main=None
 def owned(h):
@@ -76,7 +77,7 @@ def wait(fn,label,limit=25):
     deadline=time.monotonic()+limit
     while time.monotonic()<deadline:
         assert app is None or app.poll() is None,"app closed"
-        assert all(p.poll() is None for p in players),"player exited"
+        assert all(p.pid in ended or p.poll() is None for p in players),"player exited"
         result=fn()
         if result:return result
         time.sleep(.07)
@@ -109,7 +110,7 @@ def app_choice(i,pid):
         message(i,0x148,k,C.addressof(buf))
         if buf.value.endswith(" · "+str(pid)):return k
     return None
-def measure(path,own,other):
+def measure(path,own,other,mix=False):
     with wave.open(str(path),'rb') as f:
         assert f.getnchannels()==2 and f.getsampwidth()==2 and f.getframerate()==48000
         count=f.getnframes()
@@ -126,7 +127,9 @@ def measure(path,own,other):
         a=max(x[0] for x in tones)
         b=max(x[1] for x in tones)
         print(f"Measured {path.name} channel {ch+1}: {own} Hz {a:.4f}, {other} Hz {b:.4f}")
-        assert a>10 and a>10*b and sum(x[0]>10 for x in tones)>=6
+        assert a>10 and sum(x[0]>10 for x in tones)>=6
+        if mix: assert b>10 and sum(x[1]>10 for x in tones)>=6
+        else: assert a>10*b
     return count
 
 try:
@@ -165,11 +168,56 @@ try:
     wait(lambda:ready(416) and ready(421) and read(416)=="Записать","recording stopped")
     print("Final recording state",read(413),read(414),read(456))
     print(read(455))
+    print("Recorded",read(413),read(414))
+    first,=root.glob("*/session.dicktator")
+    def record_once(count):
+        click(416)
+        wait(lambda:ready(417),"record additional")
+        time.sleep(2.4)
+        click(416)
+        wait(lambda:ready(416) and ready(421) and read(416)=="Записать","stopped additional")
+        items=sorted(root.glob("*/session.dicktator"))
+        assert len(items)==count
+        return items[-1]
+    # Both test players continue rendering. Select only the second player.
+    click(438)
+    choose(424,app_choice(424,players[1].pid))
+    single=record_once(2)
+    data=json.loads(single.read_text(encoding="utf8"))
+    assert len(data["tracks"])==1 and data["tracks"][0]["name"].endswith(" · "+str(players[1].pid))
+    measure(single.parent/"track-01.wav",freq[1],freq[0])
+    print("Isolated one process while a second player was active")
+    # Explicitly select the full synthetic output. Both tones should now appear.
+    choose(424,message(424,0x146)-1)
+    assert read(424)=="Весь звук Windows",read(424)
+    mixed=record_once(3)
+    data=json.loads(mixed.read_text(encoding="utf8"))
+    assert len(data["tracks"])==1
+    measure(mixed.parent/"track-01.wav",freq[0],freq[1],mix=True)
+    print("Output captured both processes after explicitly selecting system mix")
+    # Lose a selected process. Do not fall back to the other process or to the mix.
+    choose(424,app_choice(424,players[0].pid))
+    click(416)
+    wait(lambda:ready(417),"active at source loss")
+    time.sleep(2.5)
+    (temp/"finish-0").touch()
+    ended.add(players[0].pid)
+    assert players[0].wait(timeout=5)==0
+    wait(lambda:ready(421) and ready(416) and read(416)=="Записать","stopped after loss",10)
+    print("Final source loss status",read(413),read(414),read(456))
+    assert "Источник звука отключён" in read(456)
+    items=sorted(root.glob("*/session.dicktator"))
+    assert len(items)==4
+    lost=items[-1]
+    lost_state=json.loads(lost.read_text(encoding="utf8"))
+    assert len(lost_state['tracks'])==1 and 2000<=lost_state["duration_ms"]<=4500
+    measure(lost.parent/"track-01.wav",freq[0],freq[1])
+    print("Isolated selection stopped on exit of its owner and preserved its WAV")
     click(117)
     assert app.wait(timeout=15)==0
     (temp/"done").touch()
     for p in players:assert p.wait(timeout=5)==0
-    project,=root.glob("*/session.dicktator")
+    project=first
     state=json.loads(project.read_text(encoding="utf8"))
     assert len(state["tracks"])==2
     counts=[measure(project.parent/f"track-0{i+1}.wav",freq[i],freq[1-i]) for i in range(2)]
