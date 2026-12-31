@@ -319,6 +319,8 @@ private final class StudioTap: StudioInput {
 // actually opening, until their stop() returns. Never wait for a driver
 // while holding this lock, or queue a recording to start when a slot frees up.
 final class StudioDeviceReservations {
+  static let shared = StudioDeviceReservations()
+
   private let lock = NSLock()
   private var held: [ObjectIdentifier: [StudioSource]] = [:]
 
@@ -346,7 +348,7 @@ final class StudioDeviceReservations {
     if tapGroups >= 2 && sources.contains(where: { !$0.mic }) { throw StudioCaptureIssue.busy }
   }
 
-  func reserve(_ source: StudioSource, for capture: StudioCapture) throws {
+  func reserve(_ source: StudioSource, for capture: AnyObject) throws {
     let id = ObjectIdentifier(capture)
     try lock.withLock {
       try check([source], excluding: id)
@@ -355,7 +357,7 @@ final class StudioDeviceReservations {
   }
 
   // Inputs are always torn down in reverse order on their capture queue.
-  func releaseLast(for capture: StudioCapture) {
+  func releaseLast(for capture: AnyObject) {
     let id = ObjectIdentifier(capture)
     lock.withLock {
       held[id]?.removeLast()
@@ -366,7 +368,7 @@ final class StudioDeviceReservations {
 
 // Each capture creates and tears down its inputs on its own device queue.
 final class StudioCapture {
-  private static let devices = StudioDeviceReservations()
+  private static let devices = StudioDeviceReservations.shared
   static func checkAvailable(_ sources: [StudioSource]) throws { try devices.check(sources) }
 
   typealias MakeInput = (StudioSource, Int) throws -> StudioInput

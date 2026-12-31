@@ -287,6 +287,7 @@ final class StudioLifecycleTests: XCTestCase {
   func testAudioReservationsUseDriverIdentityAndLimitPendingTapGroups() throws {
     let devices = StudioDeviceReservations()
     let first = StudioCapture(), second = StudioCapture(), third = StudioCapture()
+    let dictation = AudioCaptureService()
     func app(_ id: UInt32, _ pid: Int32, _ name: String = "Player") -> StudioSource {
       .application(OutputProcess(id: id, pid: pid, name: name))
     }
@@ -297,12 +298,12 @@ final class StudioLifecycleTests: XCTestCase {
     XCTAssertThrowsError(try devices.reserve(app(3, 33), for: third))
     // The second group can still connect both of its selected apps.
     try devices.reserve(app(3, 33), for: second)
-    try devices.reserve(.microphone("usb-a"), for: third)
+    try devices.reserve(.microphone("usb-a"), for: dictation)
     XCTAssertThrowsError(try devices.check([.microphone("")]))
     XCTAssertNoThrow(try devices.check([.microphone("usb-b")]))
-    devices.releaseLast(for: third)
+    devices.releaseLast(for: dictation)
     try devices.reserve(.microphone(""), for: third)
-    XCTAssertThrowsError(try devices.check([.microphone("usb-b")]))
+    XCTAssertThrowsError(try devices.reserve(.microphone("usb-b"), for: dictation))
     devices.releaseLast(for: first)
     devices.releaseLast(for: second)
     XCTAssertThrowsError(try devices.check([app(2, 22)]))

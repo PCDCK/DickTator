@@ -16,7 +16,7 @@ struct Lane<'a> {
     samples: u64,
     cues: Phrases<'a>,
     last_draft: Option<Instant>,
-    needs_preview: bool,
+    preview: Option<&'a Direction<'a>>,
 }
 
 /// File and live decoders publish the same timed, searchable phrases.
@@ -28,6 +28,7 @@ struct Phrases<'a> {
     offset_ms: u64,
     language: Option<super::SpokenLanguage>,
     last_word: Option<Word>,
+    correction: Option<(super::SpokenLanguage, u64)>,
     last_end: u64,
 }
 
@@ -41,18 +42,26 @@ impl<'a> Phrases<'a> {
             offset_ms: 0,
             language: None,
             last_word: None,
+            correction: None,
             last_end: 0,
         }
     }
 
     // An explicit selection bypasses script inference entirely. Only the
     // language assigned to this phrase and its translation can change.
-    fn source<'b>(
+    fn evidence<'b>(
         &self,
+        start: f32,
         parts: impl IntoIterator<Item = &'b str>,
     ) -> Option<super::SpokenLanguage> {
-        self.language
-            .map(|selected| crate::language::phrase_language(parts).unwrap_or(selected))
+        self.language?;
+        // TinyASR aligns neighbouring words on a 40 ms grid. Carry the
+        // correction across a split commit only within that word gap.
+        let begin_ms = ((start * 1000.).round() as u64).saturating_sub(self.lead_ms);
+        let previous = self
+            .correction
+            .and_then(|(lang, end)| (begin_ms <= end.saturating_add(120)).then_some(lang));
+        crate::language::phrase_with_context(parts, previous)
     }
 
     fn direction(&self, source: Option<super::SpokenLanguage>) -> Option<&'a Direction<'a>> {
@@ -84,7 +93,12 @@ impl<'a> Phrases<'a> {
             if cues.is_empty() {
                 continue;
             }
-            let source = self.source(cues.iter().map(|c| c.original.as_str()));
+            let source = self
+                .evidence(sentence[0].start, cues.iter().map(|c| c.original.as_str()))
+                .or(self.language);
+            self.correction = source
+                .filter(|_| source != self.language)
+                .map(|lang| (lang, self.last_end));
             if let Some(direction) = self.direction(source) {
                 let engine = direction.model()?;
                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
@@ -192,7 +206,7 @@ fn interval(first: &Word, last: &Word, previous: u64, limit: u64, lead_ms: u64) 
 impl Lane<'_> {
     fn reset_draft(&mut self, control: &Control) {
         self.last_draft = None;
-        self.needs_preview = false;
+        self.preview = None;
         let mut state = control.lock();
         let meter = &mut state.view.meters[self.cues.index];
         meter.draft.clear();
@@ -226,6 +240,7 @@ impl Lane<'_> {
                     }
                     self.cues.last_end = 0;
                     self.cues.last_word = None;
+                    self.cues.correction = None;
                     self.cues.commit(control, &words, limit)?;
                     self.reset_draft(control);
                 }
@@ -234,17 +249,18 @@ impl Lane<'_> {
                     append(&mut draft, &open);
                     append(&mut draft, &tail);
                     let next = suffix(&draft, 300).to_owned();
-                    let evidence = self
-                        .cues
-                        .language
-                        .and_then(|_| crate::language::phrase_language([next.as_str()]));
+                    let evidence = open
+                        .first()
+                        .or(tail.first())
+                        .and_then(|first| self.cues.evidence(first.start, [next.as_str()]));
+                    let direction = self.cues.direction(evidence.or(self.cues.language));
                     let mut state = control.lock();
                     let meter = &mut state.view.meters[self.cues.index];
                     if meter.draft != next {
                         // A correction can even flip a negation. Never show the
                         // previous translation underneath the new draft.
                         meter.translated.clear();
-                        self.needs_preview = !next.is_empty() && self.cues.translator.is_some();
+                        self.preview = direction.filter(|_| !next.is_empty());
                         if evidence.is_some() {
                             meter.language = evidence;
                         }
@@ -264,7 +280,7 @@ impl<'a> Recognize<'a> for Lane<'a> {
             samples: 0,
             cues,
             last_draft: None,
-            needs_preview: false,
+            preview: None,
         })
     }
 
@@ -275,18 +291,14 @@ impl<'a> Recognize<'a> for Lane<'a> {
             self.update(control, events)?;
         }
         // Retry a deferred draft even when the next block is silence.
-        if self.needs_preview
+        if let Some(engine) = self.preview
             && self
                 .last_draft
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
         {
-            self.needs_preview = false;
+            self.preview = None;
             self.last_draft = Some(Instant::now());
             let draft = control.lock().view.meters[self.cues.index].draft.clone();
-            let source = self.cues.source([draft.as_str()]);
-            let Some(engine) = self.cues.direction(source) else {
-                return Ok(());
-            };
             let preview = engine.model()?.translate(&draft);
             control.lock().view.meters[self.cues.index].translated = preview;
         }
@@ -549,31 +561,60 @@ mod tests {
         let en = Direction::new(path, "en");
         let mut cues = Phrases::new(0, Some(&ru));
         let speech = ["Hello, how are you?"];
-        assert_eq!(cues.source(speech), None);
+        assert_eq!(cues.evidence(0., speech), None);
         assert!(std::ptr::eq(cues.direction(None).unwrap(), &ru));
 
         cues.language = Some(Russian);
         cues.alternate = Some(&en);
-        let source = cues.source(speech);
+        let source = cues.evidence(0., speech).or(cues.language);
         assert_eq!(source, Some(English));
         assert!(std::ptr::eq(cues.direction(source).unwrap(), &en));
         assert_eq!(cues.language, Some(Russian));
-        assert_eq!(cues.source(["London"]), Some(Russian));
-        assert_eq!(
-            cues.source(["Проверим связь", "hello world"]),
-            Some(Russian)
-        );
+        assert_eq!(cues.evidence(0., ["London"]), None);
+        assert_eq!(cues.evidence(0., ["Проверим связь", "hello world"]), None);
         assert!(std::ptr::eq(
-            cues.direction(cues.source(["Всё в порядке."])).unwrap(),
+            cues.direction(cues.evidence(0., ["Всё в порядке."]).or(cues.language))
+                .unwrap(),
             &ru
         ));
 
         // An auto project still records the corrected language with translation off.
         let mut no_translation = Phrases::new(0, None);
         no_translation.language = Some(English);
-        let source = no_translation.source(["Сегодня", "отличная погода."]);
+        let source = no_translation.evidence(0., ["Сегодня", "отличная погода."]);
         assert_eq!(source, Some(Russian));
         assert!(no_translation.direction(source).is_none());
+    }
+
+    #[test]
+    fn a_short_tail_keeps_the_language_only_at_a_matching_word_boundary() {
+        use super::super::SpokenLanguage::{English, Russian};
+        for (chosen, actual, tail, different) in [
+            (Russian, English, "today.", "Нет."),
+            (English, Russian, "сегодня.", "No."),
+        ] {
+            let mut cues = Phrases::new(0, None);
+            cues.language = Some(chosen);
+            cues.last_end = 9800;
+            cues.offset_ms = 40000;
+            assert_eq!(cues.evidence(10., [tail]), None);
+            cues.correction = Some((actual, cues.last_end));
+            assert_eq!(cues.evidence(10., [tail]), Some(actual));
+            assert_eq!(cues.evidence(10.12, [tail]), Some(actual));
+            for word in [
+                different,
+                "42",
+                "https://example.org",
+                "Windows",
+                "API",
+                "test или нет",
+            ] {
+                assert_eq!(cues.evidence(10., [word]), None);
+            }
+            assert_eq!(cues.evidence(10.16, [tail]), None);
+            cues.language = None;
+            assert_eq!(cues.evidence(10., [tail]), None);
+        }
     }
 
     #[test]

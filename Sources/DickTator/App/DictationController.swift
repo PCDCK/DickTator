@@ -49,6 +49,8 @@ final class DictationController {
   private var continuesPhrase = false
   private var state = DictationState()
   private var timeout: Timer?
+  private let driverTimeout: DispatchTimeInterval
+  private var driverTimer: DispatchWorkItem?
   private var loadToken: UUID?
   private(set) var loaded = false
   var loading: Bool { !loaded && loadToken != nil }
@@ -66,6 +68,7 @@ final class DictationController {
     overlay: DictationDisplay? = nil,
     permissionsReady: @escaping () -> Bool = { PermissionManager.ready },
     captureTarget: @escaping () -> DictationTarget? = FocusedTarget.dictationTarget,
+    driverTimeout: DispatchTimeInterval = .seconds(5),
     now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
   ) {
     self.settings = settings
@@ -73,6 +76,7 @@ final class DictationController {
     self.display = overlay
     self.permissionsReady = permissionsReady
     self.captureTarget = captureTarget
+    self.driverTimeout = driverTimeout
     self.now = now
   }
   // Warm the panel when the model is ready, unless an early key already showed it.
@@ -156,6 +160,23 @@ final class DictationController {
     }
   }
 
+  // The capture queue can be stuck inside AVAudioEngine. Bound only driver
+  // work, leaving listening and the final recognition pass unrestricted.
+  private func watchDriver(_ token: UUID, phase: DictationState.Phase) {
+    cancelDriverTimer()
+    let timer = DispatchWorkItem { [weak self] in
+      guard let self, self.state.id == token, self.state.phase == phase else { return }
+      self.receive(.failed, token)
+    }
+    driverTimer = timer
+    DispatchQueue.main.asyncAfter(deadline: .now() + driverTimeout, execute: timer)
+  }
+
+  private func cancelDriverTimer() {
+    driverTimer?.cancel()
+    driverTimer = nil
+  }
+
   private func begin(_ focus: DictationTarget? = nil, after inserted: String? = nil) -> Bool {
     guard loaded, !state.busy, permissionsReady(), let token = state.begin(at: now()) else {
       return false
@@ -169,6 +190,7 @@ final class DictationController {
     } == true
     overlay.begin(settings.language.shortName)
     update(.connecting)
+    watchDriver(token, phase: .starting)
     audio.start(token, device: settings.device, language: settings.language) {
       [weak self] event in self?.receive(event, token)
     }
@@ -197,6 +219,7 @@ final class DictationController {
         reset()
         return true
       }
+      watchDriver(token, phase: .processing)
       audio.stop(token, cancel: false)
       overlay.processing()
       update(.processing)
@@ -214,14 +237,18 @@ final class DictationController {
     case .started:
       // The key may already have been released while the device was starting.
       guard state.phase == .starting else { return }
+      cancelDriverTimer()
       state.started(token)
       overlay.listening()
       update(.listening)
+    case .stopped:
+      if state.phase == .processing { cancelDriverTimer() }
     case .draft(let preview, let language):
       if state.recording { overlay.draft(preview, language: language) }
     case .volume(let value): if state.recording { overlay.volume(value) }
     case .failed, .modelError:
       guard state.recording || state.phase == .processing else { return }
+      cancelDriverTimer()
       audio.stop(token, cancel: true)
       cancelDeferred()
       target = nil
@@ -237,6 +264,7 @@ final class DictationController {
     case .final(let value, let language):
       let text = InsertionPolicy.safeText(value)
       guard state.phase == .processing else { return }
+      cancelDriverTimer()
       guard permissionsReady() else {
         cancel()
         return
@@ -307,6 +335,7 @@ final class DictationController {
   }
   private func reset(immediate: Bool = false) {
     timeout?.invalidate()
+    cancelDriverTimer()
     cancelDeferred()
     target = nil
     state.ready()

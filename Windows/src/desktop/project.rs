@@ -826,7 +826,9 @@ impl Project {
             && let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
         {
             studio.pause(!self.state.paused);
-            self.state = studio.snapshot();
+            // A draft, translation or final cue may have arrived since the
+            // last timer tick. Compare against the previous snapshot first.
+            self.tick();
         }
     }
     pub fn stop(&mut self) {
@@ -1276,6 +1278,46 @@ mod tests {
         job.suspend();
         assert_eq!(job.import_language(), AUTO_INDEX);
     }
+    #[test]
+    fn pausing_applies_a_pending_draft_change_and_clears_levels_immediately() {
+        // Drive the real pause path without opening a device or writing audio.
+        let mut job = Project::new(Mode::Live);
+        job.tracks.push(Track {
+            name: "Input".into(),
+            language: "ru".into(),
+        });
+        let config = Config {
+            mode: job.mode,
+            tracks: job.tracks.clone(),
+            translate: false,
+            input: None,
+            audio_track: None,
+            fallback_language: None,
+            initial_gain: vec![],
+            output: None,
+            text: String::new(),
+        };
+        let studio = Studio::start(config, crate::recognition::assets().unwrap()).unwrap();
+        let (session, ready) = Session::pending();
+        assert!(ready.send(Ok(Arc::new(studio))).is_ok());
+        job.session = Some(session);
+        job.running = true;
+        job.tick();
+
+        // The UI still has a draft that the core has already withdrawn.
+        job.state.meters[0].draft = "old".into();
+        job.state.meters[0].translated = "старый".into();
+        job.result = Transcript::from_cues(job.mode, &job.tracks, &[], &job.state.meters);
+        job.signal.levels[0] = 70;
+        assert!(!job.result.plain.is_empty());
+        job.pause();
+        assert!(job.state.paused && job.signal.paused);
+        assert_eq!(job.signal.levels, [0; 3]);
+        assert!(job.result.plain.is_empty());
+        job.pause();
+        assert!(!job.state.paused && !job.signal.paused);
+    }
+
     #[test]
     fn detected_languages_follow_enabled_lanes_only() {
         let mut job = Project::new(Mode::Live);

@@ -1324,6 +1324,9 @@ struct DecConv2 {
 }
 
 pub struct Model {
+    // DickTator: these immutable mel and FFT tables are shared by every
+    // live, file and end-of-utterance pass made with this recognizer.
+    fb: Fbank,
     head: Option<Head>,
     embed: Option<Embed>,
     stacks: Vec<Stack>,
@@ -1767,6 +1770,7 @@ impl Model {
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
         Ok(Model {
+            fb: Fbank::new(),
             head,
             embed,
             stacks,
@@ -2421,7 +2425,7 @@ impl Model {
         if t < 16 {
             return None;
         }
-        let feats = Fbank::new().frames(audio, 0, t);
+        let feats = self.fb.frames(audio, 0, t);
         Some(self.encode_full(&feats, t, lang))
     }
 
@@ -2532,7 +2536,6 @@ impl Decoding {
 pub struct Stream<'m> {
     m: &'m Model,
     lang: usize,
-    fb: Fbank,
     audio: Vec<f32>, // samples from `audio0` on (what the next feature frames read)
     audio0: usize,
     feats: Vec<f32>, // feature frames from `feat0` on (what the next chunks read)
@@ -2572,7 +2575,6 @@ impl<'m> Stream<'m> {
         Stream {
             m,
             lang,
-            fb: Fbank::new(),
             audio: Vec::new(),
             audio0: 0,
             feats: Vec::new(),
@@ -2601,7 +2603,7 @@ impl<'m> Stream<'m> {
         // Session finalizes the remaining audio with the full-context recognizer.
         let ready = Fbank::num_ready(n);
         if ready > self.nfeat {
-            let f = self.fb.frames_at(&self.audio, self.audio0, self.nfeat, ready);
+            let f = self.m.fb.frames_at(&self.audio, self.audio0, self.nfeat, ready);
             self.feats.extend_from_slice(&f);
             self.nfeat = ready;
         }

@@ -59,11 +59,11 @@ private final class Fixture: DictationAudio, DictationDisplay {
   init() { settings = SettingsStore(UserDefaults(suiteName: suite)!) }
   deinit { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
 
-  func makeController() -> DictationController {
+  func makeController(driverTimeout: DispatchTimeInterval = .seconds(5)) -> DictationController {
     let c = DictationController(
       settings, audio: self, overlay: self,
       permissionsReady: { self.allowed }, captureTarget: { self.focusChecks += 1; return self.field },
-      now: { self.seconds })
+      driverTimeout: driverTimeout, now: { self.seconds })
     c.canResume = { self.held && !self.studioBusy }
     c.update = { [weak self] in self?.status.append($0) }
     c.load { XCTAssertEqual($0, self.modelAvailable) }
@@ -201,6 +201,96 @@ final class DictationTests: XCTestCase {
         XCTFail("A retired input request must not open the device or report a device error")
         return
       }
+    }
+  }
+
+  func testDriverTimeoutRetiresHeldReleasedAndStoppingSessions() throws {
+    for phase in ["opening", "released", "closing"] {
+      let f = Fixture()
+      let c = f.makeController(driverTimeout: .milliseconds(80))
+      defer { c.shutdown() }
+      XCTAssertTrue(c.handle(.start))
+      let stale = try XCTUnwrap(f.sessions.first?.1)
+      if phase == "closing" { stale(.started) }
+      if phase != "opening" {
+        f.seconds += 1
+        XCTAssertTrue(c.handle(.finish))
+        stale(.started) // A late startup acknowledgement must not disarm the stop timeout.
+        XCTAssertTrue(c.handle(.start))
+      }
+      let deadline = DispatchTime.now() + 3
+      while f.displayedErrors.isEmpty && DispatchTime.now() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertEqual(f.displayedErrors, [.microphoneError])
+      XCTAssertEqual(f.stops.map(\.1), phase == "opening" ? [true] : [false, true])
+      XCTAssertEqual(f.sessions.count, 1)
+      XCTAssertTrue(c.handle(.start))
+      let fresh = try XCTUnwrap(f.sessions.last?.1)
+      stale(.started)
+      stale(.stopped)
+      stale(.final("Late", language: .english))
+      stale(.failed)
+      XCTAssertEqual(f.status.last, .connecting)
+      fresh(.started)
+      f.seconds += 0.4
+      XCTAssertTrue(c.handle(.finish))
+      fresh(.stopped)
+      fresh(.final("Снова", language: .russian))
+      XCTAssertEqual(f.manualText, ["Снова"])
+    }
+  }
+
+  func testDriverDeadlineDoesNotLimitListeningOrRecognition() throws {
+    let f = Fixture()
+    let c = f.makeController(driverTimeout: .milliseconds(60))
+    defer { c.shutdown() }
+    XCTAssertTrue(c.handle(.start))
+    let send = try XCTUnwrap(f.sessions.first?.1)
+    send(.draft("Early", language: .english))
+    send(.started)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    XCTAssertEqual(f.status.last, .listening)
+    XCTAssertEqual(f.draftLanguages, [.english])
+    f.seconds += 120
+    XCTAssertTrue(c.handle(.finish))
+    send(.stopped)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    XCTAssertEqual(f.status.last, .processing)
+    send(.final("Complete"))
+    XCTAssertEqual(f.stops.map(\.1), [false])
+    XCTAssertEqual(f.manualText, ["Complete"])
+  }
+
+  func testBlockedCaptureBoundsRetriesAndNeverBlocksShutdown() {
+    let blocked = DispatchQueue(label: "DickTator.test.hung-input")
+    let audio = AudioCaptureService(captureTarget: blocked)
+    blocked.suspend()
+    var replies = [AudioCaptureService.Event]()
+    for _ in 0..<22 {
+      let id = UUID()
+      audio.start(id, device: "fixture", language: .english) { replies.append($0) }
+      audio.stop(id, cancel: false)
+    }
+    let returned = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      audio.shutdown()
+      returned.signal()
+    }
+    XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertEqual(replies.count, 20)
+    for event in replies {
+      guard case .failed = event else { XCTFail("Accepted extra blocked request"); break }
+    }
+    blocked.resume()
+    let deadline = DispatchTime.now() + 3
+    while replies.count < 22 && DispatchTime.now() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    XCTAssertEqual(replies.count, 22)
+    for event in replies.suffix(2) {
+      guard case .final("", nil) = event else { XCTFail("Started a retired request"); break }
     }
   }
 

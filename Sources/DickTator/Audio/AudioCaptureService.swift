@@ -52,6 +52,8 @@ private final class Stream {
     handler(error is RecognitionError ? .modelError : .failed)
   }
 
+  func inputStopped() { handler(.stopped) }
+
   // Only the serial recognition queue reads the FIFO or touches the C session.
   func drain(final: Bool) {
     guard let session, !fifo_cancelled(ring) else { return }
@@ -98,6 +100,7 @@ private final class Stream {
 final class AudioCaptureService {
   enum Event {
     case started
+    case stopped
     case volume(Float)
     case draft(String?, language: Language? = nil)
     case final(String, language: Language? = nil)
@@ -110,12 +113,16 @@ final class AudioCaptureService {
   // a pending start immediately on key-up, without locking any PCM path.
   private let requestLock = NSLock()
   private var requestedID: UUID?
+  private var pendingStarts = 0
   private var model: TinyASREngine?  // recognition queue
   private var engine: AVAudioEngine?  // capture queue
+  private var reserved = false
+  // Written on the capture queue under requestLock. A key release can close
+  // the FIFO immediately even when the driver is still inside start() or stop().
   private var stream: Stream?
+  private var activeID: UUID?
   private var observer: NSObjectProtocol?
   private var watchdog: DispatchSourceTimer?
-  private var activeID: UUID?
 
   init(captureTarget: DispatchQueue? = nil) {
     capture = DispatchQueue(label: "DickTator.capture", qos: .userInitiated, target: captureTarget)
@@ -147,14 +154,30 @@ final class AudioCaptureService {
 
   func start(_ id: UUID, device: String, language: Language, event: @escaping (Event) -> Void) {
     let deliver: (Event) -> Void = { result in DispatchQueue.main.async { event(result) } }
-    requestLock.withLock { requestedID = id }
+    // Allow one fast retry behind a canceled start, without accumulating
+    // requests if a driver never returns.
+    let accepted = requestLock.withLock {
+      guard requestedID == nil, pendingStarts < 2 else { return false }
+      requestedID = id
+      pendingStarts += 1
+      return true
+    }
+    guard accepted else { deliver(.failed); return }
     capture.async { [self] in
+      defer {
+        requestLock.withLock {
+          pendingStarts -= 1
+          if requestedID == id && activeID != id { requestedID = nil }
+        }
+      }
       guard engine == nil else {
         deliver(.failed)
         return
       }
       do {
         try checkRequest(id)
+        try StudioDeviceReservations.shared.reserve(.microphone(device), for: self)
+        reserved = true
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioIssue.input }
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -174,16 +197,21 @@ final class AudioCaptureService {
         guard format.sampleRate > 0, format.channelCount > 0 else { throw AudioIssue.input }
         let pipe = try Stream(format: format, queue: recognition, handler: deliver)
         self.engine = engine
-        stream = pipe
-        activeID = id
+        requestLock.withLock {
+          stream = pipe
+          activeID = id
+        }
         recognition.async { pipe.begin(self.model, language) }
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
           fifo_push(pipe.ring, buffer.audioBufferList, buffer.frameLength)
           pipe.signal.add(data: 1)
         }
+        try checkRequest(id)
         engine.prepare()
         try checkRequest(id)
         try engine.start()
+        try checkRequest(id)
+        guard engine.isRunning else { throw AudioIssue.input }
         observer = NotificationCenter.default.addObserver(
           forName: .AVAudioEngineConfigurationChange,
           object: engine, queue: nil
@@ -195,30 +223,45 @@ final class AudioCaptureService {
         let timer = DispatchSource.makeTimerSource(queue: capture)
         timer.schedule(deadline: .now() + 1.8, repeating: 1.0)
         timer.setEventHandler { [weak self] in
-          guard let self, self.activeID == id else { return }
+          guard let self, self.activeID == id, (try? self.checkRequest(id)) != nil else { return }
           let received = fifo_count(pipe.ring)
           if received == last || !engine.isRunning || fifo_failed(pipe.ring)
             || AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
           {
-            self.teardown(cancel: true)
+            // Once listening, there is no startup timer. Notify the UI even
+            // if a disconnected device subsequently blocks inside stop().
             deliver(.failed)
+            self.teardown(cancel: true)
           }
           last = received
         }
         watchdog = timer
         timer.resume()
         deliver(.started)
-      } catch {
-        teardown(cancel: true)
-        // A release before startup has no samples. Cancelled controllers
-        // have already retired their token and ignore this empty result.
-        deliver(error is CancellationError ? .final("") : .failed)
-      }
+      } catch { retireStart(error, deliver) }
     }
   }
 
+  // A callback can supply real samples before start() returns. Key-up
+  // already closed the FIFO, so only the part held by the user remains.
+  private func retireStart(_ error: Error, _ deliver: (Event) -> Void) {
+    let released = error is CancellationError
+    let flush = released && stream.map { !fifo_cancelled($0.ring) && fifo_count($0.ring) > 0 } == true
+    teardown(cancel: !flush)
+    if !flush { deliver(released ? .final("") : .failed) }
+  }
+
   func stop(_ id: UUID, cancel: Bool) {
-    requestLock.withLock { if requestedID == id { requestedID = nil } }
+    let stop = requestLock.withLock {
+      if activeID == id, let stream {
+        fifo_enable(stream.ring, false)
+        if cancel { fifo_cancel(stream.ring) }
+      }
+      guard requestedID == id else { return false }
+      requestedID = nil
+      return true
+    }
+    guard stop else { return }
     capture.async { [self] in
       guard activeID == id else { return }
       teardown(cancel: cancel)
@@ -226,23 +269,34 @@ final class AudioCaptureService {
   }
 
   private func teardown(cancel: Bool) {
-    guard let pipe = stream else { return }
-    activeID = nil
     watchdog?.cancel()
     watchdog = nil
     if let observer { NotificationCenter.default.removeObserver(observer) }
     observer = nil
-    if cancel { fifo_cancel(pipe.ring) }
+    if cancel, let stream { fifo_cancel(stream.ring) }
     engine?.stop()
     engine?.inputNode.removeTap(onBus: 0)
     engine = nil
+    if reserved {
+      StudioDeviceReservations.shared.releaseLast(for: self)
+      reserved = false
+    }
+    guard let pipe = stream else { return }
+    requestLock.withLock {
+      if requestedID == activeID { requestedID = nil }
+      activeID = nil
+      stream = nil
+    }
     pipe.signal.cancel()
-    stream = nil
+    if !cancel { pipe.inputStopped() }
     recognition.async { if !cancel { pipe.drain(final: true) } }
   }
   func shutdown() {
-    requestLock.withLock { requestedID = nil }
-    capture.sync { teardown(cancel: true) }
-    recognition.sync { model = nil }
+    requestLock.withLock {
+      requestedID = nil
+      if let stream { fifo_cancel(stream.ring) }
+    }
+    capture.async { [self] in teardown(cancel: true) }
+    unload()
   }
 }
