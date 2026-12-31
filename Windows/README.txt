@@ -23,7 +23,9 @@ Translations и Licenses. Интернет, установщик и права �
    часа разбиваются на части. При переводе двуязычного разговора ru.* и
    en.* содержат все реплики на одном языке. Проверь свободное место.
    Час с монофоническим микрофоном и двумя стереоприложениями при 48 кГц
-   занимает около 1,73 ГБ. Для переноса копируй папку целиком.
+   занимает около 1,73 ГБ. Со стереомикрофоном потребуется около 2,07 ГБ.
+   Для стереовхода оба канала сохраняются в одном WAV. Распознавание
+   учитывает речь слева и справа. Для переноса копируй папку целиком.
 5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
    титров. Сохрани нужный текст перед новой сессией или выходом.
 
@@ -104,7 +106,9 @@ This unsigned preview runs locally without an installer or administrator rights.
   and TXT, SRT and WebVTT files if speech was detected. For translated
   two-language sessions, ru.* and en.* also present the full conversation
   in each language. At 48 kHz, one hour with a mono microphone and two stereo
-  apps needs about 1.73 GB. Copy the entire session folder to move a project.
+  apps needs about 1.73 GB, or 2.07 GB with a stereo microphone.
+  Stereo microphone channels share one WAV. Speech on either side is used
+  for recognition. Copy the entire session folder to move a project.
 • Субтитры (Captions). Live captions do not save audio. Поверх окон shows a
   floating caption panel. Save text before starting over or quitting.
 • Файлы (Files). Drop or select a media file, choose an audio stream if

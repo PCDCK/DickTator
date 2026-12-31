@@ -1,6 +1,7 @@
 //! Normalize speech to 16 kHz without resampling the user's recording.
 mod mp4;
 mod seek;
+pub(super) mod stereo;
 mod webm;
 pub(super) use seek::SeekIndex;
 
@@ -34,6 +35,7 @@ pub struct Resampler {
     pub channels: usize,
     output: u32,
     select: Option<usize>,
+    stereo_speech: Option<stereo::StereoSpeech>,
     kernel: Vec<[f32; TAPS]>,
     history: Vec<f32>,
     next: usize,
@@ -41,7 +43,11 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(rate: u32, channels: usize) -> Result<Self> {
-        Self::for_channel(rate, channels, SAMPLE_RATE, None)
+        let mut filter = Self::for_channel(rate, channels, SAMPLE_RATE, None)?;
+        if channels == 2 {
+            filter.stereo_speech = Some(stereo::StereoSpeech::new(rate));
+        }
+        Ok(filter)
     }
 
     pub(super) fn for_channel(
@@ -84,6 +90,7 @@ impl Resampler {
             channels,
             output,
             select,
+            stereo_speech: None,
             kernel,
             history: vec![0.; HALF - 1],
             next: 0,
@@ -91,16 +98,29 @@ impl Resampler {
     }
 
     pub fn convert(&mut self, input: &[f32], end: bool) -> Vec<f32> {
-        let mono = input
-            .chunks_exact(self.channels)
-            .map(|frame| match self.select {
-                Some(index) => sample(frame[index]),
-                None => frame.iter().copied().map(sample).sum::<f32>() / self.channels as f32,
-            });
-        if self.rate == self.output {
-            return mono.collect();
+        let mut direct = Vec::new();
+        let out = if self.rate == self.output {
+            &mut direct
+        } else {
+            &mut self.history
+        };
+        if let Some(stereo) = &mut self.stereo_speech {
+            stereo.push(input, end, out);
+        } else {
+            out.extend(
+                input
+                    .chunks_exact(self.channels)
+                    .map(|frame| match self.select {
+                        Some(index) => sample(frame[index]),
+                        None => {
+                            frame.iter().copied().map(sample).sum::<f32>() / self.channels as f32
+                        }
+                    }),
+            );
         }
-        self.history.extend(mono);
+        if self.rate == self.output {
+            return direct;
+        }
         if end {
             self.history.extend([0.; HALF]);
         }
@@ -361,8 +381,7 @@ pub(super) fn decode_file(
             Some(c) => c,
             None => converter.insert(Resampler::new(rate, channels)?),
         };
-        // Preserve activity in stereo recordings even if channels cancel
-        // each other when mixed down to mono for speech recognition.
+        // Measure the source channels before preparing speech for TinyASR.
         envelope
             .get_or_insert_with(|| super::waveform::Envelope::new(rate, channels))
             .push(&file.raw);

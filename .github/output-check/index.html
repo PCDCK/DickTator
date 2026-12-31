@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; img-src data:; script-src 'sha256-@sha@'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Проверка звука · DickTator Studio</title>
+<style>@style@</style>
+</head>
+<body>
+<main>
+<header><div class="logo"><img alt="" width="38" height="38" src="data:image/png;base64,@icon@"><strong>DickTator <span>Studio</span></strong></div>
+<div class="badge"><svg width="15" height="15" viewBox="0 0 18 18" stroke="currentColor" fill="none" stroke-width="1.65" aria-hidden="true"><rect x="3.2" y="7.2" width="11.6" height="8.8" rx="2"/><path d="M5.7 7V5a3.3 3.3 0 0 1 6.6 0v2M9 10.3v2.4"/></svg>Локально</div></header>
+<div class="top"><h1>Проверка звука</h1>
+<fieldset><legend class="sr">Источники для проверки</legend>
+<label><input name="mode" id="with" type="radio" checked><span>С микрофоном</span></label>
+<label><input name="mode" id="without" type="radio"><span>Только плееры</span></label>
+</fieldset></div>
+<p class="lead">Сравни тестовые дорожки из одного сеанса Studio. Страница читает выбранные WAV на этом устройстве. Доступ к микрофону и сети ей не нужен.</p>
+<details open id="guide">
+<summary>Как сделать тестовую запись</summary>
+<ol>
+<li>Надень проводные наушники. На небольшой громкости запусти <b>A-520.wav</b> и <b>B-1380.wav</b> в двух разных приложениях. Каждый файл звучит минуту. Отключи повтор.</li>
+<li>В разделе «Запись» <span id="micStep">выбери микрофон, затем</span> добавь оба плеера в порядке A, B. Оставь уровни 100%. Весь системный звук должен быть выключен.</li>
+<li>Начни запись. Первые <b>3 с</b> помолчи. Нажми «Заглушить» на A, <span id="speak">произнеси «Проверка, один, два», </span>через <b>2 с</b> включи A снова.</li>
+<li>Через <b>3 с</b> поставь Studio на паузу на <b>2 с</b>. Оба плеера должны продолжать играть. Возобнови запись и подожди ещё <b>3 с</b>.</li>
+<li>Полностью закрой плеер B. Проверь, что запись остановилась с сообщением об отключении источника. Если запись продолжается, нажми «Стоп». Останови плеер A.</li>
+</ol>
+<p class="small">Если разрешение заняло слишком много времени, перезапусти оба сигнала. Используй только свои тестовые файлы. Не прикладывай звук или расшифровки к отчёту.</p>
+</details>
+<div class="bar"><h2>Дорожки</h2><button id="reset" type="button">Очистить</button></div>
+<div class="tracks" id="tracks">
+<section class="track mic"><h3><i></i>Микрофон</h3></section>
+<section class="track a"><h3><i></i>Плеер A <small>520 Гц</small></h3></section>
+<section class="track b"><h3><i></i>Плеер B <small>1 380 Гц</small></h3></section>
+</div>
+<p class="small files">Перетащи WAV из папки сеанса или выбери файлы кнопками. Нужна запись продолжительностью до 45 с.</p>
+<section id="result" aria-live="polite" aria-atomic="true"><h2 id="headline">Ожидаю дорожки</h2><p id="detail"></p><div id="checks"></div></section>
+<section id="manual" hidden>
+<label class="ack"><input id="exit" type="checkbox"><span>После закрытия плеера B запись остановилась сама и Studio сообщила о потере источника.</span></label>
+<p class="small">Эту проверку можно подтвердить только по поведению приложения. По WAV причина остановки неизвестна.</p>
+<details id="report"><summary>Отчёт без имён файлов и личных данных</summary>
+<textarea readonly id="summary" rows="10" aria-label="Текст для копирования"></textarea>
+<div class="bar"><span class="small">При отправке укажи версию ОС. Для копирования нажми Ctrl+C или ⌘C.</span><button type="button" id="select">Выделить</button></div>
+</details>
+</section>
+<details class="limits"><summary>Что означают результаты</summary>
+<p>Для проверки подходят тестовые WAV в формате PCM 16 бит длительностью до 45 секунд. Сравниваются пики тонов в каждом канале. Для разделения требуется разница минимум 20 дБ и секунда одновременного звучания. Допустимая разница длины файлов составляет 3 мс.</p>
+<p>Проверка заглушения ищет тишину на A от 0,9 с при звучащем B. Пауза оценивается по синхронному пропуску меток громкости сигналов. Оба результата зависят от соблюдения инструкции.</p>
+<p>Для микрофона оцениваются изменение громкости и присутствие тестовых тонов в тихом начале. Это не проверяет качество речи. Нельзя отличить попадание звука через воздух от подмешивания приложением.</p>
+</details>
+<footer>0.5 Preview 1 <span>Проверка дорожек Windows и macOS</span></footer>
+</main>
+<script>@script@</script>
+</body></html>

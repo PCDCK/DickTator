@@ -29,6 +29,36 @@ final class AudioAndClipboardTests: XCTestCase {
     }
   }
 
+  func testStereoDictationKeepsRightOnlyAudioAndReversedPolarity() throws {
+    for rate in [16_000, 44_100, 48_000] {
+      let format = try XCTUnwrap(
+        AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2))
+      for (left, right): (Float, Float) in [(0, 1), (1, 0), (1, -1), (1, -0.95), (1, 1)] {
+        let converter = try PCMConverter(format)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 337))
+        var samples = [Float]()
+        let frames = rate / 2 + rate / 200
+        var start = 0
+        while start < frames {
+          let count = min(337, frames - start)
+          buffer.frameLength = AVAudioFrameCount(count)
+          let channels = try XCTUnwrap(buffer.floatChannelData)
+          for i in 0..<count {
+            let sample = Float(sin(2 * .pi * 520 * Double(i + start) / Double(rate))) * 0.4
+            channels[0][i] = left * sample
+            channels[1][i] = right * sample
+          }
+          samples += try converter.convert(buffer)
+          start += count
+        }
+        samples += try converter.convert(nil)
+        XCTAssertEqual(Double(samples.count), 8080, accuracy: 10)
+        XCTAssertGreaterThan(samples.reduce(0) { $0 + $1 * $1 } / Float(samples.count), 0.015)
+        XCTAssertTrue(samples.allSatisfy { $0.isFinite && abs($0) <= 1 })
+      }
+    }
+  }
+
   func testAudioFIFO() throws {
     let q = try XCTUnwrap(fifo_create(1))
     defer { fifo_destroy(q) }

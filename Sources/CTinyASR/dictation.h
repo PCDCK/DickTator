@@ -14,6 +14,14 @@ bool dictation_push(dictation_session *session, const float *pcm, size_t count, 
 const char *dictation_finish(dictation_session *session);
 void dictation_free(dictation_session *session);
 
+// Two planar 16 kHz inputs of up to 4096 frames. Send count = 0 to flush.
+// The returned mono samples are borrowed until the next push or free.
+typedef struct dictation_stereo dictation_stereo;
+dictation_stereo *dictation_stereo_new(void);
+const float *dictation_stereo_push(dictation_stereo *, const float *left, const float *right,
+                                   size_t count, size_t *written);
+void dictation_stereo_free(dictation_stereo *);
+
 // The Swift object owns the studio handle through its last capture callback.
 // Every returned string (including an error) must be freed with studio_string_free.
 typedef struct studio_handle studio_handle;
