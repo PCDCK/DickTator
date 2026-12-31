@@ -104,8 +104,14 @@ try:
     app=subprocess.Popen([str(Path("dist/preview/DickTator.exe").absolute())])
     main=wait(find,'Studio window')
     click(400)
-    choose(423,0)
+    # Button notifications are queued. Do not race an in-progress page
+    # refresh by modifying the combo box behind the UI's back.
+    wait(lambda:ready(436) and read(436)=="Выкл.","microphone toggle visible")
+    click(436)
+    wait(lambda:read(436)=="Вкл." and message(423,0x147)==0
+         and read(423)=="Микрофон выключен","microphone confirmed off")
     click(422)
+    wait(lambda:ready(425),"both rows populated")
     for lane,player in enumerate(players):
         ctl=424+lane
         wait(lambda:ready(ctl),"source row")
@@ -117,7 +123,7 @@ try:
         choose(ctl,index)
         click(433+2*lane)
         print(f"Player: {read(ctl)} · {freq[lane]} Hz")
-    assert message(423,0x147)==0
+    assert message(423,0x147)==0 and read(436)=="Вкл.",(read(423),read(436))
     for lane,p in enumerate(players):
         ctl=424+lane
         assert message(ctl,0x147)==app_choice(ctl,p.pid)
