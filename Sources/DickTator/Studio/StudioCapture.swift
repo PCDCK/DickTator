@@ -12,6 +12,8 @@ enum StudioCaptureIssue: String, LocalizedError {
   case blocked = "Открой доступ к микрофону в системных настройках или отключи его в списке."
   case denied = "Нет доступа к микрофону. Можно выбрать только звук приложения."
   case noTap = "Нет доступа к звуку. Проверь разрешение на запись системного аудио и перезапусти DickTator."
+  case busy = "Источник звука ещё занят. Повтори попытку чуть позже."
+  case timeout = "Не удалось вовремя подключить звук. Проверь доступ в настройках macOS."
   case changed = "Источник звука изменился. Обнови список и запусти запись заново."
   case overrun = "Не удалось принять звук вовремя. Проверь частоту и нагрузку на Mac."
   case cancelled = "Запись отменена."
@@ -23,6 +25,8 @@ enum StudioCaptureIssue: String, LocalizedError {
       return tr(rawValue, "Allow microphone access in System Settings or turn off the microphone in the mixer.")
     case .denied: return tr(rawValue, "Microphone access denied. You can still record app audio.")
     case .noTap: return tr(rawValue, "Allow system audio recording in System Settings, then restart DickTator.")
+    case .busy: return tr(rawValue, "Audio is still busy. Try again in a moment.")
+    case .timeout: return tr(rawValue, "Audio connection timed out. Check audio access in macOS settings.")
     case .changed: return tr(rawValue, "The audio source changed. Refresh the list and restart recording.")
     case .overrun:
       return tr(rawValue, "Audio capture fell behind. Check the sample rate and CPU usage on your Mac.")
@@ -311,10 +315,60 @@ private final class StudioTap: StudioInput {
   }
 }
 
-// All device creation and teardown is serialized off the UI thread, including
-// consent dialogs which can take an arbitrary amount of time. No default
-// device or system volume is changed.
+// A canceled driver call can outlive its job. Reserve only inputs we are
+// actually opening, until their stop() returns. Never wait for a driver
+// while holding this lock, or queue a recording to start when a slot frees up.
+final class StudioDeviceReservations {
+  private let lock = NSLock()
+  private var held: [ObjectIdentifier: [StudioSource]] = [:]
+
+  func check(_ sources: [StudioSource]) throws {
+    try lock.withLock { try check(sources, excluding: nil) }
+  }
+
+  private func check(_ sources: [StudioSource], excluding owner: ObjectIdentifier?) throws {
+    var tapGroups = 0
+    for (id, group) in held where id != owner {
+      if group.contains(where: { !$0.mic }) { tapGroups += 1 }
+      for input in group {
+        let busy = sources.contains { candidate in
+          // The default microphone may be the same device as a named UID.
+          if case .microphone(let a) = input, case .microphone(let b) = candidate {
+            return a.isEmpty || b.isEmpty || a == b
+          }
+          return StudioSource.sameSelection(input, candidate)
+        }
+        if busy { throw StudioCaptureIssue.busy }
+      }
+    }
+    // Permit a different app while one request is stuck. Switching PIDs
+    // repeatedly must not stack unbounded calls to the same permission service.
+    if tapGroups >= 2 && sources.contains(where: { !$0.mic }) { throw StudioCaptureIssue.busy }
+  }
+
+  func reserve(_ source: StudioSource, for capture: StudioCapture) throws {
+    let id = ObjectIdentifier(capture)
+    try lock.withLock {
+      try check([source], excluding: id)
+      held[id, default: []].append(source)
+    }
+  }
+
+  // Inputs are always torn down in reverse order on their capture queue.
+  func releaseLast(for capture: StudioCapture) {
+    let id = ObjectIdentifier(capture)
+    lock.withLock {
+      held[id]?.removeLast()
+      if held[id]?.isEmpty == true { held[id] = nil }
+    }
+  }
+}
+
+// Each capture creates and tears down its inputs on its own device queue.
 final class StudioCapture {
+  private static let devices = StudioDeviceReservations()
+  static func checkAvailable(_ sources: [StudioSource]) throws { try devices.check(sources) }
+
   typealias MakeInput = (StudioSource, Int) throws -> StudioInput
   private let makeInput: MakeInput
   private let queue = DispatchQueue(label: "DickTator.studio.devices", qos: .userInitiated)
@@ -351,23 +405,43 @@ final class StudioCapture {
     }
   }
 
-  private var isStopping: Bool { cancelled.withLock { stopping } }
+  // Check the monotonic deadline here as well as in the UI. A delayed main
+  // queue must never let a timed-out driver response open a session.
+  private func checkPreparation(_ deadline: DispatchTime?, commit: Bool = false) throws {
+    try cancelled.withLock {
+      if stopping { throw StudioCaptureIssue.cancelled }
+      if let deadline, DispatchTime.now() >= deadline { throw StudioCaptureIssue.timeout }
+      if commit { preparing = false }
+    }
+  }
+
+  private func open(_ source: StudioSource, index: Int, group: [StudioSource],
+                    deadline: DispatchTime?) throws -> StudioInput {
+    try checkPreparation(deadline)
+    try Self.devices.reserve(source, for: self)
+    do {
+      if inputs.isEmpty { try StudioSource.validate(group) }
+      try checkPreparation(deadline)
+      return try makeInput(source, index)
+    } catch {
+      Self.devices.releaseLast(for: self)
+      throw error
+    }
+  }
 
   func start(
-    config: StudioConfig, sources: [StudioSource], resources: URL,
+    config: StudioConfig, sources: [StudioSource], resources: URL, deadline: DispatchTime? = nil,
     completion: @escaping (Result<StudioSession, Error>) -> Void
   ) {
     queue.async { [self] in
       do {
-        if !sources.isEmpty { try StudioSource.validate(sources) }
         // Start taps before opening a microphone or creating any files.
         // Preserve the original indices for the mixer, WAVs and languages.
         for microphone in [false, true] {
           for (i, item) in sources.enumerated() where item.mic == microphone {
-            guard !isStopping else { throw StudioCaptureIssue.cancelled }
-            let input = try makeInput(item, i)
+            let input = try open(item, index: i, group: sources, deadline: deadline)
             inputs.append(input)
-            guard !isStopping else { throw StudioCaptureIssue.cancelled }
+            try checkPreparation(deadline)
             try input.prepare()
           }
         }
@@ -375,14 +449,10 @@ final class StudioCapture {
         // A slow device must not create a project or leak another input's
         // samples into a recording the user can still cancel.
         for input in inputs.reversed() {
-          guard !isStopping else { throw StudioCaptureIssue.cancelled }
+          try checkPreparation(deadline)
           try input.activate()
         }
-        let proceed = cancelled.withLock {
-          preparing = false
-          return !stopping
-        }
-        guard proceed else { throw StudioCaptureIssue.cancelled }
+        try checkPreparation(deadline, commit: true)
         let session = try StudioSession(config, resources: resources)
         self.session = session
         for input in inputs { input.attach(session) }
@@ -415,7 +485,10 @@ final class StudioCapture {
   private func finish(_ error: String?) {
     monitor?.cancel()
     monitor = nil
-    for input in inputs.reversed() { input.stop() }
+    for input in inputs.reversed() {
+      input.stop()
+      Self.devices.releaseLast(for: self)
+    }
     inputs.removeAll()
     if let error { session?.fail(error) } else { session?.stop() }
     session = nil

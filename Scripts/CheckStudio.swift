@@ -241,6 +241,7 @@ import Foundation
       let pipe: StudioPipe
       let buffer: AVAudioPCMBuffer
       var activateDevice: () throws -> Void = {}
+      var prepared = false
       var stopped = false
       init(_ index: Int) throws {
         pipe = try StudioPipe(index: index, rate: 48_000, channels: 1)
@@ -253,6 +254,7 @@ import Foundation
         pipe.push(buffer.audioBufferList, frames: 480)
       }
       func prepare() {
+        prepared = true
         for _ in 0..<80 { packet(0.125) }
         precondition(pipe.received == 0)
       }
@@ -264,6 +266,14 @@ import Foundation
       }
       func check() {}
       func stop() { pipe.finish(); stopped = true }
+    }
+    func response(_ value: @autoclosure () -> Result<StudioSession, Error>?) -> Result<StudioSession, Error> {
+      let limit = DispatchTime.now() + 5
+      while value() == nil && DispatchTime.now() < limit {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      guard let outcome = value() else { fatalError("Timed out opening synthetic devices") }
+      return outcome
     }
     for scenario in ["cancel", "fail", "ready"] {
       let output = folder.appendingPathComponent("group-" + scenario)
@@ -280,21 +290,19 @@ import Foundation
       capture.start(config: config, sources: [.microphone("fixture"), .system], resources: assets) {
         outcome = $0
       }
-      let limit = Date().addingTimeInterval(5)
-      while outcome == nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-      guard let outcome else { fatalError("Timed out opening synthetic devices") }
+      let result = response(outcome)
       if scenario != "ready" {
-        guard case .failure = outcome else { fatalError("Unexpected recording during setup") }
+        guard case .failure = result else { fatalError("Unexpected recording during setup") }
         precondition(inputs.allSatisfy { $0.stopped && $0.pipe.received == 0 })
         precondition(!FileManager.default.fileExists(atPath: output.path))
         continue
       }
-      let session = try outcome.get()
+      let session = try result.get()
       capture.stop()
       let state = try wait(session)
-      let result = URL(fileURLWithPath: state.folder!)
+      let project = URL(fileURLWithPath: state.folder!)
       for name in ["track-01.wav", "track-02.wav"] {
-        let wave = try AVAudioFile(forReading: result.appendingPathComponent(name))
+        let wave = try AVAudioFile(forReading: project.appendingPathComponent(name))
         let buffer = AVAudioPCMBuffer(pcmFormat: wave.processingFormat, frameCapacity: UInt32(wave.length))!
         try wave.read(into: buffer)
         let pcm = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
@@ -302,6 +310,42 @@ import Foundation
       }
     }
     print("Capture setup · no early samples, no files on cancellation or failure, first packets intact")
+
+    // A tap constructor is stuck before prepare(). Its canceled group must
+    // not reserve the unopened microphone or interrupt a new capture on it.
+    let opening = DispatchSemaphore(value: 0), answer = DispatchSemaphore(value: 0)
+    let old = try Device(1), current = try Device(0)
+    let stalled = StudioCapture { source, index in
+      precondition(source == .system && index == 1)
+      opening.signal()
+      precondition(answer.wait(timeout: .now() + 10) == .success)
+      return old
+    }
+    let abandoned = folder.appendingPathComponent("stalled")
+    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: abandoned.path)
+    var pending: Result<StudioSession, Error>?
+    stalled.start(config: config, sources: [.microphone("fixture"), .system], resources: assets) {
+      pending = $0
+    }
+    precondition(opening.wait(timeout: .now() + 3) == .success && stalled.cancelPreparation())
+    let active = StudioCapture { _, _ in current }
+    var ready: Result<StudioSession, Error>?
+    let next = StudioConfig(mode: "record", tracks: [tracks[0]], translate: false,
+                            output: folder.appendingPathComponent("independent").path)
+    active.start(config: next, sources: [.microphone("fixture")], resources: assets) { ready = $0 }
+    let session = try response(ready).get()
+    answer.signal()
+    guard case .failure(let error) = response(pending), error as? StudioCaptureIssue == .cancelled else {
+      fatalError("Canceled tap unexpectedly started")
+    }
+    precondition(old.stopped && !old.prepared && !FileManager.default.fileExists(atPath: abandoned.path))
+    precondition(current.pipe.received == 1 && !current.stopped)
+    try StudioCapture.checkAvailable([.system])
+    active.stop()
+    let state = try wait(session)
+    let wave = try AVAudioFile(forReading: URL(fileURLWithPath: state.folder!).appendingPathComponent("track-01.wav"))
+    precondition(state.error.isEmpty && wave.length >= 480)
+    print("Capture retry · independent input recorded while a canceled tap returned late")
   }
 
   static func main() {

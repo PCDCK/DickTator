@@ -1,5 +1,5 @@
 //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
-use super::Com;
+use super::{Com, driver::Access};
 use std::{
     ptr, slice,
     sync::{OnceLock, mpsc},
@@ -8,7 +8,7 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{E_CHANGED_STATE, E_FAIL},
+        Foundation::{E_ABORT, E_CHANGED_STATE, E_FAIL},
         Media::{Audio::*, Multimedia::WAVE_FORMAT_IEEE_FLOAT},
         System::Com::{
             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -96,6 +96,14 @@ pub(super) enum DictationMic {
 }
 
 impl DictationMic {
+    pub fn reserve(&self) -> std::result::Result<std::sync::Arc<Access>, &'static str> {
+        let id = match self {
+            Self::Selected(id) => id.as_str(),
+            Self::PendingDefault(_) => "",
+        };
+        Access::microphone(id).reserve()
+    }
+
     pub fn deferred(id: &str) -> Self {
         if !id.is_empty() {
             return Self::Selected(id.to_owned());
@@ -103,6 +111,10 @@ impl DictationMic {
         // This runs only for a pending press in a verified editor. No
         // persistent watcher, device activation or COM call on the UI thread.
         let (send, snapshot) = mpsc::channel();
+        let Ok(lease) = Access::DefaultProbe.reserve() else {
+            // Never reuse a snapshot from an earlier press.
+            return Self::PendingDefault(snapshot);
+        };
         let _ = std::thread::Builder::new()
             .name("check-input".into())
             .spawn(move || {
@@ -113,7 +125,9 @@ impl DictationMic {
                         Ok(take_string(device.GetId()?))
                     }
                 };
-                if let Ok(id) = read()
+                let result = read();
+                drop(lease);
+                if let Ok(id) = result
                     && !id.is_empty()
                 {
                     let _ = send.send(id);
@@ -188,7 +202,12 @@ impl Capture {
     pub fn open(mic: &DictationMic, requested: impl Fn() -> bool) -> Result<Option<Self>> {
         let Some(mut input) = while_requested(&requested, || {
             let (id, expected) = mic.request()?;
-            Self::prepare_checked(&Source::Mic(id.into()), true, expected.as_deref())
+            Self::prepare_checked(
+                &Source::Mic(id.into()),
+                true,
+                expected.as_deref(),
+                &requested,
+            )
         })?
         else {
             return Ok(None);
@@ -197,39 +216,60 @@ impl Capture {
         Ok(while_requested(&requested, || input.start())?.map(|()| input))
     }
 
-    pub fn prepare(source: &Source, dictation: bool) -> Result<Self> {
-        Self::prepare_checked(source, dictation, None)
+    pub fn prepare(source: &Source, requested: &impl Fn() -> bool) -> Result<Self> {
+        Self::prepare_checked(source, false, None, requested)
     }
 
-    fn prepare_checked(source: &Source, dictation: bool, expected: Option<&str>) -> Result<Self> {
+    fn prepare_checked(
+        source: &Source,
+        dictation: bool,
+        expected: Option<&str>,
+        requested: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let check = || -> Result<()> {
+            if requested() {
+                Ok(())
+            } else {
+                Err(E_ABORT.into())
+            }
+        };
         let com = Com::worker()?;
+        check()?;
         let loopback = !matches!(source, Source::Mic(_));
         let mut process = None;
         unsafe {
             let client: IAudioClient = match source {
                 Source::Mic(id) => {
                     let devices = enumerator()?;
+                    check()?;
                     let device = if id.is_empty() {
                         devices.GetDefaultAudioEndpoint(eCapture, eConsole)?
                     } else {
                         devices.GetDevice(&HSTRING::from(id))?
                     };
+                    check()?;
                     if let Some(expected) = expected
                         && take_string(device.GetId()?) != expected
                     {
                         return Err(E_CHANGED_STATE.into());
                     }
+                    check()?;
                     device.Activate(CLSCTX_ALL, None)?
                 }
-                Source::Speakers => enumerator()?
-                    .GetDefaultAudioEndpoint(eRender, eConsole)?
-                    .Activate(CLSCTX_ALL, None)?,
+                Source::Speakers => {
+                    let devices = enumerator()?;
+                    check()?;
+                    let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    check()?;
+                    device.Activate(CLSCTX_ALL, None)?
+                }
                 Source::Application(app) => {
-                    let (client, owner) = app.open()?;
+                    let (client, owner) = app.open(requested)?;
                     process = Some(owner);
                     client
                 }
             };
+            check()?;
             let channels = if loopback {
                 2
             } else {
@@ -261,6 +301,7 @@ impl Capture {
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
+            check()?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
@@ -269,6 +310,7 @@ impl Capture {
                 &format,
                 None,
             )?;
+            check()?;
             let reader = client.GetService()?;
             Ok(Self {
                 reader,

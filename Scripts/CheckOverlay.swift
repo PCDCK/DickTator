@@ -432,11 +432,22 @@ private final class PendingAudioInput: StudioInput {
     precondition(job.preparingAudio && job.preparationHint != nil && !job.capturing)
     job.stop()
     precondition(!job.running && !job.stopping && job.preparationHint == nil)
-    // The first dialog returns after a second attempt has already started.
-    job.start()
-    precondition(second.pending.wait(timeout: .now() + 5) == .success)
+    // A canceled hardware call can still be waiting for macOS. Repeated
+    // clicks must neither enter that driver nor queue work for later.
+    for _ in 0..<20 {
+      job.start()
+      precondition(!job.running && job.feedback == StudioCaptureIssue.busy.message)
+    }
+    precondition(devices.count == 1)
     first.answer.signal()
     precondition(first.closed.wait(timeout: .now() + 5) == .success)
+    // Keep the old completion on the main queue until a new request owns the job.
+    let limit = DispatchTime.now() + 3
+    while (try? StudioCapture.checkAvailable([.system])) == nil && DispatchTime.now() < limit {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    job.start()
+    precondition(second.pending.wait(timeout: .now() + 5) == .success)
     wait(0.05)
     precondition(job.preparingAudio && !job.capturing && job.error.isEmpty)
     job.suspend()
@@ -446,7 +457,7 @@ private final class PendingAudioInput: StudioInput {
     wait(0.05)
     precondition(!job.running && job.error.isEmpty && !job.capturing)
     precondition(!FileManager.default.fileExists(atPath: job.output.path))
-    print("Pending audio consent · cancel, retry, late response and suspend left no recording")
+    print("Pending audio consent · 20 busy retries, late response and suspend left no recording")
   }
 
   static func checkJobs() throws {

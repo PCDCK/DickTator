@@ -156,7 +156,7 @@ fn process_capture() {
     super::check_sources(&targets.clone().map(Source::Application))
         .expect("Windows reported overlapping sibling players");
     let mut sources = targets.map(|app| {
-        Capture::prepare(&Source::Application(app), false)
+        Capture::prepare(&Source::Application(app), &|| true)
             .expect("IAudioClient process loopback activation or initialization failed")
     });
     let mut buffers = [Vec::new(), Vec::new()];

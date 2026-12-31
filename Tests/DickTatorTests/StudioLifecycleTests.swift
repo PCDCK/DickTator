@@ -284,6 +284,102 @@ final class StudioLifecycleTests: XCTestCase {
     }
   }
 
+  func testAudioReservationsUseDriverIdentityAndLimitPendingTapGroups() throws {
+    let devices = StudioDeviceReservations()
+    let first = StudioCapture(), second = StudioCapture(), third = StudioCapture()
+    func app(_ id: UInt32, _ pid: Int32, _ name: String = "Player") -> StudioSource {
+      .application(OutputProcess(id: id, pid: pid, name: name))
+    }
+    try devices.reserve(app(1, 11), for: first)
+    XCTAssertThrowsError(try devices.reserve(app(1, 11, "Renamed"), for: second))
+    XCTAssertNoThrow(try devices.check([app(2, 11), app(1, 22)]))
+    try devices.reserve(app(2, 22), for: second)
+    XCTAssertThrowsError(try devices.reserve(app(3, 33), for: third))
+    // The second group can still connect both of its selected apps.
+    try devices.reserve(app(3, 33), for: second)
+    try devices.reserve(.microphone("usb-a"), for: third)
+    XCTAssertThrowsError(try devices.check([.microphone("")]))
+    XCTAssertNoThrow(try devices.check([.microphone("usb-b")]))
+    devices.releaseLast(for: third)
+    try devices.reserve(.microphone(""), for: third)
+    XCTAssertThrowsError(try devices.check([.microphone("usb-b")]))
+    devices.releaseLast(for: first)
+    devices.releaseLast(for: second)
+    XCTAssertThrowsError(try devices.check([app(2, 22)]))
+    XCTAssertNoThrow(try devices.check([app(3, 33)]))
+  }
+
+  func testHiddenConnectionTimesOutAndRemainsReservedUntilDriverCloses() throws {
+    final class LateInput: StudioInput {
+      let opening = DispatchSemaphore(value: 0)
+      let answer = DispatchSemaphore(value: 0)
+      let closing = DispatchSemaphore(value: 0)
+      let close = DispatchSemaphore(value: 0)
+      var stops = 0
+      func prepare() { XCTFail("Prepared expired input") }
+      func activate() { XCTFail("Activated expired input") }
+      func attach(_ session: StudioSession) { XCTFail("Attached expired input") }
+      func check() {}
+      func stop() {
+        stops += 1
+        closing.signal()
+        XCTAssertEqual(close.wait(timeout: .now() + 5), .success)
+      }
+    }
+    try withPreferences { prefs in
+      let input = LateInput()
+      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: folder) }
+      var attempts = 0
+      let job = StudioJob(.record, preferences: prefs, resources: folder, connectionTimeout: .milliseconds(500)) {
+        attempts += 1
+        return StudioCapture { _, _ in
+          input.opening.signal()
+          XCTAssertEqual(input.answer.wait(timeout: .now() + 5), .success)
+          return input
+        }
+      }
+      job.output = folder
+      job.setSource(nil, index: 0)
+      job.setSource(.system, index: 1)
+      job.start()
+      XCTAssertEqual(input.opening.wait(timeout: .now() + 3), .success)
+      job.setPresented(false)
+      let deadline = DispatchTime.now() + 3
+      while job.running && DispatchTime.now() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertFalse(job.running)
+      XCTAssertFalse(job.capturing)
+      XCTAssertFalse(job.snapshot.loading)
+      XCTAssertEqual(job.feedback, tr("Не удалось вовремя подключить звук. Проверь доступ в настройках macOS.",
+                                      "Audio connection timed out. Check audio access in macOS settings."))
+      XCTAssertNoThrow(try StudioCapture.checkAvailable([.microphone("fixture")]))
+      job.setPresented(true)
+      job.start()
+      XCTAssertFalse(job.running)
+      XCTAssertEqual(job.feedback, tr("Источник звука ещё занят. Повтори попытку чуть позже.",
+                                      "Audio is still busy. Try again in a moment."))
+      input.answer.signal()
+      XCTAssertEqual(input.closing.wait(timeout: .now() + 3), .success)
+      job.start()
+      XCTAssertFalse(job.running)
+      XCTAssertEqual(attempts, 1)
+      job.suspend()
+      input.close.signal()
+      let released = DispatchTime.now() + 3
+      while (try? StudioCapture.checkAvailable([.system])) == nil && DispatchTime.now() < released {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertNoThrow(try StudioCapture.checkAvailable([.system]))
+      job.resume()
+      XCTAssertEqual(input.stops, 1)
+      XCTAssertNil(job.feedback)
+      XCTAssertFalse(job.running)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+  }
+
   func testDelayedDeviceCannotStartAfterCancelLockOrDriverFailure() throws {
     final class Delayed: StudioInput {
       let opening = DispatchSemaphore(value: 0)
@@ -302,12 +398,14 @@ final class StudioLifecycleTests: XCTestCase {
       func stop() { stopped.signal() }
     }
     try withPreferences { prefs in
-      for scenario in ["escape", "stop", "lock", "failure"] {
+      for scenario in ["escape", "stop", "lock", "failure", "expired"] {
         let input = Delayed()
         input.fail = scenario == "failure"
         let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: output) }
-        let job = StudioJob(.record, preferences: prefs, resources: output) {
+        let expired = scenario == "expired"
+        let job = StudioJob(.record, preferences: prefs, resources: output,
+                            connectionTimeout: expired ? .milliseconds(500) : .seconds(20)) {
           StudioCapture { _, _ in input }
         }
         job.setSource(nil, index: 0)
@@ -328,19 +426,25 @@ final class StudioLifecycleTests: XCTestCase {
         case "escape": job.cancelVisiblePreparation()
         case "stop": job.stop()
         case "lock": job.suspend()
+        case "expired":
+          // Hold the main queue past the deadline. The driver must reject
+          // its own late success before the UI timer gets a chance to run.
+          XCTAssertEqual(input.stopped.wait(timeout: .now() + .milliseconds(510)), .timedOut)
         default: break
         }
-        if !input.fail { XCTAssertFalse(job.running) }
+        if !input.fail && !expired { XCTAssertFalse(job.running) }
         input.ready.signal()
         XCTAssertEqual(input.stopped.wait(timeout: .now() + 3), .success)
         let deadline = Date().addingTimeInterval(3)
-        while job.running && Date() < deadline {
+        while (job.running || (try? StudioCapture.checkAvailable([.system])) == nil) && Date() < deadline {
           RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
         XCTAssertFalse(input.attached)
         XCTAssertFalse(job.running)
         XCTAssertFalse(job.snapshot.loading)
-        XCTAssertEqual(!job.error.isEmpty, input.fail)
+        XCTAssertEqual(!job.error.isEmpty, input.fail || expired)
+        if expired { XCTAssertEqual(job.feedback, StudioCaptureIssue.timeout.message) }
+        XCTAssertNoThrow(try StudioCapture.checkAvailable([.system]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
       }
     }

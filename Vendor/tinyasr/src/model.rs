@@ -2543,7 +2543,6 @@ pub struct Stream<'m> {
     states: Vec<Vec<LayerState>>,
     processed: usize, // 50 Hz frames through the encoder
     dec: Decoding,
-    finished: bool,
     /// Encoder output of every chunk so far (frames x 512), kept when `keep_enc` is set (tests).
     pub keep_enc: bool,
     pub enc: Vec<f32>,
@@ -2584,7 +2583,6 @@ impl<'m> Stream<'m> {
             states,
             processed: 0,
             dec: Decoding::new(m, lang),
-            finished: false,
             keep_enc: false,
             enc: Vec::new(),
             zap_feats: Vec::new(),
@@ -2599,7 +2597,9 @@ impl<'m> Stream<'m> {
     pub fn accept(&mut self, x: &[f32]) -> Vec<Token> {
         self.audio.extend_from_slice(x);
         let n = self.audio0 + self.audio.len();
-        let ready = if self.finished { Fbank::num_frames(n) } else { Fbank::num_ready(n) };
+        // DickTator: only pre-finish stream tokens can affect the transcript.
+        // Session finalizes the remaining audio with the full-context recognizer.
+        let ready = Fbank::num_ready(n);
         if ready > self.nfeat {
             let f = self.fb.frames_at(&self.audio, self.audio0, self.nfeat, ready);
             self.feats.extend_from_slice(&f);
@@ -2624,15 +2624,6 @@ impl<'m> Stream<'m> {
             self.audio.drain(..a0 - self.audio0);
             self.audio0 = a0;
         }
-        out
-    }
-
-    /// End of input: pad with silence so the last audio goes through (like sherpa-onnx's tail padding).
-    pub fn finish(&mut self) -> Vec<Token> {
-        let pad = vec![0.0; (self.window() * 160).max(16000)];
-        let mut out = self.accept(&pad);
-        self.finished = true;
-        out.extend(self.accept(&[]));
         out
     }
 

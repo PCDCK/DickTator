@@ -3,6 +3,7 @@ mod activation;
 mod audio;
 mod dictation;
 mod discovery;
+mod driver;
 mod editor;
 mod engine;
 mod files;
@@ -44,7 +45,7 @@ thread_local! {
     static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static HOLDS: Cell<u8> = const { Cell::new(0) };
-    static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+    static DICTATION_STOP: RefCell<Option<Arc<engine::Cancel>>> = const { RefCell::new(None) };
     static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
     static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
 }
@@ -53,7 +54,7 @@ fn interrupt() {
     INTERRUPTED.set(true);
     DICTATION_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
-            stop.store(true, Ordering::Release);
+            stop.cancel();
         }
     });
 }

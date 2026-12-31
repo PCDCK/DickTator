@@ -1,7 +1,10 @@
 //! Non-blocking frontend for a Rust studio session. A single MTA worker owns
 //! the complete set of WASAPI clients. Every selected source is prepared
 //! before opening the first one. All devices are dropped on any failure.
-use super::audio::{Capture, Source, while_requested};
+use super::{
+    audio::{Capture, Source, while_requested},
+    driver::{Access, Watch, cancelled_error},
+};
 use crate::interface::tr;
 use crate::recognition;
 use dicktator_core::{
@@ -22,15 +25,13 @@ type Start = Result<Arc<Studio>, &'static str>;
 
 pub struct Session {
     opening: Option<Receiver<Start>>,
+    driver: Option<Arc<Watch>>,
     pub studio: Option<Arc<Studio>>,
     pub stop: Arc<AtomicBool>,
 }
 
 fn failed_error() -> &'static str {
     tr("Не удалось начать обработку", "Unable to start processing")
-}
-fn cancelled_error() -> &'static str {
-    tr("Запись отменена", "Recording cancelled")
 }
 fn lost_error() -> &'static str {
     tr(
@@ -45,6 +46,7 @@ impl Session {
         (
             Self {
                 opening: Some(waiting),
+                driver: None,
                 studio: None,
                 stop: Arc::new(AtomicBool::new(false)),
             },
@@ -54,20 +56,30 @@ impl Session {
 
     pub fn open(config: Config, sources: Vec<Source>) -> Result<Self, &'static str> {
         validate(&config, &sources)?;
-        let (session, ready) = Self::pending();
+        let (mut session, ready) = Self::pending();
+        let lease = if sources.is_empty() {
+            None
+        } else {
+            Some(Access::group(&sources).reserve()?)
+        };
+        let watch = Arc::new(Watch::new());
+        if lease.is_some() {
+            session.driver = Some(watch.clone());
+        }
         let quit = session.stop.clone();
         thread::Builder::new()
             .name("studio-capture".into())
             .spawn(move || {
                 let setup = || {
-                    let requested = || !quit.load(Ordering::Acquire);
-                    let assets = while_requested(&requested, recognition::assets)?
+                    let wanted = || !quit.load(Ordering::Acquire);
+                    let assets = while_requested(&wanted, recognition::assets)?
                         .ok_or_else(cancelled_error)?;
                     if sources.is_empty() {
                         // Imports and saved projects use the regular path.
                         // Opening a project doesn't require speech models.
                         return Ok((Arc::new(Studio::start(config, assets)?), Vec::new()));
                     }
+                    let requested = || wanted() && watch.opening();
                     // Resolve process overlap before opening even the mic.
                     // A stop during enumeration wins over a late conflict.
                     while_requested(&requested, || super::loopback::check_sources(&sources))?
@@ -83,31 +95,33 @@ impl Session {
                     }
                     let mut captures = Vec::new();
                     for source in &sources {
-                        let input = while_requested(&requested, || Capture::prepare(source, false))
-                            .map_err(|_| match source {
-                                Source::Mic(_) => tr(
-                                    "Проверь микрофон и доступ к нему в Windows.",
-                                    "Check your microphone and permissions in Windows.",
-                                ),
-                                Source::Speakers => tr(
-                                    "Не удалось открыть системное устройство вывода.",
-                                    "Unable to open the system output device.",
-                                ),
-                                Source::Application(_) => tr(
-                                    "Приложение недоступно. Включи звук и обнови список.",
-                                    "App unavailable. Play sound and refresh the list.",
-                                ),
-                            })?
-                            .ok_or_else(cancelled_error)?;
+                        let input =
+                            while_requested(&requested, || Capture::prepare(source, &requested))
+                                .map_err(|_| match source {
+                                    Source::Mic(_) => tr(
+                                        "Проверь микрофон и доступ к нему в Windows.",
+                                        "Check your microphone and permissions in Windows.",
+                                    ),
+                                    Source::Speakers => tr(
+                                        "Не удалось открыть системное устройство вывода.",
+                                        "Unable to open the system output device.",
+                                    ),
+                                    Source::Application(_) => tr(
+                                        "Приложение недоступно. Включи звук и обнови список.",
+                                        "App unavailable. Play sound and refresh the list.",
+                                    ),
+                                })?
+                                .ok_or_else(cancelled_error)?;
                         captures.push(input);
                     }
                     // Preserve the first device timestamp without creating a
                     // project if any later device fails or Stop wins the race.
                     let origin = Instant::now();
-                    let captures = start_inputs(captures, &quit, |client| {
+                    let captures = start_inputs(captures, &requested, |client| {
                         client.start().map_err(|_| lost_error())
                     })?;
-                    if !requested() {
+                    watch.progress()?;
+                    if !wanted() {
                         return Err(cancelled_error());
                     }
                     let studio = Arc::new(Studio::start_with_origin(config, assets, origin)?);
@@ -116,7 +130,7 @@ impl Session {
                             return Err(failed_error());
                         }
                     }
-                    if !requested() {
+                    if !wanted() {
                         return Err(cancelled_error());
                     }
                     Ok((studio, captures))
@@ -125,12 +139,16 @@ impl Session {
                     Ok((studio, mut captures)) => {
                         if ready.send(Ok(studio.clone())).is_err() {
                             studio.stop();
-                            return;
                         }
-                        if !captures.is_empty() && !studio.stopping() {
-                            let result = record(&studio, &mut captures, &quit);
+                        if !captures.is_empty() {
+                            let result = if studio.stopping() {
+                                Ok(())
+                            } else {
+                                record(&studio, &mut captures, &quit, &watch)
+                            };
                             drop(captures);
-                            if let Err(message) = result {
+                            drop(lease);
+                            if let Err(message) = watch.finish().and(result) {
                                 studio.fail(message);
                             } else {
                                 studio.stop();
@@ -138,6 +156,12 @@ impl Session {
                         }
                     }
                     Err(error) => {
+                        let error = if lease.is_some() {
+                            watch.finish().err().unwrap_or(error)
+                        } else {
+                            error
+                        };
+                        drop(lease);
                         let _ = ready.send(Err(error));
                     }
                 }
@@ -147,14 +171,32 @@ impl Session {
     }
 
     pub fn poll(&mut self) -> Result<Option<&Studio>, &'static str> {
+        let failure = self
+            .driver
+            .as_ref()
+            .and_then(|watch| watch.poll(self.stop.load(Ordering::Acquire)));
+        if failure.is_some() {
+            self.stop.store(true, Ordering::Release);
+        }
         if let Some(rx) = &self.opening {
             let result = match rx.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Empty) => match failure {
+                    Some(reason) => Err(reason),
+                    None => return Ok(None),
+                },
                 Err(TryRecvError::Disconnected) => Err(failed_error()),
             };
             self.opening = None;
             self.studio = Some(result?);
+        }
+        // A started recording can already have files. Let the normal core
+        // flush and recovery path finish even if a driver never returns.
+        if let (Some(error), Some(studio)) = (failure, &self.studio) {
+            if !studio.stopping() {
+                studio.fail(error);
+            }
+            self.driver = None;
         }
         Ok(self.studio.as_deref())
     }
@@ -207,17 +249,21 @@ fn validate(config: &Config, sources: &[Source]) -> Result<(), &'static str> {
 // already-started client before the UI can retry using the same device.
 fn start_inputs<T>(
     mut clients: Vec<T>,
-    stop: &AtomicBool,
+    requested: &impl Fn() -> bool,
     mut start: impl FnMut(&mut T) -> Result<(), &'static str>,
 ) -> Result<Vec<T>, &'static str> {
     for client in &mut clients {
-        while_requested(&|| !stop.load(Ordering::Acquire), || start(client))?
-            .ok_or_else(cancelled_error)?;
+        while_requested(requested, || start(client))?.ok_or_else(cancelled_error)?;
     }
     Ok(clients)
 }
 
-fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result<(), &'static str> {
+fn record(
+    studio: &Studio,
+    clients: &mut [Capture],
+    stop: &AtomicBool,
+    watch: &Watch,
+) -> Result<(), &'static str> {
     let mut last = vec![Instant::now(); clients.len()];
     let mut pcm = Vec::with_capacity(2048);
     while !studio.stopping() {
@@ -230,6 +276,7 @@ fn record(studio: &Studio, clients: &mut [Capture], stop: &AtomicBool) -> Result
         for (i, client) in clients.iter_mut().enumerate() {
             pcm.clear();
             let age = client.read_timed(&mut pcm).map_err(|_| lost_error())?;
+            watch.progress()?;
             if !pcm.is_empty() {
                 last[i] = Instant::now();
                 if !studio.feed_timed(i, client.rate, client.channels, &pcm, age) {
@@ -256,6 +303,19 @@ mod tests {
     use dicktator_core::studio::{Mode, Track};
 
     #[test]
+    fn cancelling_connect_does_not_wait_for_or_rearm_a_late_driver() {
+        let (mut session, ready) = Session::pending();
+        let watch = Arc::new(Watch::new());
+        session.driver = Some(watch.clone());
+        assert!(matches!(session.poll(), Ok(None)));
+        session.stop(true);
+        assert!(matches!(session.poll(), Err(error) if error == cancelled_error()));
+        assert!(!watch.opening());
+        assert_eq!(watch.progress(), Err(cancelled_error()));
+        assert!(ready.send(Err("late driver")).is_err());
+    }
+
+    #[test]
     fn failed_or_cancelled_start_drops_every_input_before_retry() {
         use std::rc::Rc;
 
@@ -263,7 +323,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             let opened = Rc::new(());
             let mut attempts = 0;
-            let result = start_inputs(vec![None; 3], &stop, |slot| {
+            let result = start_inputs(vec![None; 3], &|| !stop.load(Ordering::Acquire), |slot| {
                 attempts += 1;
                 if attempts == 2 {
                     stop.store(cancel, Ordering::Release);
@@ -285,12 +345,14 @@ mod tests {
         }
         let stop = AtomicBool::new(true);
         assert_eq!(
-            start_inputs(vec![()], &stop, |_| panic!("input started after stop")),
+            start_inputs(vec![()], &|| !stop.load(Ordering::Acquire), |_| panic!(
+                "input started after stop"
+            )),
             Err(cancelled_error())
         );
         stop.store(false, Ordering::Release);
         assert_eq!(
-            start_inputs(vec![()], &stop, |_| {
+            start_inputs(vec![()], &|| !stop.load(Ordering::Acquire), |_| {
                 stop.store(true, Ordering::Release);
                 Ok(())
             }),

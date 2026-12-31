@@ -1,6 +1,6 @@
 //! WASAPI device and session enumeration can wait on drivers. Deliver a plain
 //! data snapshot to the owning STA. Never move COM objects across apartments.
-use super::{Com, audio, loopback};
+use super::{Com, audio, driver::Access, loopback};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -38,6 +38,10 @@ impl Discovery {
         if !refresh && time.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
+        // A lock/suspend discards the receiver, not a blocked driver call.
+        let Ok(lease) = Access::Discovery.reserve() else {
+            return;
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         let destination = window as usize;
         let task = thread::Builder::new()
@@ -55,6 +59,7 @@ impl Discovery {
                 } else {
                     Devices::default()
                 };
+                drop(lease);
                 if tx.send(snapshot).is_ok() {
                     // Wakeup only. No pointer, device name or process data in the message.
                     unsafe {

@@ -4,7 +4,7 @@ use super::{
     App, CANCEL, DICTATION_STOP, INTERRUPTED, Phase,
     audio::DictationMic,
     concealed, down,
-    engine::{Event, Recording},
+    engine::{Event, MIN_HOLD, Recording, StartError},
     paint,
     settings::{KEYS, Settings},
     target::{Outcome, Target},
@@ -22,8 +22,6 @@ use windows_sys::Win32::{
     System::SystemInformation::GetTickCount64,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow},
 };
-
-const MIN_HOLD: Duration = Duration::from_millis(180);
 
 // WM_HOTKEY records a wrapping millisecond count when posted. Include
 // queueing in the deadline. A press that sat in the queue during a
@@ -267,14 +265,26 @@ impl App {
         };
         let key = KEYS[self.prefs.key].1;
         let language = self.prefs.language;
-        let Some(recording) = self
+        let recording = match self
             .engine
             .start(SPEECH_LANGUAGES[language], mic, move || down(key))
-        else {
-            self.phase = Phase::Failed;
-            self.reset();
-            self.ui.show();
-            return;
+        {
+            Ok(recording) => recording,
+            Err(StartError::Model) => {
+                self.phase = Phase::Failed;
+                self.reset();
+                self.ui.show();
+                return;
+            }
+            Err(StartError::Audio(error)) => {
+                self.notice(
+                    tr("Не удалось начать запись", "Could not start recording"),
+                    error,
+                    None,
+                    None,
+                );
+                return;
+            }
         };
         INTERRUPTED.set(false);
         DICTATION_STOP.replace(Some(recording.cancelled.clone()));
@@ -340,6 +350,16 @@ impl App {
             || down(VK_RWIN)
         {
             self.reset();
+            return;
+        }
+        if let Some(error) = gesture.recording.driver_error() {
+            gesture.recording.cancelled.cancel();
+            self.notice(
+                tr("Не удалось записать речь", "Unable to record speech"),
+                error,
+                None,
+                None,
+            );
             return;
         }
         if gesture.target.as_ref().is_some_and(|t| !t.current()) {

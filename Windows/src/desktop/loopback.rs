@@ -59,12 +59,12 @@ impl Application {
         })
     }
 
-    pub fn open(&self) -> Result<(IAudioClient, Process)> {
+    pub fn open(&self, requested: &impl Fn() -> bool) -> Result<(IAudioClient, Process)> {
         let process = Process::open(self.pid).ok_or(E_FAIL)?;
         if process.creation_time() != Some(self.created) || !process.alive() {
             return Err(E_FAIL.into());
         }
-        let client = activate(self.pid)?;
+        let client = activate(self.pid, requested)?;
         if !process.alive() {
             return Err(E_FAIL.into());
         }
@@ -320,8 +320,8 @@ fn activation_blob(pid: u32) -> Result<PROPVARIANT> {
     })
 }
 
-fn activate(pid: u32) -> Result<IAudioClient> {
-    if pid == 0 || !supported() {
+fn activate(pid: u32, requested: &impl Fn() -> bool) -> Result<IAudioClient> {
+    if pid == 0 || !supported() || !requested() {
         return Err(E_FAIL.into());
     }
     let variant = activation_blob(pid)?;
@@ -337,6 +337,9 @@ fn activate(pid: u32) -> Result<IAudioClient> {
         pending
             .recv_timeout(Duration::from_secs(8))
             .map_err(|_| E_FAIL)?;
+        if !requested() {
+            return Err(E_FAIL.into());
+        }
         let mut status = E_FAIL;
         let mut object = None;
         operation.GetActivateResult(&mut status, &mut object)?;
@@ -440,7 +443,7 @@ mod tests {
             options.ProcessLoopbackMode,
             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
         );
-        assert!(activate(0).is_err());
+        assert!(activate(0, &|| true).is_err());
         assert!(Process::open(0).is_none());
         assert!(Process::open(std::process::id()).is_none());
     }
@@ -452,7 +455,7 @@ mod tests {
             created: 0,
             name: "No longer running".into(),
         };
-        assert!(app.open().is_err());
+        assert!(app.open(&|| true).is_err());
     }
 
     #[test]

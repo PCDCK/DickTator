@@ -220,6 +220,8 @@ struct StudioLane: Identifiable, Equatable {
 
   private var capture: StudioCapture?
   private let makeCapture: () -> StudioCapture
+  private let connectionTimeout: DispatchTimeInterval
+  private var connectionTimer: DispatchWorkItem?
   private var player: StudioPlayback?
   private var session: StudioSession?
   private var wav: StudioAudioExport?
@@ -257,9 +259,11 @@ struct StudioLane: Identifiable, Equatable {
   var hasSuspendedEdits: Bool { suspendedEdit != nil }
 
   init(_ page: StudioPage, preferences: UserDefaults = .standard,
-       resources: URL? = Bundle.main.resourceURL, makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
+       resources: URL? = Bundle.main.resourceURL, connectionTimeout: DispatchTimeInterval = .seconds(20),
+       makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
     self.page = page
     self.makeCapture = makeCapture
+    self.connectionTimeout = connectionTimeout
     self.preferences = preferences
     self.resources = resources
     func saved(_ key: String) -> Language? {
@@ -514,6 +518,7 @@ struct StudioLane: Identifiable, Equatable {
       guard let resources else {
         throw StudioError(tr("Не удалось найти ресурсы приложения.", "Couldn’t find the app’s resources."))
       }
+      if page.streams { try StudioCapture.checkAvailable(sources) }
       cancelRefresh()
       if sources.contains(where: \.mic) && !PermissionManager.microphone {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
@@ -542,9 +547,11 @@ struct StudioLane: Identifiable, Equatable {
       snapshot.loading = true
       let capture = makeCapture()
       self.capture = capture
+      let deadline = connectionDeadline(for: capture)
       stateChanged()
-      capture.start(config: config, sources: sources, resources: resources) { [weak self] result in
+      capture.start(config: config, sources: sources, resources: resources, deadline: deadline) { [weak self] result in
         guard let self, self.capture === capture else { return }
+        self.cancelConnectionTimer()
         switch result {
         case .failure(let error):
           self.snapshot.loading = false
@@ -560,6 +567,25 @@ struct StudioLane: Identifiable, Equatable {
     } catch {
       self.error = StudioCaptureIssue.reason(error)
     }
+  }
+
+  // Only physical startup is timed. A microphone permission dialog precedes
+  // this step, and the deadline is independent of the Studio window's lifetime.
+  private func connectionDeadline(for capture: StudioCapture) -> DispatchTime? {
+    guard page.streams else { return nil }
+    let deadline = DispatchTime.now() + connectionTimeout
+    let timer = DispatchWorkItem { [weak self, weak capture] in
+      guard let self, let capture, self.capture === capture else { return }
+      self.cancelPreparation(reason: .timeout)
+    }
+    connectionTimer = timer
+    DispatchQueue.main.asyncAfter(deadline: deadline, execute: timer)
+    return deadline
+  }
+
+  private func cancelConnectionTimer() {
+    connectionTimer?.cancel()
+    connectionTimer = nil
   }
 
   func requestMicrophone(for sources: [StudioSource], authorize: @escaping @MainActor () async -> Bool) {
@@ -670,7 +696,8 @@ struct StudioLane: Identifiable, Equatable {
   func cancelVisiblePreparation() -> Bool {
     presented && cancelPreparation()
   }
-  private func cancelPreparation() -> Bool {
+  @discardableResult
+  private func cancelPreparation(reason: StudioCaptureIssue? = nil) -> Bool {
     guard preparingAudio else { return false }
     if consent != nil {
       consent = nil
@@ -679,9 +706,11 @@ struct StudioLane: Identifiable, Equatable {
       return true
     }
     guard capture?.cancelPreparation() == true else { return false }
+    cancelConnectionTimer()
     capture = nil
     running = false
     clear()
+    if let reason { error = reason.rawValue }
     stateChanged()
     return true
   }

@@ -64,6 +64,55 @@ fn decode(mut decoder: Dictation<'_>, pcm: &[f32], expected: &[&str]) -> Result<
     Ok(normalized(&text))
 }
 
+// Stop exactly when TinyASR emits a full-context draft. Clearing an
+// already empty phrase list invalidates its last pass without changing
+// the recognition request. Both sessions must still commit the same
+// words, spacing, punctuation, timestamps and end-of-utterance events.
+fn check_finish(models: &tinyasr::Models, language: &str, pcm: &[f32]) -> Result<()> {
+    use tinyasr::{Event, Options, Session};
+
+    for low_cpu in [false, true] {
+        let session = || {
+            Session::new(
+                models,
+                language,
+                Options {
+                    clock: Some(Box::new(|| 0.)),
+                    low_cpu,
+                    ..Options::default()
+                },
+            )
+        };
+        let mut cached = session()?;
+        let mut fresh = session()?;
+        let prime = [0.; RATE / 5];
+        assert!(cached.push(&prime) == fresh.push(&prime));
+        let mut checked = false;
+        for block in pcm.chunks_exact(RATE / 25) {
+            let events = cached.push(block);
+            assert!(events == fresh.push(block));
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::Partial { open, .. } if !open.is_empty()))
+            {
+                fresh.set_context_phrases(&[], 0.);
+                let last = cached.finish();
+                assert!(last == fresh.finish(), "final events for {language}");
+                assert!(
+                    last.iter()
+                        .any(|e| matches!(e, Event::Commit(w) if !w.is_empty()))
+                );
+                assert!(cached.finish().is_empty() && fresh.finish().is_empty());
+                assert!(cached.push(block).is_empty() && fresh.push(block).is_empty());
+                checked = true;
+                break;
+            }
+        }
+        assert!(checked, "No open words to test for {language}");
+    }
+    Ok(())
+}
+
 fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Result<()> {
     let asr = SpeechModel::Files(models.into()).load()?;
     let lid = DetectorModel::Files(models.into()).load()?;
@@ -71,6 +120,7 @@ fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Res
     assert!(decode(auto("en")?, &vec![0.; RATE], &[])?.is_empty());
     let mut manual = Vec::new();
     for (i, language) in LANGUAGES.into_iter().enumerate() {
+        check_finish(&asr, language, &clips[i])?;
         let fixed = Dictation::Manual(Decoder::new(&asr, language)?);
         let reference = decode(fixed, &clips[i], &[language])?;
         assert!(reference.contains(["привет", "hello"][i]));
