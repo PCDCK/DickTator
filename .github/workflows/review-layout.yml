@@ -1,4 +1,4 @@
-name: Check native Windows layout with synthetic waveforms
+name: Time local import and translation in the Windows client
 on:
   push:
     branches: ['qa/studio-ui-0.5']
@@ -22,19 +22,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh run download 52954821362 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 52957079331 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $zip = 'dist/DickTator-windows-x64.zip'
-          if ((Get-FileHash $zip).Hash -ne 'c0d9e6316f279c59806b77bad7154bc7c9a4740cbd590230ccc1ca00c33b69c7') { throw 'Archive hash failed' }
+          if ((Get-FileHash $zip).Hash -ne '623b2473c0126410b0a368aec63ed0e2ad5d59d4d940c153095e1b040a7bc322') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
-      - name: Check playhead, selection and sizing inside this app only
-        shell: pwsh
-        run: python -u .github/review-check/layout.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: Windows-synthetic-client
-          path: shots/*.png
-          if-no-files-found: error
-          retention-days: 2
-          compression-level: 0
+          gh run download 52886593413 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir old
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $zip = 'old/DickTator-windows-x64.zip'
+          if ((Get-FileHash $zip).Hash -ne '979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f') { throw 'Archive hash failed' }
+          Expand-Archive $zip -DestinationPath old/preview
+      - name: Compare 0.4 and 0.5 on the same two English speech fixtures
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP 'two-signals'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Add-Type -AssemblyName System.Speech
+          $speech = @(
+            'Hello, how are you? The weather is nice today. This is a test of local voice recognition.',
+            'Please send me a message. I will travel to London by train tomorrow. Thank you for your help.'
+          )
+          for ($i=0; $i -lt 2; $i++) {
+            $tts=New-Object System.Speech.Synthesis.SpeechSynthesizer
+            try {
+              $voices = @($tts.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'en' })
+              $tts.SelectVoice($voices[$i % $voices.Count].VoiceInfo.Name)
+              $tts.SetOutputToWaveFile((Join-Path $out "speech-$i.wav"))
+              $tts.Speak($speech[$i])
+              $tts.SetOutputToNull()
+            } finally { $tts.Dispose() }
+          }
+          python -u .github/review-check/layout.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows import measurement failed" }
