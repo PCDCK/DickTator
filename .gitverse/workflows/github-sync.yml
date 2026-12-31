@@ -9,7 +9,7 @@ jobs:
   sync:
     if: gitverse.repository == 'elay/DickTator'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -42,4 +42,18 @@ jobs:
             echo "GitVerse is missing the following GitHub refs"
             cat "$report/missing"
             exit 1
+          fi
+
+      - name: Test release synchronization offline
+        run: python3 -B .gitverse/test_releases.py
+
+      - name: Mirror published macOS releases and verify downloads
+        env:
+          GITVERSE_TOKEN: ${{ gitverse.token }}
+          EVENT: ${{ gitverse.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            python3 .gitverse/releases.py --verify-all
+          else
+            python3 .gitverse/releases.py
           fi

@@ -14,11 +14,17 @@
   <a href="https://github.com/elaylama/DickTator/releases/latest">О релизе</a>
 </p>
 
+<p align="center">
+  GitVerse · <a href="https://gitverse.ru/elay/DickTator/releases/download/v0.4/DickTator.dmg">Скачать DMG 0.4</a> ·
+  <a href="https://gitverse.ru/elay/DickTator/releases/download/v0.4/SHA256SUMS.txt">SHA-256</a> ·
+  <a href="https://gitverse.ru/elay/DickTator/releases">Все версии</a>
+</p>
+
 <p align="center">Версия 0.4 · macOS 14+ · Apple silicon (M1 и новее)</p>
 
 [Исходники на GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Предложить изменение](https://github.com/elaylama/DickTator/pulls)
 
-GitVerse получает ветки и теги с GitHub каждый час. Установщик для Mac и контрольную сумму я публикую в [GitHub Releases](https://github.com/elaylama/DickTator/releases/latest). Оттуда же DickTator получает обновления по твоей команде.
+GitVerse каждый час получает с GitHub ветки, теги и [релизы для Mac](https://gitverse.ru/elay/DickTator/releases). В приложении команда «Проверить обновления…» по-прежнему обращается к GitHub.
 
 ## Windows x64
 
@@ -54,14 +60,22 @@ GitVerse получает ветки и теги с GitHub каждый час. 
 
 ## Установка
 
-1. Скачай [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) и [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). Если оба файла лежат в «Загрузках», проверь их в Терминале командой ниже. Ожидаемый результат — `DickTator.dmg: OK`. Если сумма не совпала, остановись.
+1. Скачай `DickTator.dmg` и файл SHA-256 одной версии с [GitHub](https://github.com/elaylama/DickTator/releases/latest) или [GitVerse](https://gitverse.ru/elay/DickTator/releases). Если оба файла лежат в «Загрузках», выполни в Терминале команду для выбранного сайта. Продолжай только при результате `DickTator.dmg: OK`.
 2. Открой образ и перетащи **DickTator** в **«Программы»**. Извлеки образ и запусти приложение из «Программ». Значок микрофона появится в строке меню вверху экрана.
 3. В окне DickTator нажми **«Разрешить»** рядом с микрофоном и подтверди запрос macOS. Нажми **«Настроить»** рядом с универсальным доступом. Это разрешение нужно для горячей клавиши и вставки текста. [Как выбрать приложения](#разрешения).
 4. Щёлкни в тестовом поле, удерживай **правый ⌥ Option**, скажи «Привет, как дела?» и отпусти. Когда оба разрешения получены и загрузка закончена, нажми **«Готово»**.
 5. Для английской речи выбери **EN** в окне проверки или **Язык → Английский** в меню микрофона. По умолчанию выбран русский язык.
 
+**GitHub**
+
 ```sh
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
+```
+
+**GitVerse**
+
+```sh
+cd ~/Downloads && shasum -a 256 -c SHA256SUMS.txt
 ```
 
 > **Первый запуск.** Версия 0.4 подписана локально (ad hoc), без Developer ID и нотариализации Apple. Если macOS не может проверить разработчика, сверь сумму с [релизом](https://github.com/elaylama/DickTator/releases/latest). Если доверяешь источнику, после попытки запуска открой **Системные настройки → Конфиденциальность и безопасность** и подтверди открытие именно DickTator. При предупреждении о вредоносном ПО остановись. [Инструкция Apple](https://support.apple.com/ru-ru/102445).
@@ -91,7 +105,7 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 2. Нажми **«Скачать DMG»**. Файл появится в «Загрузках» после проверки размера и SHA-256. Загрузку можно отменить.
 3. Нажми **«Открыть DMG и выйти»**. В Finder перетащи DickTator в «Программы», подтверди замену и снова запусти приложение. macOS может повторно запросить разрешения.
 
-Проверка запускается только по твоей команде. GitHub получает обычный сетевой запрос, включая IP-адрес. DickTator не отправляет звук, текст или настройки. Диктовка работает офлайн. Если GitHub временно недоступен, повтори проверку позже или открой [страницу релизов](https://github.com/elaylama/DickTator/releases).
+Проверка запускается только по твоей команде. GitHub получает обычный сетевой запрос, включая IP-адрес. DickTator не отправляет звук, текст или настройки. Диктовка работает офлайн. Если GitHub временно недоступен, скачай обновление вручную с [GitVerse](https://gitverse.ru/elay/DickTator/releases).
 
 **Удаление.** Заверши приложение, отзови разрешения и перемести его из «Программ» в Корзину.
 

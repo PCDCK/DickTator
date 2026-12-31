@@ -62,7 +62,15 @@ git clone https://gitverse.ru/elay/DickTator.git
 
 [Задача GitVerse CI](.gitverse/workflows/github-sync.yml) запускается каждый час на 38-й минуте. Её можно запустить вручную из [CI/CD](https://gitverse.ru/elay/DickTator/cicd) для ветки `main`. Она читает публичные ветки и теги GitHub, отправляет их одной атомарной операцией и сверяет SHA. Для записи используется временный доступ задачи к этому репозиторию.
 
-Чтобы сохранить историю, задача пропускает удаления. При расхождении истории или замене тега Git отменяет всю отправку. Сверь обе стороны командами ниже, сохрани независимые изменения через PR на GitHub и повтори запуск. Обсуждения, PR и файлы релизов остаются на GitHub. Это сохраняет адрес проверки обновлений для уже установленных копий приложения.
+Чтобы сохранить историю, задача пропускает удаления. При расхождении истории или замене тега Git отменяет всю отправку. Сверь обе стороны командами ниже, сохрани независимые изменения через PR на GitHub и повтори запуск. Обсуждения, PR и проверка обновлений из приложения остаются на GitHub.
+
+### Зеркало релизов для Mac
+
+После публикации или правки релиза [GitHub Actions](.github/workflows/release-index.yml) обновляет `releases.json` в служебной ветке [release-index](https://github.com/elaylama/DickTator/tree/release-index). В ней только открытые метаданные выпусков для Mac. Сохраняй эту ветку отдельно от `main`. Так GitVerse получает список через Git даже при исчерпании общего лимита API GitHub. Резервный запуск проходит ежедневно в 03:12 UTC. Если файлы добавлены позже, запусти **Index public macOS releases** на GitHub вручную.
+
+После сверки тегов [скрипт GitVerse](.gitverse/releases.py) проверяет размер и SHA-256 каждого нового файла и сверяет сумму с образом. Он загружает пару в черновик, проверяет список вложений, публикует релиз и повторно скачивает оба файла без авторизации. На GitVerse контрольная сумма называется `SHA256SUMS.txt`, поскольку API отклоняет имя `DickTator.dmg.sha256`. Содержимое совпадает. В ссылках обеих README при выпуске меняй также номер версии GitVerse.
+
+По расписанию для уже опубликованных версий скрипт сверяет размеры и скачивает только контрольные суммы. Ручной запуск на GitVerse проверяет все файлы с обеих площадок. После сбоя можно повторить запуск. Скрипт продолжит собственный черновик с теми же SHA-256. При конфликте проверь файлы и тег вручную. Задача не удаляет релизы, не заменяет вложения и не публикует чужие черновики. Локальный тест без сети и ключей — `python3 -B .gitverse/test_releases.py`.
 
 ```sh
 git ls-remote --refs --heads --tags https://github.com/elaylama/DickTator.git | sort
@@ -83,7 +91,11 @@ See [Windows x64](#windows-x64) above for the Windows build and verification ste
 
 Use a native Apple silicon shell on macOS 14 or newer with Xcode, its command-line tools, Swift 5.10+ and Rust 1.101.0 supporting edition 2024 and the `aarch64-apple-darwin` target. The build commands at the top download and verify pinned models, cache them in `Vendor/Models` and create a locally signed app. Quit the app before replacing it. For Xcode, run `./Scripts/prepare.sh` before opening [Package.swift](Package.swift).
 
-Submit changes on [GitHub](https://github.com/elaylama/DickTator/pulls). [GitVerse CI](https://gitverse.ru/elay/DickTator/cicd) pulls all public branches and tags at minute 38 of every hour. You can also run the [workflow](.gitverse/workflows/github-sync.yml) manually on `main`. It checks the resulting commit IDs, keeps GitVerse-only refs and rejects the entire push on a history or tag conflict. Compare both remotes with the commands above before retrying. GitHub hosts pull requests, discussions and release assets so installed clients can keep using the same update URL.
+Submit changes on [GitHub](https://github.com/elaylama/DickTator/pulls). [GitVerse CI](https://gitverse.ru/elay/DickTator/cicd) pulls all public branches and tags at minute 38 of every hour. You can also run the [workflow](.gitverse/workflows/github-sync.yml) manually on `main`. It checks the resulting commit IDs, keeps GitVerse-only refs and rejects the entire push on a history or tag conflict. Compare both remotes with the commands above before retrying. Pull requests, discussions and in-app update checks stay on GitHub.
+
+[GitHub Actions](.github/workflows/release-index.yml) updates `releases.json` on the separate [release-index](https://github.com/elaylama/DickTator/tree/release-index) branch when a public Mac release changes and daily at 03:12 UTC. Keep this data branch separate from `main`. It avoids shared GitHub API limits on GitVerse runners. Run **Index public macOS releases** manually after late asset uploads. Update the versioned GitVerse links in both READMEs for each release.
+
+After tag verification the [mirror](.gitverse/releases.py) checks file sizes, GitHub digests and the checksum against the DMG. It stages both files in a draft, publishes it and verifies the public downloads. GitVerse rejects the original checksum filename, so the same bytes are uploaded as `SHA256SUMS.txt`. Scheduled runs check existing sizes and checksum files. Manual GitVerse runs verify all downloads from both hosts. A retry resumes matching drafts. Inspect conflicts manually. The job preserves existing assets, unrelated drafts and releases removed upstream. Run `python3 -B .gitverse/test_releases.py` for offline tests.
 
 Start a branch from current `main`, using a fork for external contributions. Submit changes by pull request. Describe the behavior, include reproduction steps and run `swift test -c release` after preparing the dependencies. For UI changes run `./Scripts/check-ui.sh`. For performance changes include comparable before and after results. Update both READMEs and relevant technical documentation. Keep message sending manual and prevent duplicate insertion.
 
