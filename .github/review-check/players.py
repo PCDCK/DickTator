@@ -280,6 +280,17 @@ try:
     counts=[measure(project.parent/f"track-0{i+1}.wav",freq[i],freq[1-i]) for i in range(2)]
     assert counts[0]==counts[1]
     print("Isolated two simultaneous process signals in both channels of both WAV files")
+    for lane in range(2):
+        for c in state['cues']:
+            if c['track'] != lane:
+                continue
+            text = c['original'].lower()
+            words = text.split()
+            # Report numeric boundaries, lengths and match counts, never the source text.
+            print("Cue", lane, c["language"], c["start"], c["end"],
+                  "words", len(words), "latin", sum("a"<=x<="z" for x in text),
+                  "cyrillic", sum("а"<=x<="я" for x in text), "ru_ref", len(set(words).intersection(refs[lane])),
+                  "sapi_words", [x for x in ["hello","weather","recognition","london","train","message"] if x in text])
     for i in range(2):
         track=state["tracks"][i]
         assert track["name"].endswith(" · "+str(players[i].pid)) and track["language"]=="auto",track
