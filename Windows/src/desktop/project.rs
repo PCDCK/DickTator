@@ -3,7 +3,9 @@ use super::{
     session::Session, settings, transcript::Transcript,
 };
 use crate::recognition::{LANGUAGES, suffix};
-use dicktator_core::studio::{Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project};
+use dicktator_core::studio::{
+    Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project, is_subtitle,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -170,7 +172,7 @@ impl Project {
         // A replacement drops the old receiver. A late reply can never
         // populate another file's picker or reopen a locked session.
         self.media = Media::default();
-        if !is_project(&path) {
+        if !is_project(&path) && !is_subtitle(&path) {
             let input = path.clone();
             let (tx, rx) = mpsc::channel();
             self.media.pending = Some(rx);
@@ -215,7 +217,10 @@ impl Project {
     }
 
     pub fn can_import(&self) -> bool {
-        self.file.is_some() && (self.archive() || self.media.chosen().is_some())
+        self.file.is_some() && (self.archive() || self.subtitles() || self.media.chosen().is_some())
+    }
+    pub fn subtitles(&self) -> bool {
+        self.mode == Mode::File && self.file.as_deref().is_some_and(is_subtitle)
     }
     pub fn archive(&self) -> bool {
         self.mode == Mode::File
@@ -241,6 +246,7 @@ impl Project {
         self.state.done
             && !self.running
             && self.state.duration_ms > 0
+            && !self.subtitles()
             && self.state.restored.as_ref().is_none_or(|info| info.audio)
             && (self.mode == Mode::File
                 || (self.mode == Mode::Record && self.state.folder.is_some()))
@@ -351,7 +357,8 @@ impl Project {
             return match self.mode {
                 Mode::Record => "Идёт запись",
                 Mode::Live => "Слушаю",
-                Mode::File if self.archive() => "Открываю…",
+                Mode::File if self.subtitles() && self.translate => "Перевожу…",
+                Mode::File if self.archive() || self.subtitles() => "Открываю…",
                 Mode::File => "Распознаю…",
                 Mode::Text => "Перевожу…",
             };
@@ -435,7 +442,7 @@ impl Project {
                 return Err("Введи текст для перевода.");
             }
             if self.mode == Mode::File && !self.can_import() {
-                return Err("Выбери аудиофайл и дорожку.");
+                return Err("Выбери файл и укажи дорожку, если их несколько.");
             }
             let lang = LANGUAGES[self.languages[0]];
             settings::write(
@@ -451,6 +458,8 @@ impl Project {
                     && let Some(stream) = self.media.chosen()
                 {
                     &stream.label
+                } else if self.subtitles() {
+                    "Субтитры"
                 } else if self.mode == Mode::File {
                     "Файл"
                 } else {

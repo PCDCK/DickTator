@@ -106,12 +106,8 @@ fn translate(
             Entry::Vacant(slot) => slot.insert(Translator::load(root, lang)?),
             Entry::Occupied(slot) => slot.into_mut(),
         };
-        let mut output = String::new();
-        for piece in document::pieces(&cue.original) {
-            progress.check()?;
-            output.push_str(&document::translate(piece, translator));
-        }
-        let translated = revision::line(&output)?;
+        let translated =
+            document::translate_phrase(&cue.original, translator, || progress.check())?;
         if !translated.is_empty() {
             result.push(Suggestion { index, translated });
         }

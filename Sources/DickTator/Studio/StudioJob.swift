@@ -66,7 +66,12 @@ struct StudioLane: Identifiable, Equatable {
   var canStart: () -> Bool = { true }
   var mayPlay: () -> Bool = { true }
   var isProject: Bool { page == .file && file?.pathExtension.lowercased() == "dicktator" }
-  var canProcessFile: Bool { file != nil && !probing && (isProject || selectedTrack != nil) }
+  var isSubtitle: Bool { page == .file && ["srt", "vtt"].contains(file?.pathExtension.lowercased() ?? "") }
+  var canProcessFile: Bool { file != nil && !probing && (isProject || isSubtitle || selectedTrack != nil) }
+  var actionTitle: String {
+    if page == .text || (isSubtitle && translate) { return "Перевести" }
+    return isProject || isSubtitle ? "Открыть" : "Распознать"
+  }
   var fileLabel: String? {
     guard let file else { return nil }
     if isProject && file.lastPathComponent.lowercased() == "session.dicktator" {
@@ -76,7 +81,7 @@ struct StudioLane: Identifiable, Equatable {
     return file.lastPathComponent
   }
   var reviewable: Bool {
-    !running && snapshot.done && snapshot.durationMs > 0 && snapshot.restored?.audio != false &&
+    !running && !isSubtitle && snapshot.done && snapshot.durationMs > 0 && snapshot.restored?.audio != false &&
       (page == .file || (page == .record && snapshot.folder != nil))
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
@@ -97,7 +102,8 @@ struct StudioLane: Identifiable, Equatable {
     if running && snapshot.paused { return "Пауза" }
     if running && session == nil && snapshot.durationMs == 0 { return "Подключаю…" }
     if running && page.streams { return page == .record ? "Идёт запись" : "Слушаю" }
-    if running && isProject { return "Открываю…" }
+    if running && isSubtitle && translate { return "Перевожу…" }
+    if running && (isProject || isSubtitle) { return "Открываю…" }
     if running { return page == .text ? "Перевожу…" : "Распознаю…" }
     if snapshot.done {
       if !error.isEmpty { return "Обработка прервана" }
@@ -173,7 +179,7 @@ struct StudioLane: Identifiable, Equatable {
 
   func chooseAudio() {
     let panel = NSOpenPanel()
-    panel.title = "Выбери аудио или проект DickTator"
+    panel.title = "Выбери медиа, субтитры или проект DickTator"
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
     panel.allowedContentTypes = Self.extensions.compactMap { UTType(filenameExtension: $0) }
@@ -183,19 +189,19 @@ struct StudioLane: Identifiable, Equatable {
   }
   static let extensions = [
     "wav", "wave", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "oga", "opus",
-    "webm", "aiff", "aif", "caf", "mka", "mkv", "dicktator",
+    "webm", "aiff", "aif", "caf", "mka", "mkv", "srt", "vtt", "dicktator",
   ]
   func selectAudio(_ url: URL) {
     guard !running, !saving, editing == nil else { return }
     guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else {
-      error = "Выбери поддерживаемый аудиофайл или проект DickTator."
+      error = "Выбери медиафайл, субтитры SRT или WebVTT либо проект DickTator."
       return
     }
     clear()
     cancelProbe()
     file = url
     error = ""
-    guard !isProject else { return }
+    guard !isProject, !isSubtitle else { return }
     probing = true
     probeTask = Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) {
@@ -262,13 +268,14 @@ struct StudioLane: Identifiable, Equatable {
         StudioTrack(name: $0.title(mics), language: $0.language.rawValue)
       }
     } else {
-      if page == .file && !canProcessFile { throw StudioError("Выбери доступную аудиодорожку.") }
+      if page == .file && !canProcessFile { throw StudioError("Выбери файл и укажи дорожку, если их несколько.") }
       if page == .text && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         throw StudioError("Введи текст для перевода.")
       }
       let stream = mediaTracks.first { $0.id == selectedTrack }
       let label = mediaTracks.count > 1 ? stream?.label : nil
-      tracks = [StudioTrack(name: label ?? (page == .file ? "Файл" : "Текст"), language: language.rawValue)]
+      let name = isSubtitle ? "Субтитры" : (page == .file ? "Файл" : "Текст")
+      tracks = [StudioTrack(name: label ?? name, language: language.rawValue)]
     }
     let config = StudioConfig(
       mode: page.rawValue, tracks: tracks, translate: translate || page == .text,

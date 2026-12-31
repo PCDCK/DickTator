@@ -694,7 +694,7 @@ fn controls(ui: &Ui, job: &Project) {
         ),
         Mode::File => (
             "Файлы",
-            "Открой аудио для распознавания или сохранённый проект.",
+            "Открой медиафайл, субтитры или сохранённый проект.",
         ),
         Mode::Text => ("Перевод", "Русский и английский в обе стороны, без сети."),
     };
@@ -794,6 +794,8 @@ fn controls(ui: &Ui, job: &Project) {
             LANGUAGE,
             if job.archive() {
                 "Проект без повторного распознавания"
+            } else if job.subtitles() {
+                "Язык текста"
             } else {
                 "Язык речи"
             },
@@ -818,9 +820,9 @@ fn controls(ui: &Ui, job: &Project) {
                 "Отмена"
             } else if job.media.probing() {
                 "Читаю файл…"
-            } else if mode == Mode::Text {
+            } else if mode == Mode::Text || (job.subtitles() && job.translate) {
                 "Перевести"
-            } else if job.archive() {
+            } else if job.archive() || job.subtitles() {
                 "Открыть"
             } else {
                 "Распознать"

@@ -10,12 +10,14 @@ mod playback;
 mod record;
 mod revision;
 mod speech;
+mod subtitles;
 mod suggestions;
 
 pub use archive::{Restored, is_project};
 pub use audio::{MediaTrack, audio_tracks};
 pub use playback::Playback;
 pub use revision::Correction;
+pub use subtitles::is_subtitle;
 pub use suggestions::{Suggestion, SuggestionJob, SuggestionStatus};
 
 use crate::{Files, LANGUAGES, Models};
@@ -95,8 +97,14 @@ impl Config {
         for track in &self.tracks {
             track.validate()?;
         }
-        if self.audio_track.is_some() && self.mode != Mode::File {
-            return Err("Выбор дорожки доступен только для файла.");
+        if self.audio_track.is_some()
+            && (self.mode != Mode::File
+                || self
+                    .input
+                    .as_deref()
+                    .is_some_and(|p| is_subtitle(p) || is_project(p)))
+        {
+            return Err("Выбор дорожки доступен только для медиафайла.");
         }
         match self.mode {
             Mode::Record if self.output.as_deref().is_none_or(|p| !p.is_absolute()) => {
@@ -338,7 +346,7 @@ impl Studio {
         });
         let (tx, rx) = mpsc::sync_channel(512);
         let mode = config.mode;
-        let input = config.input.clone();
+        let input = config.input.clone().filter(|path| !is_subtitle(path));
         let audio_track = config.audio_track;
         let tracks = config.tracks.clone();
         let worker = control.clone();

@@ -294,6 +294,25 @@ import SwiftUI
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")
+    let subs = temp.appendingPathComponent("Титры.VTT")
+    let example = "WEBVTT\n\n00:01.002 --> 00:03.004 align:start\nСегодня хорошая погода.\n"
+    try example.write(to: subs, atomically: true, encoding: .utf8)
+    files.selectAudio(subs)
+    files.translate = false
+    files.language = .russian
+    precondition(files.isSubtitle && files.canProcessFile && files.actionTitle == "Открыть")
+    files.translate = true
+    precondition(files.actionTitle == "Перевести" && !files.probing)
+    files.start()
+    let end = Date().addingTimeInterval(30)
+    while files.running && Date() < end { wait(0.05) }
+    precondition(!files.running && !files.reviewable && files.history.count == 1, files.error)
+    precondition(files.history[0].start == 1002 && files.history[0].end == 3004)
+    precondition(files.history[0].translated.lowercased().contains("weather"))
+    let source = try String(contentsOf: subs, encoding: .utf8)
+    precondition(source == example)
+    files.suspend()
+    print("WebVTT import, offline translation and timing OK")
     if let media = ProcessInfo.processInfo.environment["DICKTATOR_TEST_MEDIA"] {
       let url = URL(fileURLWithPath: media)
       files.selectAudio(url)

@@ -184,6 +184,12 @@ fn infer(
         return super::document::run(&config.text, translator, control);
     }
 
+    if config.mode == Mode::File
+        && let Some(path) = config.input.as_deref().filter(|p| super::is_subtitle(p))
+    {
+        return super::subtitles::run(path, languages.get(&config.tracks[0].language), control);
+    }
+
     let models = assets.speech.load()?;
     let mut lanes = vec![];
     for (index, track) in config.tracks.iter().enumerate() {

@@ -5,7 +5,7 @@ use crate::translation::Translator;
 
 const LIMIT: usize = 768;
 
-pub(super) fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
+fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if input.is_empty() {
             return None;
@@ -43,7 +43,7 @@ pub(super) fn pieces(mut input: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(super) fn translate(piece: &str, translator: &Translator) -> String {
+fn translate(piece: &str, translator: &Translator) -> String {
     let content = piece.trim();
     if content.is_empty() {
         return piece.to_owned();
@@ -53,6 +53,19 @@ pub(super) fn translate(piece: &str, translator: &Translator) -> String {
     out.push_str(&translator.translate(content));
     out.push_str(&piece[start + content.len()..]);
     out
+}
+
+pub(super) fn translate_phrase(
+    original: &str,
+    translator: &Translator,
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
+    let mut output = String::new();
+    for piece in pieces(original) {
+        check()?;
+        output.push_str(&translate(piece, translator));
+    }
+    super::revision::line(&output)
 }
 
 pub(super) fn run(input: &str, translator: &Translator, control: &Control) -> Result<()> {

@@ -127,7 +127,7 @@ struct StudioDesk: View {
       if job.expanded, let name = job.fileLabel {
         return name + "  ·  " + StudioSnapshot.timestamp(job.snapshot.durationMs)
       }
-      return "Открой аудио для распознавания или сохранённый проект."
+      return "Открой медиафайл, субтитры или сохранённый проект."
     case .text: return "Русский и английский в обе стороны, без сети."
     case .dictation: return ""
     }
@@ -190,11 +190,12 @@ struct StudioDesk: View {
     VStack(spacing: 14) {
       Button(action: job.chooseAudio) {
         VStack(spacing: 8) {
-          Image(systemName: job.file == nil ? "tray.and.arrow.down" : "waveform.badge.checkmark")
+          Image(systemName: job.file == nil ? "tray.and.arrow.down" :
+                  job.isSubtitle ? "captions.bubble" : "waveform.badge.checkmark")
             .font(.system(size: 28, weight: .medium)).foregroundStyle(p.accent).frame(height: 34)
           Text(job.fileLabel ?? "Перетащи файл или нажми, чтобы выбрать")
             .font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-          Text(job.file == nil ? "WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, .dicktator"
+          Text(job.file == nil ? "WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, SRT, VTT, .dicktator"
                : job.probing ? "Ищу аудиодорожки…" : "Выбрать другой файл")
             .foregroundStyle(p.secondary)
         }
@@ -232,7 +233,7 @@ struct StudioDesk: View {
           Label("Проект DickTator", systemImage: "waveform.path")
           Text("Без повторного распознавания").foregroundStyle(p.secondary)
         } else {
-          Text("Язык речи").fontWeight(.medium)
+          Text(job.isSubtitle ? "Язык текста" : "Язык речи").fontWeight(.medium)
           StudioLanguage(language: $job.language).disabled(locked)
           Toggle("Перевод", isOn: $job.translate).toggleStyle(.switch).controlSize(.small)
             .disabled(locked)
@@ -289,7 +290,7 @@ struct StudioDesk: View {
         Button("Отмена", action: job.stop).buttonStyle(PulseButton()).disabled(job.stopping)
       }
     } else {
-      Button(job.page == .file ? (job.isProject ? "Открыть" : "Распознать") : "Перевести", action: job.start)
+      Button(job.actionTitle, action: job.start)
         .buttonStyle(PulseButton(primary: true))
         .disabled(job.saving || (job.page == .file ? !job.canProcessFile
           : job.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))

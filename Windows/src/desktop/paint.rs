@@ -786,7 +786,8 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             SetTextColor(dc, p.dim);
             DrawTextW(
                 dc,
-                wide("WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, .dicktator").as_ptr(),
+                wide("WAV, MP3, M4A, MP4, MKV, FLAC, OGG, Opus, WebM, SRT, VTT, .dicktator")
+                    .as_ptr(),
                 -1,
                 &mut detail,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
