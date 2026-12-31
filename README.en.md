@@ -14,7 +14,7 @@
   <a href="https://github.com/elaylama/DickTator/releases/latest">Release notes</a>
 </p>
 
-<p align="center">macOS 14+ · Apple silicon (M1 or later) · 37 MiB</p>
+<p align="center">Version 0.4 · macOS 14+ · Apple silicon (M1 or later)</p>
 
 ## Windows x64
 
@@ -30,9 +30,11 @@ If you see **Текст готов** (Text ready), click **Скопироват�
 
 ## macOS
 
-In builds from this branch, **Проверить диктовку…** (Test dictation) lets you select RU or EN, a shortcut and a microphone. Turn off **Вставлять автоматически** (Insert automatically) to copy each phrase manually. The options available in the published DMG depend on the release.
+In **0.4**, choose **Проверить диктовку…** (Test dictation) from the microphone menu. Switch between RU and EN, choose a shortcut and microphone, and try dictation in the same window. Locking your Mac clears the test field.
 
-Click in a text field, hold **right ⌥ Option** and speak. A live preview appears as you talk. Release the key to insert the text at your cursor. Press **Esc** while holding the key to cancel.
+Automatic insertion is on by default. Click in a text field, hold **right ⌥ Option** and speak. A live preview appears as you talk. Release the key to insert the text at your cursor. Press **Esc** while holding the key to cancel.
+
+To review the result first, turn off **Вставлять автоматически** (Insert automatically). In this mode DickTator skips inspection of the focused field. Click **Скопировать** (Copy) on the banner within 30 seconds, then paste the text where you want it.
 
 ![DickTator setup and live dictation in light and dark mode](Design/Interface.png)
 
@@ -51,14 +53,14 @@ Already using DickTator? [How to update](#updates).
 1. Download [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) and [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). If both files are in Downloads, run the command below in Terminal. Look for `DickTator.dmg: OK`. Stop if the checksum fails.
 2. Open the disk image and drag **DickTator** to **Applications**. Eject the image and launch DickTator from Applications. Look for the microphone in the menu bar at the top of the screen.
 3. Click **Разрешить** (Allow) next to the microphone and confirm the macOS prompt. Click **Настроить** (Set up) next to Accessibility. This permission enables the global shortcut and text insertion. [Choose which apps to allow](#permissions).
-4. Russian is the default. To dictate in English, click the menu bar microphone and choose **Язык → Английский** (Language → English). Choose **Русский** to switch back.
+4. Russian is the default. To dictate in English, select **EN** in the test window or open the microphone menu and choose **Язык → Английский** (Language → English). Choose **Русский** to switch back.
 5. Click the test field, hold **right ⌥ Option**, say “Hello, how are you?” and release. Click **Готово** (Done) once the app has both permissions and finishes loading.
 
 ```sh
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 ```
 
-> **First launch.** Version 0.3 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
+> **First launch.** Version 0.4 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
 
 ### Permissions
 
@@ -68,6 +70,7 @@ If macOS 27.3 or later shows **System & App Protection Override**, open the sett
 
 ## If text doesn’t appear
 
+- **Не слышу речи** (No speech detected) — check the microphone and try again. If you see **Микрофон отключён** (Microphone disconnected), reconnect it or choose another input.
 - **Текст готов** (Text ready) — click **Скопировать** (Copy) within 30 seconds and paste manually.
 - **Проверь вставку** (Check insertion) — check the field first. DickTator avoids retrying automatically so you don’t get duplicate text.
 - If the shortcut doesn’t respond, check permissions, microphone selection and conflicting shortcuts. Click the menu bar microphone and choose **Проверить диктовку…** (Test dictation).
