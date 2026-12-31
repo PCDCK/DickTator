@@ -68,6 +68,7 @@ pub const LAST_MUTE: i32 = 474;
 pub const MIX_INFO: i32 = 475;
 pub const AUDIO_LABEL: i32 = 476;
 pub const AUDIO_STREAM: i32 = 477;
+pub const SAVE_WAV: i32 = 478;
 pub const TRAY_STOP: i32 = 480;
 pub const TRAY_PAUSE: i32 = 481;
 pub const CAP_PAUSE: i32 = 503;
@@ -262,6 +263,12 @@ impl Geometry {
         let result = self.result_y();
         let search = if t.expanded && !t.editing { 42 } else { 0 };
         let bar = search + if t.review { 42 } else { 0 };
+        let wav = if t.editing { 0 } else { 105 };
+        let solo = if t.multi {
+            if w < 700 { 141 } else { 170 }
+        } else {
+            0
+        };
         let bottom = h - 24;
         let editor = result + 55 + bar;
         let section = (bottom - editor - 125) / 2;
@@ -333,6 +340,7 @@ impl Geometry {
             EDIT_INFO if t.editing => (x + 17, bottom - 84, w - 34, 24),
             DISCARD if t.editing => (r - 286, bottom - 47, 101, 34),
             SAVE_COPY if t.editing => (r - 174, bottom - 47, 158, 34),
+            SAVE_WAV if t.review && !t.editing => (r - 112, result + search + 52, 96, 30),
             _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
@@ -398,10 +406,10 @@ impl Geometry {
             SEEK if t.review => (
                 x + 270,
                 result + search + 52,
-                w - if t.multi { 469 } else { 287 },
+                w - wav - solo - if t.multi { 299 } else { 287 },
                 30,
             ),
-            SOLO if t.review && t.multi => (r - 185, result + search + 52, 170, 224),
+            SOLO if t.review && t.multi => (r - 15 - solo - wav, result + search + 52, solo, 224),
             RESULT if t.result => (
                 x + 16,
                 result + 58 + bar,

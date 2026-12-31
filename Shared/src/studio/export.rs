@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use time::OffsetDateTime;
 
@@ -63,7 +64,9 @@ fn create(path: &Path) -> Result<File> {
 pub struct Wave {
     file: Option<WavWriter<BufWriter<File>>>,
     folder: PathBuf,
-    track: usize,
+    stem: String,
+    // Only for a derived audio export. Raw recordings always survive errors.
+    partial: Option<Vec<PathBuf>>,
     spec: WavSpec,
     part: usize,
     frames: u32,
@@ -71,20 +74,41 @@ pub struct Wave {
 }
 
 pub(super) fn wave_name(track: usize, part: usize) -> String {
+    part_name(&format!("track-{:02}", track + 1), part)
+}
+
+fn part_name(stem: &str, part: usize) -> String {
     let suffix = if part == 1 {
         String::new()
     } else {
         format!("-{part:03}")
     };
-    format!("track-{:02}{suffix}.wav", track + 1)
+    format!("{stem}{suffix}.wav")
 }
 
 impl Wave {
     pub fn new(folder: &Path, track: usize, rate: u32, channels: usize) -> Result<Self> {
+        Self::open(
+            folder,
+            format!("track-{:02}", track + 1),
+            rate,
+            channels,
+            false,
+        )
+    }
+
+    fn open(
+        folder: &Path,
+        stem: String,
+        rate: u32,
+        channels: usize,
+        derived: bool,
+    ) -> Result<Self> {
         let mut wave = Self {
             file: None,
             folder: folder.to_owned(),
-            track,
+            stem,
+            partial: derived.then(Vec::new),
             spec: WavSpec {
                 channels: channels as u16,
                 sample_rate: rate,
@@ -103,8 +127,11 @@ impl Wave {
     fn rollover(&mut self) -> Result<()> {
         self.finish()?;
         self.part += 1;
-        let name = wave_name(self.track, self.part);
-        let out = BufWriter::with_capacity(65536, create(&self.folder.join(name))?);
+        let path = self.folder.join(part_name(&self.stem, self.part));
+        let out = BufWriter::with_capacity(65536, create(&path)?);
+        if let Some(files) = &mut self.partial {
+            files.push(path);
+        }
         self.file = Some(WavWriter::new(out, self.spec).map_err(|_| SAVE)?);
         self.frames = 0;
         self.flushed = 0;
@@ -140,6 +167,88 @@ impl Wave {
             file.finalize().map_err(|_| SAVE)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Wave {
+    fn drop(&mut self) {
+        if let Some(files) = &self.partial {
+            drop(self.file.take());
+            // Remove only files created by this operation, never a tree.
+            for path in files {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir(&self.folder);
+        }
+    }
+}
+
+/// Control for a single background operation. No audio device is opened.
+#[derive(Default)]
+pub struct AudioExport {
+    stopped: AtomicBool,
+    percent: AtomicU8,
+}
+
+impl AudioExport {
+    pub fn progress(&self) -> u8 {
+        self.percent.load(Ordering::Acquire)
+    }
+    pub fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+    fn check(&self) -> Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            Err("Экспорт WAV отменён.")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Run on a worker with its own decoder, from the start of the selected
+    /// mix. The playback cursor, audio files and transcript remain unchanged.
+    pub fn run(
+        &self,
+        studio: &super::Studio,
+        parent: &Path,
+        track: Option<usize>,
+    ) -> Result<PathBuf> {
+        use super::Playback;
+        self.check()?;
+        let mut player = studio.playback(0, track)?;
+        let total = studio
+            .snapshot()
+            .duration_ms
+            .saturating_mul(u64::from(Playback::RATE) / 1000);
+        let stem = match (studio.mode, track) {
+            (Mode::Record, Some(i)) => format!("track-{:02}", i + 1),
+            (Mode::Record, None) if studio.tracks.len() > 1 => "mix".into(),
+            _ => "audio".into(),
+        };
+        self.check()?;
+        let folder = create_folder(parent)?;
+        let mut out = Wave::open(&folder, stem, Playback::RATE, Playback::CHANNELS, true)?;
+        let mut pcm = vec![0.; 32768];
+        let mut frames = 0u64;
+        loop {
+            self.check()?;
+            let count = player.read(&mut pcm)?;
+            if count == 0 {
+                break;
+            }
+            out.write(&pcm[..count * Playback::CHANNELS])?;
+            frames += count as u64;
+            let progress = (frames.saturating_mul(100) / total.max(1)).min(99);
+            self.percent.store(progress as u8, Ordering::Release);
+        }
+        if frames == 0 {
+            return Err("В выбранной дорожке нет звука.");
+        }
+        out.finish()?;
+        self.check()?;
+        out.partial = None;
+        self.percent.store(100, Ordering::Release);
+        Ok(folder)
     }
 }
 
@@ -304,6 +413,81 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_export_matches_mix_and_solo_without_touching_recordings() {
+        use crate::studio::{Studio, archive};
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let tracks = ["ru", "en"].map(|lang| Track {
+            name: lang.into(),
+            language: lang.into(),
+        });
+        let mut a = Wave::new(&folder, 0, 48000, 2).unwrap();
+        a.write(&[0.25, -0.25].repeat(48000)).unwrap();
+        a.finish().unwrap();
+        let mut b = Wave::new(&folder, 1, 16000, 1).unwrap();
+        b.write(&vec![0.5; 16000]).unwrap();
+        b.finish().unwrap();
+        save(&folder, Mode::Record, &tracks, &[], 1000).unwrap();
+        let studio = Studio::open_project(&folder.join(archive::NAME)).unwrap();
+        let old = fs::read(folder.join("track-01.wav")).unwrap();
+        let cancelled = AudioExport::default();
+        cancelled.cancel();
+        assert!(cancelled.run(&studio, &folder, None).is_err());
+        assert!(
+            AudioExport::default()
+                .run(&studio, &folder, Some(2))
+                .is_err()
+        );
+        let mut player = studio.playback(500, Some(0)).unwrap();
+        for (track, name, pair) in [
+            (None, "mix.wav", [12288i16, 4096]),
+            (Some(0), "track-01.wav", [8192, -8192]),
+            (Some(1), "track-02.wav", [16384, 16384]),
+        ] {
+            let job = AudioExport::default();
+            let dir = job.run(&studio, &folder, track).unwrap();
+            assert_eq!(job.progress(), 100);
+            assert_ne!(dir, folder);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            let mut reader = hound::WavReader::open(dir.join(name)).unwrap();
+            assert_eq!(reader.spec().sample_rate, 48000);
+            assert_eq!(reader.spec().channels, 2);
+            assert_eq!(reader.duration(), 48000);
+            reader.seek(24000).unwrap();
+            let samples: Vec<_> = reader
+                .samples::<i16>()
+                .take(2)
+                .map(|v| v.unwrap())
+                .collect();
+            assert_eq!(samples, pair);
+        }
+        assert_eq!(studio.snapshot().folder.as_deref(), Some(folder.as_path()));
+        assert_eq!(fs::read(folder.join("track-01.wav")).unwrap(), old);
+        let mut pcm = [0.0; 512];
+        assert_eq!(player.read(&mut pcm).unwrap(), 256);
+        assert_eq!(&pcm[..2], &[0.25, -0.25]);
+        drop(player);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn incomplete_export_removes_only_the_wavs_it_created() {
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let external = folder.join("mix-002.wav");
+        fs::write(&external, "other file").unwrap();
+        let mut audio = Wave::open(&folder, "mix".into(), 48000, 2, true).unwrap();
+        audio.write(&[0.25, 0.125]).unwrap();
+        assert!(audio.rollover().is_err());
+        drop(audio);
+        assert!(!folder.join("mix.wav").exists());
+        assert_eq!(fs::read_to_string(&external).unwrap(), "other file");
+        let mut raw = Wave::new(&folder, 0, 16000, 1).unwrap();
+        raw.write(&[0.5; 10]).unwrap();
+        drop(raw);
+        assert!(folder.join("track-01.wav").is_file());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn one_language_per_export_across_both_speakers() {

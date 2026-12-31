@@ -4,11 +4,14 @@ use super::{
 };
 use crate::recognition::{LANGUAGES, suffix};
 use dicktator_core::studio::{
-    Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project, is_subtitle,
+    AudioExport, Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project, is_subtitle,
 };
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -94,6 +97,7 @@ pub struct Project {
     pub editor: Option<Editor>,
     pub copied: Option<bool>,
     pub save: Option<Receiver<Saved>>,
+    pub wav: Option<Arc<AudioExport>>,
     discard: bool,
 }
 
@@ -157,6 +161,7 @@ impl Project {
             editor: None,
             copied: None,
             save: None,
+            wav: None,
             discard: false,
         }
     }
@@ -564,6 +569,25 @@ impl Project {
         }
     }
 
+    pub fn export_wav(&mut self, dir: PathBuf) {
+        if self.busy() || !self.reviewable() || self.editor.is_some() {
+            return;
+        }
+        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let token = Arc::new(AudioExport::default());
+        self.wav = Some(token.clone());
+        self.save = Some(rx);
+        self.notice.clear();
+        self.playback_error.clear();
+        let solo = self.solo;
+        thread::spawn(move || {
+            let _ = tx.send(token.run(&studio, &dir, solo));
+        });
+    }
+
     pub fn tick(&mut self) {
         if let Some(rx) = &self.save {
             let saved = match rx.try_recv() {
@@ -573,7 +597,12 @@ impl Project {
             };
             self.save = None;
             self.notice.clear();
+            let wav = self.wav.take().is_some();
             match saved {
+                Ok(path) if wav => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.notice.confirm(format!("WAV сохранён · {name}"));
+                }
                 Ok(_) if self.editor.is_some() => {
                     self.editor = None;
                     self.copied = None;

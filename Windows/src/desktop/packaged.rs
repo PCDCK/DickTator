@@ -112,6 +112,11 @@ impl Window {
         });
         self.send(id, BM_CLICK, 0, 0);
     }
+    fn exit(&self, child: &mut Instance) {
+        self.click(QUIT);
+        wait("clean exit", || child.0.try_wait().unwrap().is_some());
+        assert!(child.0.wait().unwrap().success());
+    }
     fn translate(&self, input: &str, expected: &str) {
         let value = wide(input);
         assert_ne!(self.send(TYPED, WM_SETTEXT, 0, value.as_ptr() as isize), 0);
@@ -129,7 +134,7 @@ impl Window {
 fn packaged_ui() {
     let app = PathBuf::from(std::env::var_os("DICKTATOR_TEST_APP").expect("Extract the ZIP first"));
     assert!(app.is_absolute() && app.file_name().unwrap() == "DickTator.exe");
-    let mut child = Instance(Command::new(app).spawn().unwrap());
+    let mut child = Instance(Command::new(&app).spawn().unwrap());
     let ui = Window::open(&mut child.0);
     for (page, title) in [
         (RECORD, "Запись"),
@@ -156,8 +161,84 @@ fn packaged_ui() {
         ui.text(RESULT).is_empty() && ui.text(TYPED).is_empty()
     });
     ui.click(SWAP);
-    ui.click(QUIT);
-    wait("clean exit", || child.0.try_wait().unwrap().is_some());
-    assert!(child.0.wait().unwrap().success());
+    ui.exit(&mut child);
+    files(&app);
     println!("Extracted app: all five pages, RU → EN, swap, EN → RU, clear and exit OK");
+}
+
+fn files(app: &std::path::Path) {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("DickTator тест {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let subtitles = root.join("Проверка субтитров.srt");
+    let source = "1\r\n00:00:00,100 --> 00:00:00,900\r\nThe weather is nice today.\r\n";
+    fs::write(&subtitles, source).unwrap();
+    let launch = |file: &std::path::Path| {
+        let mut child = Instance(Command::new(app).arg(file).spawn().unwrap());
+        let ui = Window::open(&mut child.0);
+        wait("a file selected at launch", || ui.text(TITLE) == "Файлы");
+        (child, ui)
+    };
+    let (mut child, ui) = launch(&subtitles);
+    assert_eq!(ui.text(LANGUAGE), "Язык текста");
+    assert!(ui.text(RESULT).is_empty());
+    ui.click(SOURCE_EN);
+    if ui.text(PROCESS) == "Открыть" {
+        ui.click(TRANSLATE);
+    }
+    wait("subtitle translation enabled", || {
+        ui.text(PROCESS) == "Перевести"
+    });
+    ui.click(PROCESS);
+    wait("English SRT translated to Russian", || {
+        ui.text(RESULT).to_lowercase().contains("погод") && ui.text(PROCESS) == "Перевести"
+    });
+    assert_eq!(ui.text(MESSAGE), "");
+    assert_eq!(fs::read_to_string(&subtitles).unwrap(), source);
+    ui.exit(&mut child);
+
+    // A one-second silent mono PCM16 fixture lets the editor save a linked
+    // revision beside the original, without a modal folder picker or playback.
+    let wave = root.join("track-01.wav");
+    let mut pcm = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
+    assert_eq!(pcm.len(), 44);
+    pcm.resize(32044, 0);
+    fs::write(&wave, &pcm).unwrap();
+    let project = root.join("session.dicktator");
+    let data = r#"{"version":1,"audio":true,"duration_ms":1000,
+    "tracks":[{"name":"Speaker","language":"ru"}],"cues":[
+    {"track":0,"start":100,"end":550,"original":"Сегодня хорошая погода.","translated":""},
+    {"track":0,"start":600,"end":950,"original":"Привет","translated":"Hi there!"}]}"#;
+    fs::write(&project, data).unwrap();
+    let (mut child, ui) = launch(&project);
+    ui.click(EDIT);
+    wait("first cue opened", || ui.text(ORIGINAL).contains("погода"));
+    assert!(ui.text(TRANS).is_empty());
+    ui.click(SUGGEST);
+    wait("filling an untranslated cue", || {
+        ui.text(TRANS).to_lowercase().contains("weather")
+    });
+    ui.click(NEXT);
+    wait("keeping an existing translation", || {
+        ui.text(TRANS) == "Hi there!"
+    });
+    let manual = wide("Manual correction");
+    assert_ne!(ui.send(TRANS, WM_SETTEXT, 0, manual.as_ptr() as isize), 0);
+    ui.click(SAVE_COPY);
+    wait("saving a project revision", || {
+        ui.text(MESSAGE).contains("Копия сохранена")
+    });
+    let label = ui.text(MESSAGE);
+    let name = label.strip_prefix("Копия сохранена · ").unwrap();
+    assert!(name.starts_with("DickTator-") && name.ends_with(".dicktator"));
+    let revision = root.join(name);
+    let result = fs::read_to_string(&revision).unwrap();
+    assert!(result.contains("Manual correction") && result.to_lowercase().contains("weather"));
+    let saved = fs::read_to_string(revision.with_extension("").join("translation.srt")).unwrap();
+    assert!(saved.contains("00:00:00,600 --> 00:00:00,950\nManual correction"));
+    assert_eq!(fs::read_to_string(&project).unwrap(), data);
+    assert_eq!(fs::read(&wave).unwrap(), pcm);
+    ui.exit(&mut child);
+    fs::remove_dir_all(root).unwrap();
+    println!("Extracted app: SRT, project launch, translations, manual edits and safe save OK");
 }

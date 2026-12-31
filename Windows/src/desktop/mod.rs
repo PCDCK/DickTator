@@ -662,6 +662,20 @@ impl Drop for App {
     }
 }
 
+// Explorer passes one path for Open With or a drop on the executable.
+// Only a project opens immediately. Media and subtitles still require
+// choosing a language and explicitly starting the job in Files.
+fn launch_file() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    let file = args.next()?;
+    if args.next().is_some() || file.to_string_lossy().starts_with('-') {
+        return None;
+    }
+    let path = std::path::absolute(file).ok()?;
+    path.extension()?;
+    Some(path)
+}
+
 fn run_loop() -> Result<(), ()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
@@ -670,6 +684,14 @@ fn run_loop() -> Result<(), ()> {
         let _com = Com;
         let mut app = App::new(Ui::create().ok_or(())?);
         let tray_only = std::env::args_os().nth(1).as_deref() == Some("--tray".as_ref());
+        if let Some(file) = launch_file() {
+            let project = dicktator_core::studio::is_project(&file);
+            app.studio.file(file, &app.ui);
+            if project {
+                app.studio.action(&app.ui, PROCESS, 0);
+            }
+            app.update_studio();
+        }
         if !tray_only || !app.tray || !app.registered {
             app.ui.show();
         }
@@ -696,6 +718,16 @@ pub fn run() -> ExitCode {
             if !window.is_null() {
                 ShowWindow(window, SW_RESTORE);
                 SetForegroundWindow(window);
+                if launch_file().is_some() {
+                    MessageBoxW(
+                        window,
+                        w!(
+                            "DickTator уже запущен. Перетащи файл в открытое окно или выбери его в разделе «Файлы»."
+                        ),
+                        w!("DickTator"),
+                        MB_ICONINFORMATION,
+                    );
+                }
             }
             CloseHandle(instance);
             return ExitCode::SUCCESS;

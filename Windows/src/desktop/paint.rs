@@ -137,6 +137,7 @@ impl Colors {
             | HEADER..=RESULT
             | EMPTY
             | TYPED
+            | SAVE_WAV
             | EDIT..=ORIGINAL_LABEL
             | TRANS_LABEL
             | EDIT_INFO..=SUGGEST
@@ -544,7 +545,7 @@ fn button(id: i32) -> bool {
         1 | 111 | 112 | 116..=118 | 302 | 303 | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
         | SOURCE_RU..=SWAP | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY
-        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST
+        | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV
     )
 }
 
@@ -794,7 +795,7 @@ fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
             );
         } else if matches!(
             id,
-            PROCESS | PLAY | FOLDER | EXPORT | SWAP | 116 | 118 | SAVE_COPY | DISCARD
+            PROCESS | PLAY | FOLDER | EXPORT | SWAP | 116 | 118 | SAVE_COPY | DISCARD | SAVE_WAV
         ) {
             let fill = if !enabled {
                 p.line

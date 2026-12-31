@@ -48,6 +48,11 @@ struct StudioView: View {
     .tint(p.accent)
     .background(p.surface.ignoresSafeArea())
     .frame(minWidth: Self.minimum.width, minHeight: Self.minimum.height)
+    .dropDestination(for: URL.self) { urls, _ in
+      guard urls.count == 1, urls[0].isFileURL else { return false }
+      studio.openFiles(urls)
+      return true
+    }
   }
 
   private var rail: some View {

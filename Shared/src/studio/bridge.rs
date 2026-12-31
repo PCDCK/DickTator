@@ -1,6 +1,8 @@
 //! Shared ownership stays in Swift. Multiple audio queues may call feed on
 //! the same handle. The Rust handle's public API requires shared access only.
-use super::{Assets, Config, Correction, Playback, SpeechModel, Studio, SuggestionJob};
+use super::{
+    Assets, AudioExport, Config, Correction, Playback, SpeechModel, Studio, SuggestionJob,
+};
 use std::{
     ffi::{CStr, CString, c_char},
     path::Path,
@@ -192,6 +194,56 @@ unsafe extern "C" fn studio_revise(
         session.revise(&edits, dir)
     };
     save().err().map_or(ptr::null_mut(), owned)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn studio_wav_new() -> *mut AudioExport {
+    Box::into_raw(Box::<AudioExport>::default())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_wav_run(
+    job: *const AudioExport,
+    handle: *const Studio,
+    folder: *const c_char,
+    track: i32,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let run = || {
+        let session = unsafe { handle.as_ref() }.ok_or("Нет записи.")?;
+        let job = unsafe { job.as_ref() }.ok_or("Нет задачи.")?;
+        let parent = Path::new(unsafe { utf8(folder) }.ok_or("Проверь папку.")?);
+        job.run(session, parent, (track != -1).then_some(track as usize))
+    };
+    match run() {
+        Ok(path) => owned(path.to_string_lossy().as_bytes()),
+        Err(e) => {
+            if let Some(out) = unsafe { error.as_mut() } {
+                *out = owned(e);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_wav_progress(job: *const AudioExport) -> u8 {
+    unsafe { job.as_ref() }.map_or(0, AudioExport::progress)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_wav_cancel(job: *const AudioExport) {
+    if let Some(job) = unsafe { job.as_ref() } {
+        job.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_wav_free(job: *mut AudioExport) {
+    // SAFETY: both the writer and main queue retain their Swift owner.
+    if !job.is_null() {
+        drop(unsafe { Box::from_raw(job) });
+    }
 }
 
 #[unsafe(no_mangle)]

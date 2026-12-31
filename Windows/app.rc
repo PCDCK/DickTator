@@ -123,6 +123,7 @@ BEGIN
     LABEL(443)
     CONTROL "", 442, "msctls_trackbar32", TBS_NOTICKS | WS_TABSTOP | WS_GROUP, 0, 0, 1, 1
     CHOICE(444)
+    PRESS(478)
     PRESS(515)
     LABEL(516)
     PRESS(517)

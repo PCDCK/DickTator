@@ -39,7 +39,8 @@ struct StudioResult: View {
             }.buttonStyle(PulseButton(compact: true))
           } else if job.hasResult {
             Button(action: job.export) {
-              Label(job.saving ? "Сохраняю…" : "Сохранить", systemImage: "square.and.arrow.down")
+              Label(job.saving && job.wavProgress == nil ? "Сохраняю…" : "Сохранить",
+                    systemImage: "square.and.arrow.down")
             }.buttonStyle(PulseButton(compact: true)).disabled(job.saving)
               .help(isText ? "Экспорт оригинала и перевода в TXT" : "Экспорт TXT, SRT и WebVTT")
           }
@@ -279,7 +280,14 @@ struct StudioReview: View {
           Text(name).lineLimit(1).truncationMode(.middle)
         }
         .menuStyle(.borderlessButton).frame(maxWidth: 154)
+        .disabled(job.wavProgress != nil)
         .accessibilityLabel("Слушать · " + name).help("Выбери дорожку для прослушивания")
+      }
+      if job.editing == nil {
+        Button(job.wavProgress.map { "Стоп \($0)%" } ?? "В WAV") { job.exportAudio() }
+          .buttonStyle(PulseButton(compact: true))
+          .disabled(job.saving && job.wavProgress == nil)
+          .help(job.wavProgress == nil ? "Сохранить выбранный звук целиком в WAV" : "Остановить экспорт WAV")
       }
     }
     .font(.system(size: 12, weight: .medium)).monospacedDigit()

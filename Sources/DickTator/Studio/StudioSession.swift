@@ -143,6 +143,15 @@ final class StudioSession: @unchecked Sendable {
     if let error = studio_export(handle, folder.path) { throw StudioError(Self.take(error)) }
   }
 
+  func exportAudio(to parent: URL, track: Int, using job: StudioAudioExport) throws -> URL {
+    var error: UnsafeMutablePointer<CChar>?
+    guard let index = Int32(exactly: track),
+          let path = studio_wav_run(job.handle, handle, parent.path, index, &error) else {
+      throw StudioError(Self.take(error))
+    }
+    return URL(fileURLWithPath: Self.take(path), isDirectory: true)
+  }
+
   func revise(_ edits: [StudioCorrection], destination: URL?) throws {
     let json = String(decoding: try JSONEncoder().encode(edits), as: UTF8.self)
     if let error = studio_revise(handle, json, destination?.path) {
@@ -172,6 +181,14 @@ final class StudioSession: @unchecked Sendable {
   }
   func stop() { studio_stop(handle, nil) }
   func fail(_ reason: String) { studio_stop(handle, reason) }
+}
+
+// The worker and UI both retain this handle. The Rust flags are atomic.
+final class StudioAudioExport: @unchecked Sendable {
+  fileprivate let handle = studio_wav_new()
+  deinit { studio_wav_free(handle) }
+  var progress: Int { Int(studio_wav_progress(handle)) }
+  func cancel() { studio_wav_cancel(handle) }
 }
 
 // Holds a snapshot of the draft, independent of playback and the saved project.

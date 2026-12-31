@@ -157,6 +157,20 @@ import Foundation
     let separate = try StudioPlayback.next(solo, format, pcm: &output)!
     precondition(separate.floatChannelData![0][100] == 0.5)
     try checkOfflineRender(buffer, separate)
+    let cancelled = StudioAudioExport()
+    cancelled.cancel()
+    precondition((try? session.exportAudio(to: folder, track: -1, using: cancelled)) == nil)
+    for (track, file) in [(-1, "mix.wav"), (0, "track-01.wav")] {
+      let job = StudioAudioExport()
+      let dest = try session.exportAudio(to: folder, track: track, using: job)
+      precondition(job.progress == 100 && dest != folder)
+      let wav = try AVAudioFile(forReading: dest.appendingPathComponent(file))
+      precondition(wav.fileFormat.sampleRate == 48000 && wav.fileFormat.channelCount == 2)
+      let result = try read(dest.lastPathComponent + "/" + file)
+      let expected = track < 0 ? zip(a, b).map { ($0 + $1) * 0.5 } : a
+      precondition(result == expected)
+    }
+    print("Stereo WAV mix, isolated track and cancellation OK")
     precondition((try? session.playback(at: 100, track: 2)) == nil)
     print("Stereo review OK · seek, solo and mix through the native player buffers")
     print("Mixer OK · 50%, mute and 200%, second track unchanged")

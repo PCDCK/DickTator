@@ -376,7 +376,16 @@ impl Workspace {
                     / 10_000;
                 job.seek(position, job.player.is_some());
             }
-            SOLO if notification == CBN_SELCHANGE && job.reviewable() => {
+            SAVE_WAV if job.reviewable() => {
+                if let Some(wav) = &job.wav {
+                    wav.cancel();
+                } else if !job.busy()
+                    && let Ok(path) = files::choose(ui.main, true)
+                {
+                    job.export_wav(path);
+                }
+            }
+            SOLO if notification == CBN_SELCHANGE && job.reviewable() && job.wav.is_none() => {
                 if let Some(index) = ui.selection(SOLO).filter(|&n| n <= job.tracks.len()) {
                     job.solo = index.checked_sub(1);
                     job.seek(job.position, job.player.is_some());
@@ -637,6 +646,9 @@ impl Workspace {
             }
         }
         let cache = &mut self.rendered;
+        if let Some(wav) = &job.wav {
+            ui.title(SAVE_WAV, &format!("Стоп {}%", wav.progress()));
+        }
         if job.mode.streams() {
             let time = timestamp(job.state.duration_ms);
             if full || time != cache.time {
@@ -870,6 +882,11 @@ fn controls(ui: &Ui, job: &Project) {
         ui.enable(EDIT, idle && job.search.matches != Some(0));
     }
     if job.reviewable() {
+        if job.wav.is_none() {
+            ui.title(SAVE_WAV, "В WAV");
+        }
+        ui.enable(SAVE_WAV, idle || job.wav.is_some());
+        ui.enable(SOLO, job.wav.is_none());
         ui.title(
             PLAY,
             if job.player.is_some() {
@@ -922,7 +939,7 @@ fn controls(ui: &Ui, job: &Project) {
     );
     ui.title(
         EXPORT,
-        if job.save.is_some() {
+        if job.save.is_some() && job.wav.is_none() {
             "Сохраняю…"
         } else if job.state.folder.is_some() {
             "Открыть папку"

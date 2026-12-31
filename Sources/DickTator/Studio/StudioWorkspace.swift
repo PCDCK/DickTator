@@ -58,6 +58,21 @@ private final class StudioWindow: NSWindow {
     } else { jobs[page]?.refresh() }
   }
 
+  func openFiles(_ urls: [URL]) {
+    guard !suspended, !terminating, let job = jobs[.file] else { return }
+    show(.file)
+    guard !job.running, !job.saving, job.editing == nil else {
+      job.error = "Заверши работу с текущим файлом и повтори открытие."
+      return
+    }
+    guard urls.count == 1, let url = urls.first else {
+      job.error = "Открой один файл за раз."
+      return
+    }
+    job.selectAudio(url)
+    if job.file == url && job.isProject { job.start() }
+  }
+
   func show(_ requested: StudioPage? = nil) {
     select(requested ?? page)
     if window == nil {

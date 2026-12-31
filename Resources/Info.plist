@@ -11,6 +11,25 @@
     <key>CFBundleIconFile</key><string>DickTator.icns</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>ru.elaylama.dicktator.project</string>
+            <key>UTTypeDescription</key><string>Проект DickTator</string>
+            <key>UTTypeConformsTo</key><array><string>public.json</string><string>public.content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>dicktator</string></array></dict>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Проект DickTator</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSItemContentTypes</key><array><string>ru.elaylama.dicktator.project</string></array>
+        </dict>
+    </array>
     <key>CFBundleShortVersionString</key><string>0.4.0</string>
     <key>DickTatorPreview</key><integer>1</integer>
     <key>CFBundleVersion</key><string>6</string>

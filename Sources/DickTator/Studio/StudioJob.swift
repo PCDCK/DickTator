@@ -53,6 +53,7 @@ struct StudioLane: Identifiable, Equatable {
   @Published var running = false
   @Published var stopping = false
   @Published var saving = false
+  @Published private(set) var wavProgress: Int?
   @Published var message = ""
   @Published private(set) var confirmation = ""
   @Published var error = ""
@@ -116,6 +117,7 @@ struct StudioLane: Identifiable, Equatable {
   private var capture: StudioCapture?
   private var player: StudioPlayback?
   private var session: StudioSession?
+  private var wav: StudioAudioExport?
   private var timer: Timer?
   private var consent: UUID?
   private var copyTimer: Timer?
@@ -690,7 +692,7 @@ struct StudioLane: Identifiable, Equatable {
     }
   }
   func isolate(_ index: Int) {
-    guard index == -1 || tracks.indices.contains(index), solo != index else { return }
+    guard wav == nil, index == -1 || tracks.indices.contains(index), solo != index else { return }
     solo = index
     seek(positionMs)
   }
@@ -724,6 +726,51 @@ struct StudioLane: Identifiable, Equatable {
       }
     }
   }
+  func exportAudio() {
+    if let wav { wav.cancel(); return }
+    guard let session, !saving, editing == nil, reviewable else { return }
+    let track = solo
+    chooseFolder("Сохранить WAV") { [weak self] url in
+      guard let self, self.session === session, self.solo == track else { return }
+      self.exportAudio(to: url)
+    }
+  }
+
+  func exportAudio(to folder: URL) {
+    guard let session, !saving, editing == nil, reviewable else { return }
+    let job = StudioAudioExport()
+    let track = solo
+    dismissFeedback()
+    wav = job
+    wavProgress = 0
+    saving = true
+    stateChanged()
+    let progress = Task { [weak self] in
+      while !Task.isCancelled && self?.wav === job {
+        let value = job.progress
+        if self?.wavProgress != value { self?.wavProgress = value }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result { try session.exportAudio(to: folder, track: track, using: job) }
+      DispatchQueue.main.async {
+        progress.cancel()
+        self.wav = nil
+        self.wavProgress = nil
+        self.saving = false
+        if self.suppressResults { self.clear() }
+        else {
+          switch result {
+          case .success(let url): self.confirmation = "WAV сохранён · " + url.lastPathComponent
+          case .failure(let error): self.error = error.localizedDescription
+          }
+        }
+        self.stateChanged()
+      }
+    }
+  }
+
   func export() {
     guard let session, !running, !saving else { return }
     chooseFolder("Сохранить сюда") { [weak self] url in

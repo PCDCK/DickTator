@@ -35,6 +35,16 @@ void studio_stop(const studio_handle *, const char *error);
 void studio_free(studio_handle *);
 void studio_string_free(char *value);
 
+// One blocking export on a worker, cancellable and observable by the UI.
+// Track -1 exports the mix. On success run returns a new folder path.
+typedef struct studio_wav studio_wav;
+studio_wav *studio_wav_new(void);
+char *studio_wav_run(const studio_wav *, const studio_handle *, const char *folder,
+                     int32_t track, char **error);
+uint8_t studio_wav_progress(const studio_wav *);
+void studio_wav_cancel(const studio_wav *);
+void studio_wav_free(studio_wav *);
+
 // Independent, single-owner reader for completed recordings and files.
 // Track -1 plays the mix. Read returns frames of stereo 48 kHz float PCM,
 // zero at end, or -1 on error. The capacity is specified in samples.

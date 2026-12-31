@@ -12,6 +12,14 @@ import Core
   private var permissionCheck: Timer?
   private var monitoring = false
   private var suspended = false
+  private var ready = false
+  private var pendingFiles: [URL] = []
+
+  func application(_ application: NSApplication, open urls: [URL]) {
+    guard !suspended else { return }
+    if ready { studio.openFiles(urls) }
+    else { pendingFiles.append(contentsOf: urls) }
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -51,7 +59,11 @@ import Core
     dictation.load { [weak self] _ in self?.checkPermissions() }
     let reason = NSAppleEventManager.shared().currentAppleEvent?
       .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
-    if reason != OSType(keyAELaunchedAsLogInItem) { studio.show() }
+    ready = true
+    if !pendingFiles.isEmpty {
+      studio.openFiles(pendingFiles)
+      pendingFiles.removeAll()
+    } else if reason != OSType(keyAELaunchedAsLogInItem) { studio.show() }
     let workspace = NSWorkspace.shared.notificationCenter
     for event in [
       NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
