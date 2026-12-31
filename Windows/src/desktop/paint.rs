@@ -141,6 +141,7 @@ impl Colors {
             | EDIT..=ORIGINAL_LABEL
             | TRANS_LABEL
             | EDIT_INFO..=SUGGEST
+            | PAGE_RANGE
             | GAIN..=LAST_MUTE => self.field,
             _ => self.surface,
         }
@@ -550,7 +551,10 @@ fn in_rail(id: i32) -> bool {
     (RECORD..=DICTATION).contains(&id) || id == 1 || id == 117
 }
 fn combo(id: i32) -> bool {
-    matches!(id, 108 | 110 | INPUT..=SECOND_APP | SOLO | AUDIO_STREAM)
+    matches!(
+        id,
+        108 | 110 | INPUT..=SECOND_APP | SOLO | AUDIO_STREAM | PAGE_RANGE
+    )
 }
 fn button(id: i32) -> bool {
     matches!(id,

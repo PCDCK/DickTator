@@ -480,7 +480,7 @@ impl App {
             RECORD..=layout::TRAY_PAUSE
             | layout::AUTO_LANGUAGE
             | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::SUGGEST => {
+            | layout::EDIT..=layout::PAGE_RANGE => {
                 self.studio.action(&self.ui, id, notification);
                 self.update_studio();
             }
@@ -571,6 +571,11 @@ impl App {
             }
             if !down(VK_CONTROL) {
                 return false;
+            }
+            if layout::get().screen.paged && matches!(msg.wParam as u16, VK_PRIOR | VK_NEXT) {
+                self.studio
+                    .move_page(&self.ui, msg.wParam == VK_NEXT as usize);
+                return true;
             }
             if layout::get().screen.editing {
                 let command = match msg.wParam {

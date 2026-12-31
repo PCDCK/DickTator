@@ -4,7 +4,8 @@ use super::{
 };
 use crate::recognition::{LANGUAGES, suffix};
 use dicktator_core::studio::{
-    AudioExport, Config, MediaTrack, Mode, Snapshot, Track, audio_tracks, is_project, is_subtitle,
+    AudioExport, Config, MediaTrack, Mode, Snapshot, Studio, Track, audio_tracks, is_project,
+    is_subtitle,
 };
 use std::{
     path::PathBuf,
@@ -65,12 +66,55 @@ impl Media {
     }
 }
 
+// Bound the work done by native Rich Edit on its UI thread. Search, copy,
+// playback and export keep the full result and its original cue numbers.
+const PAGE_SIZE: usize = 200;
+
 #[derive(Default)]
 pub struct Search {
     pub expanded: bool,
     pub query: String,
-    pub matches: Option<usize>,
+    pub matches: Option<Vec<usize>>,
+    pub page: usize,
     pub pending: Option<Instant>,
+}
+
+impl Search {
+    pub fn count(&self, total: usize) -> usize {
+        self.matches.as_ref().map_or(total, Vec::len)
+    }
+    pub fn pages(&self, total: usize) -> usize {
+        self.count(total).div_ceil(PAGE_SIZE)
+    }
+    pub fn ranges(&self, total: usize) -> Vec<String> {
+        let n = self.count(total);
+        (0..n)
+            .step_by(PAGE_SIZE)
+            .map(|i| format!("{}–{} из {n}", i + 1, (i + PAGE_SIZE).min(n)))
+            .collect()
+    }
+    pub fn original(&self, row: usize, total: usize) -> Option<usize> {
+        let offset = self.page * PAGE_SIZE + row;
+        if let Some(hits) = &self.matches {
+            hits.get(offset).copied()
+        } else {
+            (offset < total).then_some(offset)
+        }
+    }
+    fn transcript(
+        &self,
+        studio: &Studio,
+        mode: Mode,
+        tracks: &[Track],
+        total: usize,
+    ) -> Transcript {
+        let cues = if mode == Mode::Text {
+            studio.cues()
+        } else {
+            studio.cues_at((0..PAGE_SIZE).filter_map(|i| self.original(i, total)))
+        };
+        Transcript::from_cues(mode, tracks, &cues, &[])
+    }
 }
 
 pub struct Project {
@@ -374,10 +418,31 @@ impl Project {
     }
     pub fn filter(&mut self) {
         self.search.pending = None;
+        self.search.page = 0;
         if let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) {
-            let cues = studio.cues_matching(&self.search.query);
-            self.search.matches = (!self.search.query.trim().is_empty()).then_some(cues.len());
-            self.result = Transcript::from_cues(self.mode, &self.tracks, &cues, &[]);
+            self.search.matches = (!self.search.query.trim().is_empty())
+                .then(|| studio.cue_indices(&self.search.query));
+            self.result = self
+                .search
+                .transcript(studio, self.mode, &self.tracks, self.state.count);
+        }
+    }
+    pub fn paged(&self) -> bool {
+        self.mode != Mode::Text
+            && self.state.done
+            && self.editor.is_none()
+            && self.search.pages(self.state.count) > 1
+    }
+    pub fn show_page(&mut self, page: usize) {
+        if self.paged()
+            && self.search.page != page
+            && page < self.search.pages(self.state.count)
+            && let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
+        {
+            self.search.page = page;
+            self.result = self
+                .search
+                .transcript(studio, self.mode, &self.tracks, self.state.count);
         }
     }
     pub fn status(&self) -> &'static str {
@@ -458,6 +523,7 @@ impl Project {
             review: self.reviewable(),
             expanded: self.search.expanded,
             editing: self.editor.is_some(),
+            paged: self.paged(),
             archive: self.archive(),
             file_streams: self.mode == Mode::File && self.media.tracks.len() > 1,
             multi: self.tracks.len() > 1,
@@ -756,7 +822,9 @@ impl Project {
                 self.tracks.clone_from(&info.tracks);
                 self.search.expanded = state.count > 0;
             }
-            self.result = Transcript::from_cues(self.mode, &self.tracks, &studio.cues(), &[]);
+            self.result = self
+                .search
+                .transcript(studio, self.mode, &self.tracks, state.count);
             if !state.error.is_empty() {
                 if state.error != "Обработка отменена" {
                     self.notice = state.error.as_str().into();
@@ -831,6 +899,23 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranges_and_filtered_rows_keep_absolute_positions() {
+        let mut search = Search::default();
+        assert_eq!(search.pages(0), 0);
+        assert_eq!(search.pages(200), 1);
+        assert_eq!(search.pages(50_000), 250);
+        assert_eq!(search.ranges(201), ["1–200 из 201", "201–201 из 201"]);
+        search.page = 249;
+        assert_eq!(search.original(199, 50_000), Some(49_999));
+        search.page = 1;
+        search.matches = Some((1..=401).step_by(2).collect());
+        assert_eq!(search.count(430), 201);
+        assert_eq!(search.pages(430), 2);
+        assert_eq!(search.original(0, 430), Some(401));
+        assert_eq!(search.original(1, 430), None);
+    }
+
     #[test]
     fn initial_mix_follows_active_sources_and_resets_only_changed_lanes() {
         let mut job = Project::new(Mode::Record);

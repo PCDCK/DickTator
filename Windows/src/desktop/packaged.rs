@@ -287,6 +287,51 @@ fn files(app: &std::path::Path) {
         ui.text(RESULT).contains("Manual correction")
     });
     println!("Extracted app: second launch restored the original window and protected edits");
+    // Every second cue is identical, including its timestamps. The first
+    // result on the second page is the 402nd entry in the full transcript.
+    let repeated = root.join("Repeated subtitles.dicktator");
+    let cues = (0..430)
+        .map(|i| {
+            let text = if i % 2 == 0 { "Skip" } else { "Again" };
+            format!(r#"{{"track":0,"start":10,"end":500,"original":"{text}","translated":""}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(
+        &repeated,
+        format!(
+            r#"{{"version":1,"audio":false,"duration_ms":500,
+        "tracks":[{{"name":"Speaker","language":"en"}}],"cues":[{cues}]}}"#
+        ),
+    )
+    .unwrap();
+    reopen(&repeated);
+    wait("bounded transcript", || ui.text(MATCHES) == "430 / 430");
+    let query = wide("again");
+    ui.send(QUERY, EM_REPLACESEL, 1, query.as_ptr() as isize);
+    wait("search across every page", || {
+        ui.text(MATCHES) == "215 / 430"
+    });
+    assert_eq!(ui.send(PAGE_RANGE, CB_GETCOUNT, 0, 0), 2);
+    assert_eq!(ui.send(PAGE_RANGE, CB_SETCURSEL, 1, 0), 1);
+    let picker = ui.child(PAGE_RANGE);
+    unsafe {
+        PostMessageW(
+            ui.handle,
+            WM_COMMAND,
+            PAGE_RANGE as usize | ((CBN_SELCHANGE as usize) << 16),
+            picker as isize,
+        );
+    }
+    wait("last 15 hits only", || {
+        ui.text(RESULT).matches("Again").count() == 15
+    });
+    ui.click(EDIT);
+    wait("specific duplicate selected", || {
+        ui.text(PHRASE) == "402 / 430"
+    });
+    ui.click(DISCARD);
+    println!("Extracted app: filtered pages and editing identical cues OK");
     ui.exit(&mut child);
     fs::remove_dir_all(root).unwrap();
     println!("Extracted app: SRT, project launch, translations, manual edits and safe save OK");

@@ -281,6 +281,19 @@ impl Workspace {
         accepted
     }
 
+    pub fn move_page(&mut self, ui: &Ui, forward: bool) {
+        let i = self.index();
+        if let Some(job) = self.jobs.get_mut(i) {
+            let page = job.search.page;
+            job.show_page(if forward {
+                page + 1
+            } else {
+                page.saturating_sub(1)
+            });
+            self.render(ui, true);
+        }
+    }
+
     pub fn action(&mut self, ui: &Ui, id: i32, notification: u32) {
         match id {
             RECORD..=DICTATION => {
@@ -332,6 +345,11 @@ impl Workspace {
             }
         }
         match id {
+            PAGE_RANGE if notification == CBN_SELCHANGE => {
+                if let Some(page) = ui.selection(PAGE_RANGE) {
+                    job.show_page(page);
+                }
+            }
             EDIT => {
                 let selected = ui.selected_phrase(&job.result);
                 if job.enter_editor(selected) {
@@ -915,17 +933,25 @@ fn controls(ui: &Ui, job: &Project) {
     if ui.read(QUERY) != job.search.query {
         ui.title(QUERY, &job.search.query);
     }
+    if job.paged() {
+        let items = job.search.ranges(job.state.count);
+        ui.choices(
+            PAGE_RANGE,
+            &items.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        ui.select(PAGE_RANGE, job.search.page);
+    }
     if job.search.expanded {
         ui.title(
             MATCHES,
             &format!(
                 "{} / {}",
-                job.search.matches.unwrap_or(job.state.count),
+                job.search.count(job.state.count),
                 job.state.count
             ),
         );
         ui.enable(RESET_QUERY, !job.search.query.is_empty());
-        ui.enable(EDIT, idle && job.search.matches != Some(0));
+        ui.enable(EDIT, idle && job.search.count(job.state.count) > 0);
     }
     if job.reviewable() {
         if job.wav.is_none() {

@@ -20,6 +20,7 @@ bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t chan
                  const float *pcm, size_t count, uint64_t first_age_ns);
 char *studio_snapshot(const studio_handle *);
 char *studio_cues(const studio_handle *, const char *query);
+char *studio_cue_indices(const studio_handle *, const char *query);
 char *studio_audio_tracks(const char *path, char **error);
 // 1 = Russian, 2 = English, 0 = ambiguous or no letters.
 uint8_t studio_text_language(const char *text);

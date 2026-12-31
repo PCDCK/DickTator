@@ -6,7 +6,7 @@ struct StudioResult: View {
   private var p: PulsePalette { PulsePalette(theme) }
   private var isText: Bool { job.page == .text }
   private var cues: [StudioSnapshot.Cue] {
-    job.running ? job.snapshot.recent : (job.matches ?? job.history)
+    job.running ? job.snapshot.recent : job.history
   }
   private var hasDraft: Bool { job.snapshot.meters.contains { !$0.draft.isEmpty } }
 
@@ -79,7 +79,7 @@ struct StudioResult: View {
         StudioReview(job: job)
         Divider()
       }
-      if cues.isEmpty && !hasDraft {
+      if (cues.isEmpty || job.matches?.isEmpty == true) && !hasDraft {
         placeholder
       } else if isText {
         ScrollView {
@@ -128,15 +128,16 @@ struct StudioResult: View {
 
   private var transcript: some View {
     let visible = cues
+    let matches = job.running ? nil : job.matches
     return ScrollViewReader { scroller in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 15) {
-          ForEach(visible.indices, id: \.self) { index in
-            let cue = visible[index]
+          ForEach(0..<(matches?.count ?? visible.count), id: \.self) { index in
+            let cue = visible[matches?[index] ?? index]
             HStack(alignment: .top) {
               line(track: cue.track, time: cue.start, text: cue.original, translation: cue.translated)
               if job.expanded {
-                Button { job.edit(cue) } label: {
+                Button { job.editVisible(at: index) } label: {
                   Image(systemName: "pencil").frame(width: 24, height: 22)
                     .foregroundStyle(p.secondary)
                 }.buttonStyle(.plain).disabled(job.saving)
@@ -162,7 +163,7 @@ struct StudioResult: View {
         if job.running { scroller.scrollTo("bottom", anchor: .bottom) }
       }
       .onChange(of: job.matches) {
-        if !cues.isEmpty { scroller.scrollTo(0, anchor: .top) }
+        if !visible.isEmpty && matches?.isEmpty != true { scroller.scrollTo(0, anchor: .top) }
       }
     }
   }
@@ -219,11 +220,11 @@ private struct StudioSearch: View {
         .foregroundStyle(p.secondary).monospacedDigit()
         .help("Показано фраз из всей расшифровки. Копирование и экспорт включают весь текст.")
       Button {
-        if let cue = (job.matches ?? job.history).first { job.edit(cue) }
+        job.editVisible(at: 0)
       } label: {
         Label("Правка", systemImage: "pencil").foregroundStyle(p.accent)
       }.buttonStyle(.plain).keyboardShortcut("e", modifiers: .command)
-        .disabled(job.saving || (job.matches ?? job.history).isEmpty)
+        .disabled(job.saving || (job.matches?.isEmpty ?? job.history.isEmpty))
         .help("Исправить текст и перевод · ⌘E")
     }
     .font(.system(size: 13))

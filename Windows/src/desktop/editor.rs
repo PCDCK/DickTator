@@ -192,17 +192,8 @@ impl Project {
         if cues.is_empty() {
             return false;
         }
-        let index = if self.search.query.trim().is_empty() {
-            selection.min(cues.len() - 1)
-        } else {
-            let matches = studio.cues_matching(&self.search.query);
-            let Some(cue) = matches.get(selection).or_else(|| matches.first()) else {
-                return false;
-            };
-            let Some(index) = cues.iter().position(|entry| entry == cue) else {
-                return false;
-            };
-            index
+        let Some(index) = self.search.original(selection, cues.len()) else {
+            return false;
         };
         self.search.expanded = true;
         self.editor = Some(Editor {

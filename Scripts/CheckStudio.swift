@@ -207,6 +207,8 @@ import Foundation
       let cues = try session.cues()
       precondition(state.count == 1 && state.folder == nil && state.recent == cues)
       let matching = try session.cues(matching: "  " + key.uppercased())
+      let indices = try session.cueIndices(matching: key.uppercased())
+      precondition(indices == [0])
       let empty = try session.cues(matching: "missing-phrase-0000")
       precondition(matching == cues && empty.isEmpty)
       precondition(session.text(translated: true).lowercased().contains(key))

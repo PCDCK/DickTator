@@ -187,19 +187,30 @@ pub struct Cue {
     pub translated: String,
 }
 
-// Search both sides of a phrase. The timestamp and track always refer back
-// to the original recording, even when the other phrases are hidden.
-fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
+// The original row number is the identity, even for identical overlapping
+// subtitles. Search must not merge them or reassign edits to the first one.
+fn matching_indices(cues: &[Cue], query: &str) -> Vec<usize> {
     let normalize = |value: &str| value.to_lowercase().replace('ё', "е");
     let query = normalize(query.trim());
     if query.is_empty() {
-        return cues.to_vec();
+        return (0..cues.len()).collect();
     }
     cues.iter()
-        .filter(|cue| {
+        .enumerate()
+        .filter(|(_, cue)| {
             normalize(&cue.original).contains(&query) || normalize(&cue.translated).contains(&query)
         })
-        .cloned()
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
+    if query.trim().is_empty() {
+        return cues.to_vec();
+    }
+    matching_indices(cues, query)
+        .into_iter()
+        .map(|i| cues[i].clone())
         .collect()
 }
 
@@ -581,6 +592,17 @@ impl Studio {
     pub fn cues_matching(&self, query: &str) -> Vec<Cue> {
         filtered(&self.control.lock().cues, query)
     }
+    pub fn cue_indices(&self, query: &str) -> Vec<usize> {
+        matching_indices(&self.control.lock().cues, query)
+    }
+    /// Read just the visible rows of a finished transcript.
+    pub fn cues_at(&self, indices: impl IntoIterator<Item = usize>) -> Vec<Cue> {
+        let state = self.control.lock();
+        indices
+            .into_iter()
+            .filter_map(|i| state.cues.get(i).cloned())
+            .collect()
+    }
     pub fn export(&self, parent: &Path) -> Result<PathBuf> {
         let state = self.control.lock();
         if !state.view.done || state.cues.is_empty() {
@@ -635,6 +657,10 @@ mod tests {
             assert_eq!(filtered(&cues, query), cues[1..]);
         }
         assert!(filtered(&cues, "missing").is_empty());
+        let repeats = [cues[0].clone(), cues[1].clone(), cues[1].clone()];
+        assert_eq!(matching_indices(&repeats, "все"), [1, 2]);
+        assert_eq!(matching_indices(&repeats, "THING"), [1, 2]);
+        assert_eq!(matching_indices(&repeats, " "), [0, 1, 2]);
     }
 
     #[test]

@@ -92,6 +92,7 @@ pub const EDIT_INFO: i32 = 522;
 pub const DISCARD: i32 = 523;
 pub const SAVE_COPY: i32 = 524;
 pub const SUGGEST: i32 = 525;
+pub const PAGE_RANGE: i32 = 526;
 
 pub const RAIL: i32 = 200;
 pub const LEFT: i32 = RAIL + 28;
@@ -111,6 +112,7 @@ pub struct Screen {
     pub review: bool,
     pub expanded: bool,
     pub editing: bool,
+    pub paged: bool,
     pub archive: bool,
     pub file_streams: bool,
     pub multi: bool,
@@ -133,6 +135,7 @@ impl Default for Screen {
             review: false,
             expanded: false,
             editing: false,
+            paged: false,
             archive: false,
             file_streams: false,
             multi: false,
@@ -346,6 +349,8 @@ impl Geometry {
             SAVE_COPY if t.editing => (r - 174, bottom - 47, 158, 34),
             SAVE_WAV if t.review && !t.editing => (r - 112, result + search + 52, 96, 30),
             WAV_FOLDER if t.wav_folder => (r - 153, result - 32, 153, 26),
+            PAGE_RANGE if t.paged && !t.editing => (x + 10, result + 8, 178, 250),
+            HEADER if t.paged && !t.editing => return None,
             _ if t.editing && !matches!(id, MESSAGE | HEADER | PLAY..=SOLO) => return None,
             _ if t.expanded && !(PLAY..=FIND).contains(&id) => return None,
             FOLDER if t.page == RECORD => (r - 144, 28, 144, 32),
@@ -519,17 +524,22 @@ mod tests {
                                 multi: true,
                                 expanded: expanded && matches!(page, RECORD | LIVE | FILE),
                                 editing: editing && matches!(page, RECORD | LIVE | FILE),
+                                paged: !busy
+                                    && !editing
+                                    && three
+                                    && matches!(page, RECORD | LIVE | FILE),
                                 archive: page == FILE && three,
                                 file_streams: page == FILE && !three,
                                 clear: !busy,
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=SUGGEST {
+                        for id in 1..=PAGE_RANGE {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(
                                     id,
-                                    108 | 110 | INPUT..=SECOND_APP | SOLO | AUDIO_STREAM
+                                    108 | 110 | INPUT
+                                        ..=SECOND_APP | SOLO | AUDIO_STREAM | PAGE_RANGE
                                 ) {
                                     30
                                 } else {

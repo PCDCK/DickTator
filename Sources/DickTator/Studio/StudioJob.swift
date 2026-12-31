@@ -45,7 +45,7 @@ struct StudioLane: Identifiable, Equatable {
   @Published var history = [StudioSnapshot.Cue]()
   @Published private(set) var expanded = false
   @Published var query = "" { didSet { if oldValue != query { search() } } }
-  @Published private(set) var matches: [StudioSnapshot.Cue]?
+  @Published private(set) var matches: [Int]?
   @Published private(set) var editing: Int?
   @Published private(set) var corrections: [Int: StudioCorrection] = [:]
   @Published private(set) var translationProgress: String?
@@ -502,9 +502,13 @@ struct StudioLane: Identifiable, Equatable {
 
   var recordingProject: Bool { page == .record || snapshot.restored?.audio == true }
 
-  func edit(_ cue: StudioSnapshot.Cue) {
-    guard let index = history.firstIndex(of: cue) else { return }
-    edit(at: index)
+  func editVisible(at row: Int) {
+    if let matches {
+      guard matches.indices.contains(row) else { return }
+      edit(at: matches[row])
+    } else {
+      edit(at: row)
+    }
   }
 
   func edit(at index: Int) {
@@ -668,7 +672,7 @@ struct StudioLane: Identifiable, Equatable {
       do {
         try await Task.sleep(for: .milliseconds(120))
         let found = try await Task.detached(priority: .userInitiated) {
-          try session.cues(matching: term)
+          try session.cueIndices(matching: term)
         }.value
         guard !Task.isCancelled, self?.session === session else { return }
         self?.matches = found

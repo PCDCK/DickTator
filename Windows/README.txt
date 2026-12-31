@@ -38,6 +38,9 @@ Translations и Licenses. Интернет, установщик и права �
 • Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
   реплики, чтобы прослушать её. Выбери все дорожки или одну. Кнопка «В WAV»
   сохранит весь выбранный звук в новой папке, стерео 48 кГц.
+  Для перехода между страницами по 200 реплик выбери диапазон над текстом
+  или нажми Ctrl+Page Up / Page Down. Поиск, кнопки копирования и экспорт
+  охватывают весь текст.
 • «Правка» открывает редактор. Ctrl+[ и Ctrl+] переключают реплики.
   «Перевести пустые поля» сохраняет введённые переводы. Чтобы перевести
   фразу заново, очисти её перевод. Ctrl+S сохраняет копию без изменения
@@ -111,6 +114,8 @@ This unsigned preview runs locally without an installer or administrator rights.
   Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Select all
   tracks or one. В WAV exports the whole mix or track to 48 kHz stereo.
+  Pick a range or use Ctrl+Page Up / Page Down for pages of 200 cues.
+  Search, copy buttons and export include every page.
 • Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.
   Перевести пустые поля translates only empty fields. Clear a translation
   to repeat it. Ctrl+S saves a copy with the same timing. A new project next

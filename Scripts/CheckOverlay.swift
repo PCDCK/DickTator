@@ -158,6 +158,39 @@ import SwiftUI
     print("menu selections and availability OK")
   }
 
+  static func checkLargeTranscript(_ files: StudioJob, temp: URL) throws {
+    let input = temp.appendingPathComponent("Large.srt")
+    var source = ""
+    for i in 0..<50_000 {
+      let time = String(format: "%02d:%02d:%02d", i / 3600, i / 60 % 60, i % 60)
+      source += "\(i + 1)\n\(time),010 --> \(time),501\nРеплика \(i + 1)\n\n"
+    }
+    try source.write(to: input, atomically: true, encoding: .utf8)
+    files.selectAudio(input)
+    files.translate = false
+    files.language = .russian
+    files.start()
+    let until = Date().addingTimeInterval(30)
+    while files.running && Date() < until { wait(0.05) }
+    precondition(files.history.count == 50_000 && files.error.isEmpty, files.error)
+    files.expand()
+    files.query = "реплика 50000"
+    while files.matches == nil && Date() < until { wait(0.02) }
+    precondition(files.matches == [49_999])
+    files.editVisible(at: 0)
+    files.update(\.original, value: "Последняя строка")
+    files.persistCorrections(to: temp)
+    while files.saving && Date() < until { wait(0.05) }
+    precondition(files.corrections.isEmpty && files.matches == nil)
+    let folder = URL(fileURLWithPath: files.snapshot.folder!)
+    let copy = try String(contentsOf: folder.appendingPathComponent("transcript.srt"), encoding: .utf8)
+    precondition(copy == source.replacingOccurrences(of: "Реплика 50000", with: "Последняя строка"))
+    let untouched = try String(contentsOf: input, encoding: .utf8)
+    precondition(untouched == source)
+    files.suspend()
+    print("50,000 subtitles · last cue found, edited and saved without changing any timing")
+  }
+
   static func checkJobs() throws {
     let name = "DickTator.Jobs." + UUID().uuidString
     let defaults = UserDefaults(suiteName: name)!
@@ -254,8 +287,8 @@ import SwiftUI
     files.query = "WeAtHeR"
     while files.matches == nil && Date() < deadline { wait(0.05) }
     precondition(files.matches?.count == 1 && files.history.count == total)
-    let cue = files.matches![0]
-    files.edit(cue)
+    let cue = files.history[files.matches![0]]
+    files.editVisible(at: 0)
     let entry = files.editing!
     precondition(files.history[entry] == cue && files.draft?.index == entry)
     files.update(\.original, value: "Проверка правок")
@@ -316,6 +349,28 @@ import SwiftUI
     precondition(files.history.isEmpty && files.matches == nil && files.query.isEmpty && !files.expanded)
     precondition(files.corrections.isEmpty && files.editing == nil)
     print("Portable project, search, selection and suspend OK · \(total) phrases")
+    let duplicates = temp.appendingPathComponent("duplicates.dicktator")
+    let repeated = """
+    {"version":1,"audio":false,"duration_ms":4000,"tracks":[{"name":"Player","language":"en"}],
+      "cues":[{"track":0,"start":0,"end":400,"original":"Begin","translated":"Начало"},
+              {"track":0,"start":1000,"end":3500,"original":"Same","translated":"Повтор"},
+              {"track":0,"start":1000,"end":3500,"original":"Same","translated":"Повтор"}]}
+    """
+    try repeated.write(to: duplicates, atomically: true, encoding: .utf8)
+    files.selectAudio(duplicates)
+    files.start()
+    let opened = Date().addingTimeInterval(10)
+    while files.running && Date() < opened { wait(0.05) }
+    files.query = "повтор"
+    while files.matches == nil && Date() < opened { wait(0.05) }
+    precondition(files.matches == [1, 2])
+    files.editVisible(at: 1)
+    files.update(\.original, value: "Second")
+    precondition(files.editing == 2 && files.corrections[2]?.original == "Second")
+    precondition(files.corrections[1] == nil)
+    files.suspend()
+    print("Repeated subtitle kept its original index after search")
+    try checkLargeTranscript(files, temp: temp)
     if let recovery = ProcessInfo.processInfo.environment["DICKTATOR_TEST_RECOVERY"] {
       files.selectAudio(URL(fileURLWithPath: recovery))
       files.start()

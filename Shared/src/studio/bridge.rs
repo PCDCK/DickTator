@@ -128,6 +128,19 @@ unsafe extern "C" fn studio_cues(handle: *const Studio, query: *const c_char) ->
     serde_json::to_vec(&s.cues_matching(query)).map_or(ptr::null_mut(), owned)
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn studio_cue_indices(
+    handle: *const Studio,
+    query: *const c_char,
+) -> *mut c_char {
+    let Some(s) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let Some(query) = (unsafe { utf8(query) }) else {
+        return ptr::null_mut();
+    };
+    serde_json::to_vec(&s.cue_indices(query)).map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn studio_text(handle: *const Studio, translated: bool) -> *mut c_char {
     unsafe { handle.as_ref() }.map_or(ptr::null_mut(), |s| owned(s.text(translated)))
 }

@@ -70,6 +70,7 @@ Open `session.dicktator` under **Файлы** (Files) or drop it into the window
 In Finder, open a project with DickTator. In Windows Explorer, choose **Open with** and select the extracted `DickTator.exe`. If that copy is already running in the tray, it restores the original window. Projects open immediately. For media and subtitles, check the language and start processing manually. Finish any ongoing task or edits in Files before opening another item.
 
 - Expand the transcript, search the source or translation and click a timecode to listen. Choose the mix or a single track. **В WAV** exports the complete selection to a new folder as 48 kHz stereo.
+- On Windows, long transcripts display 200 cues per page. Select a range above the transcript or press **Ctrl + Page Up** or **Ctrl + Page Down**. Search covers all pages. Copy and export buttons include the full transcript even with an active filter. On Mac, scroll continuously.
 - Select **Правка** (Edit) and correct either text field. **Перевести пустые поля** translates missing fields from the current originals, preserving existing translations. To translate an edited phrase again, clear its translation first.
 - Click **Сохранить копию** (Save a copy). For recordings the new `.dicktator` beside the original project uses the existing WAV files. A folder with the same stem holds a text-only version and subtitles. Original files and timing are preserved.
 

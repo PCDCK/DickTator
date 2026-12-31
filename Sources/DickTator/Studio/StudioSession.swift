@@ -150,6 +150,11 @@ final class StudioSession: @unchecked Sendable {
     return try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
   }
 
+  func cueIndices(matching query: String) throws -> [Int] {
+    let json = Self.take(studio_cue_indices(handle, query))
+    return try JSONDecoder().decode([Int].self, from: Data(json.utf8))
+  }
+
   func save(to folder: URL) throws {
     if let error = studio_export(handle, folder.path) { throw StudioError(Self.take(error)) }
   }
