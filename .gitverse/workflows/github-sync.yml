@@ -1,8 +1,6 @@
 name: Sync DickTator from GitHub
 
 on:
-  push:
-    branches: [sync/gitverse-releases]
   schedule:
     - cron: '38 * * * *'
   workflow_dispatch:
@@ -52,4 +50,10 @@ jobs:
       - name: Mirror published macOS releases and verify downloads
         env:
           GITVERSE_TOKEN: ${{ gitverse.token }}
-        run: python3 .gitverse/releases.py
+          EVENT: ${{ gitverse.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            python3 .gitverse/releases.py --verify-all
+          else
+            python3 .gitverse/releases.py
+          fi

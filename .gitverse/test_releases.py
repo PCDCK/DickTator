@@ -78,6 +78,10 @@ class MirrorTests(unittest.TestCase):
         self.sync()
         self.assertFalse(self.writes)
         self.assertEqual(self.reads, [m.MIRROR + "/download/v1.0/SHA256SUMS.txt"])
+        self.reads.clear()
+        m.sync(self.release, ["v1.0"], full=True)
+        self.assertEqual(len(self.reads), 4)
+        self.assertFalse(self.writes)
         self.release.update(body="New notes", prerelease=False)
         self.sync()
         self.assertEqual(self.writes, [("PATCH", "/42")])
@@ -95,8 +99,13 @@ class MirrorTests(unittest.TestCase):
 
     def test_resume_after_interrupted_upload(self):
         upload = m.upload
-        with patch.object(m, "upload", side_effect=lambda *args: (
-                upload(*args) if args[1] == m.DMG else self.fail_upload())):
+
+        def interrupted(release_id, name, data):
+            if name != m.DMG:
+                raise OSError("interrupted")
+            return upload(release_id, name, data)
+
+        with patch.object(m, "upload", side_effect=interrupted):
             with self.assertRaises(OSError):
                 self.sync()
         self.assertTrue(self.target["draft"])
@@ -104,9 +113,12 @@ class MirrorTests(unittest.TestCase):
         self.sync()
         self.assertFalse(self.target["draft"])
 
-    @staticmethod
-    def fail_upload():
-        raise OSError("interrupted")
+    def test_refuses_incomplete_or_duplicate_assets(self):
+        image = self.release["assets"][0]
+        for files in [[image], [image, image], [image, *self.release["assets"]]]:
+            with self.assertRaises(m.SyncError):
+                m.inputs(dict(self.release, assets=files))
+        self.assertFalse(self.writes)
 
     def test_refuses_missing_tag_private_draft_and_conflicts(self):
         with self.assertRaises(m.SyncError):

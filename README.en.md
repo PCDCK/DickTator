@@ -14,11 +14,17 @@
   <a href="https://github.com/elaylama/DickTator/releases/latest">Release notes</a>
 </p>
 
+<p align="center">
+  GitVerse · <a href="https://gitverse.ru/elay/DickTator/releases/download/v0.4/DickTator.dmg">Download DMG 0.4</a> ·
+  <a href="https://gitverse.ru/elay/DickTator/releases/download/v0.4/SHA256SUMS.txt">SHA-256</a> ·
+  <a href="https://gitverse.ru/elay/DickTator/releases">All versions</a>
+</p>
+
 <p align="center">Version 0.4 · macOS 14+ · Apple silicon (M1 or later)</p>
 
 [Source on GitVerse](https://gitverse.ru/elay/DickTator) · [GitHub](https://github.com/elaylama/DickTator) · [Pull requests](https://github.com/elaylama/DickTator/pulls)
 
-GitVerse pulls branches and tags from GitHub every hour. I publish the Mac installer and checksum on [GitHub Releases](https://github.com/elaylama/DickTator/releases/latest). DickTator checks the same page for updates when you ask it to.
+GitVerse mirrors branches, tags and [Mac releases](https://gitverse.ru/elay/DickTator/releases) from GitHub every hour. The in-app update check still uses GitHub.
 
 ## Windows x64
 
@@ -54,14 +60,22 @@ Already using DickTator? [How to update](#updates).
 
 ## Installation
 
-1. Download [DickTator.dmg](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg) and [DickTator.dmg.sha256](https://github.com/elaylama/DickTator/releases/latest/download/DickTator.dmg.sha256). If both files are in Downloads, run the command below in Terminal. Look for `DickTator.dmg: OK`. Stop if the checksum fails.
+1. Download `DickTator.dmg` and the matching SHA-256 file from the same release on [GitHub](https://github.com/elaylama/DickTator/releases/latest) or [GitVerse](https://gitverse.ru/elay/DickTator/releases). With both files in Downloads, run the command for your download site in Terminal. Continue only if you see `DickTator.dmg: OK`.
 2. Open the disk image and drag **DickTator** to **Applications**. Eject the image and launch DickTator from Applications. Look for the microphone in the menu bar at the top of the screen.
 3. Click **Разрешить** (Allow) next to the microphone and confirm the macOS prompt. Click **Настроить** (Set up) next to Accessibility. This permission enables the global shortcut and text insertion. [Choose which apps to allow](#permissions).
 4. Russian is the default. To dictate in English, select **EN** in the test window or open the microphone menu and choose **Язык → Английский** (Language → English). Choose **Русский** to switch back.
 5. Click the test field, hold **right ⌥ Option**, say “Hello, how are you?” and release. Click **Готово** (Done) once the app has both permissions and finishes loading.
 
+**GitHub**
+
 ```sh
 cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
+```
+
+**GitVerse**
+
+```sh
+cd ~/Downloads && shasum -a 256 -c SHA256SUMS.txt
 ```
 
 > **First launch.** Version 0.4 has an ad hoc signature and has not been signed with Developer ID or notarized by Apple. If macOS cannot verify the developer, compare the checksum with the [release](https://github.com/elaylama/DickTator/releases/latest). If you trust the source, go to **System Settings → Privacy & Security** after the first launch attempt and select **Open Anyway** for DickTator. Stop if macOS reports malware. [Apple’s guide](https://support.apple.com/en-us/102445).
@@ -91,7 +105,7 @@ In some editors DickTator briefly uses the system clipboard to paste. Third-part
 2. Click **Скачать DMG** (Download DMG). The file appears in Downloads once its size and SHA-256 have been verified. You can cancel the transfer.
 3. Click **Открыть DMG и выйти** (Open DMG and quit). In Finder, drag DickTator into Applications, confirm replacement and relaunch. macOS may ask for permissions again.
 
-Checks run only when requested. GitHub receives a standard network request, including your IP address. DickTator sends no audio, text or preferences. Dictation works offline. If GitHub is unavailable, try again later or visit [Releases](https://github.com/elaylama/DickTator/releases).
+Checks run only when requested. GitHub receives a standard network request, including your IP address. DickTator sends no audio, text or preferences. Dictation works offline. If GitHub is unavailable, download the update manually from [GitVerse](https://gitverse.ru/elay/DickTator/releases).
 
 **Uninstalling.** Quit, revoke permissions and move the app from Applications to the Trash.
 

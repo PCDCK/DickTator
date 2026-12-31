@@ -143,15 +143,19 @@ def sync(release, tags, full=False):
         "draft": False,
         "is_authorized_only": False,
     }
-    marker = f'<!-- DickTator GitHub release {release["id"]} {assets[DMG]["digest"]} {assets[SUM]["digest"]} -->'
+    marker = (f'<!-- DickTator GitHub release {release["id"]} '
+              f'{assets[DMG]["digest"]} {assets[SUM]["digest"]} -->')
     if target:
         if target["tag_name"] != tag or target["is_authorized_only"]:
             raise SyncError("Unexpected or restricted GitVerse release")
         if not target["draft"]:
             unchanged = all(target[key] == value for key, value in metadata.items())
+            if full:
+                verify_checksum(assets, download(source_url + SUM, LIMITS[SUM]))
+                verify(assets[DMG], download(source_url + DMG, LIMITS[DMG]))
             check_downloads(target, assets, full or not unchanged)
             if unchanged:
-                return "verified"
+                return "verified both downloads" if full else "verified"
             updated = gitverse(f'/{target["id"]}', "PATCH", metadata)
             if any(updated[key] != value for key, value in metadata.items()):
                 raise SyncError("GitVerse metadata update failed")
@@ -180,7 +184,7 @@ def sync(release, tags, full=False):
         raise SyncError("Draft changed during upload")
     check_files(draft, assets)
     published = gitverse(path, "PATCH", metadata)
-    if published["draft"] or published["is_authorized_only"] or published["tag_name"] != tag:
+    if any(published[key] != value for key, value in metadata.items()):
         raise SyncError("Release did not become public")
     check_downloads(published, assets, True)
     return "published and verified"
