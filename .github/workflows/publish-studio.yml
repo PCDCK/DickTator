@@ -1,0 +1,114 @@
+name: Publish DickTator Studio preview
+
+on:
+  push:
+    branches: ['publish/studio-v0.4.0-preview.1']
+    paths: ['.github/workflows/publish-studio.yml']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_REPO: PCDCK/DickTator
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: '00ae023c4256a0cb35e12781b695bbf82145c396'
+      TAG: 'v0.4.0-preview.1'
+    steps:
+      - name: Download the two verified builds from the same source
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/52887668810" |
+            jq -e ' .status == "completed" and .conclusion == "success" and .event == "push" and .head_sha == "3434c259811e740aef80abdfdcb835b66e57d4ae" and .path == ".github/workflows/installed-preview.yml"'
+          gh api "repos/$GH_REPO/actions/runs/52889489299" |
+            jq -e '.status == "completed" and .conclusion == "success" and .event == "push" and .head_sha == "5a981241c9ac17ad7b493157afabfeaa95b6551f" and .path == ".github/workflows/measure-output.yml"'
+          mkdir dist
+          get_build() {
+            local run=$1 workflow=$2 name=$3
+            gh api "repos/$GH_REPO/actions/runs/$run" |
+              jq -e --arg sha "$SOURCE_SHA" --arg path ".github/workflows/$workflow.yml" '
+                .status == "completed" and .conclusion == "success"
+                and .event == "push" and .path == $path and .head_sha == $sha
+                and .head_branch == "studio/local-workspace" and .head_repository.full_name == "PCDCK/DickTator"'
+            gh run download "$run" --repo "$GH_REPO" --name "$name" --dir dist
+          }
+          get_build 52886593413 windows DickTator-windows-x64
+          get_build 52886593438 macos DickTator-macos-arm64
+          cd dist
+          test "$(find . -type f | wc -l)" -eq 4
+          test -z "$(find . -type l -print -quit)"
+          for file in DickTator-windows-x64.zip DickTator.dmg; do
+            test -s "$file"
+            test -s "$file.sha256"
+            test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            sha256sum -c "$file.sha256"
+          done
+          echo '979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f  DickTator-windows-x64.zip' | sha256sum -c -
+          echo '8119507b7026c20427d6d8ff37c11d35dcd7ec7e0d1bcd9452e3d34ab6598adc  DickTator.dmg' | sha256sum -c -
+          unzip -tq DickTator-windows-x64.zip
+          unzip -Z1 DickTator-windows-x64.zip > ../content.txt
+          grep -Fx DickTator.exe ../content.txt
+          test "$(grep -cE '^Translations/[^/]+\.zst$' ../content.txt)" -eq 6
+          unzip -p DickTator-windows-x64.zip README.txt | grep -F '0.4.0-preview.1'
+          python3 - <<'PY'
+          with open("DickTator.dmg", "rb") as disk:
+              disk.seek(-512, 2)
+              assert disk.read(4) == b"koly"
+          PY
+      - name: Stage the four release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          Сборка для проверки из форка PCDCK. [Исходный код и инструкция](https://github.com/PCDCK/DickTator/tree/00ae023c4256a0cb35e12781b695bbf82145c396#readme) · [English guide](https://github.com/PCDCK/DickTator/blob/00ae023c4256a0cb35e12781b695bbf82145c396/README.en.md)
+
+          - **Windows 10/11 x64** — скачай [DickTator-windows-x64.zip](https://github.com/PCDCK/DickTator/releases/download/v0.4.0-preview.1/DickTator-windows-x64.zip), проверь SHA-256, распакуй целиком и открой DickTator.exe. Оставь папки Translations и Licenses рядом с EXE. Для записи отдельного приложения нужна сборка Windows 20348 или новее. Подписи Authenticode нет.
+          - **Mac с Apple silicon** — скачай [DickTator.dmg](https://github.com/PCDCK/DickTator/releases/download/v0.4.0-preview.1/DickTator.dmg), проверь SHA-256 и перетащи приложение в «Программы». Нужна macOS 14+, для звука приложений и системы 14.2+. Подпись ad hoc, без Developer ID и нотариализации.
+          - Распознавание речи и перевод RU ⇄ EN работают локально. Модели входят в обе сборки. Интерфейс на русском.
+
+          ### Быстрый старт
+
+          В «Записи» выбери микрофон и до двух приложений или общий системный звук. Для каждого источника можно задать язык, уровень и заглушение. Записи остаются на диске в отдельной папке. Для живых титров без записи аудио используй «Субтитры». Перед записью получи согласие участников.
+
+          Открывай проект, медиафайл, SRT или WebVTT через «Файлы». Доступны выбор звукового потока, поиск, перемотка по репликам, правка, отдельные дорожки и экспорт WAV, TXT, SRT и VTT. Для переноса записи копируй всю папку. В «Переводе» можно ввести текст вручную. Для диктовки удерживай F8 в Windows или правую клавишу Option на Mac. Esc отменяет фразу.
+
+          Это предварительная версия. При распознавании и переводе возможны ошибки. Для Windows [проверили запись двух звучащих процессов из EXE](https://github.com/PCDCK/DickTator/actions/runs/52889489299) на виртуальной машине. На Mac тестовая машина не получила разрешение на системный звук. На физических устройствах обеих систем изоляцию ещё нужно проверить. Перед важной записью сделай короткий тест и прослушай каждую дорожку. При блокировке экрана или переходе в сон запись останавливается. Заранее сохрани правки. Если запись прервалась из-за сбоя, попробуй открыть последний файл recovery-….dicktator из папки сеанса. Последние фразы могут отсутствовать.
+
+          ### Контрольные суммы SHA-256
+
+          ```text
+          979e86b42a350fe2ef4e3f62aa436818cf0f0d5f6cb3417ab57687927ed2f53f  DickTator-windows-x64.zip
+          8119507b7026c20427d6d8ff37c11d35dcd7ec7e0d1bcd9452e3d34ab6598adc  DickTator.dmg
+          ```
+
+          ---
+
+          **English** · Unofficial preview from the PCDCK fork. Extract the entire portable Windows x64 ZIP, or drag the Apple silicon app from the DMG into Applications. Check the matching SHA-256 first. Windows has no Authenticode signature. The Mac app is signed ad hoc without notarization. Both include local speech and translation models for Russian and English. The UI is in Russian. Verify your audio sources with a short recording before relying on them. See the guide above for requirements and setup.
+          NOTES
+          gh api "repos/$GH_REPO/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[]; .tag_name != $tag)'
+          gh release create "$TAG" --repo "$GH_REPO" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            --title 'DickTator Studio 0.4.0 Preview 1 · Windows x64 и macOS' --notes-file notes.md \
+            dist/DickTator-windows-x64.zip dist/DickTator-windows-x64.zip.sha256 \
+            dist/DickTator.dmg dist/DickTator.dmg.sha256
+      - name: Verify server digests before publishing the prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases?per_page=100" |
+            jq -e --arg tag "$TAG" --arg sha "$SOURCE_SHA" '
+              .[] | select(.tag_name == $tag and .draft and .prerelease and .target_commitish == $sha and (.assets | length) == 4)' > release.json
+          for file in dist/*; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg name "$(basename "$file")" --arg digest "sha256:$hash" \
+              --argjson size "$(stat -c%s "$file")" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest and .size == $size)' release.json
+          done
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e '(.draft | not) and .prerelease and (.assets | length) == 4'
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')" = "$SOURCE_SHA"
