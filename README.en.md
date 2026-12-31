@@ -47,7 +47,7 @@ cd ~/Downloads && shasum -a 256 -c DickTator.dmg.sha256
 
 1. After `DickTator.dmg: OK`, open the image, drag DickTator to Applications, eject the image and launch the app.
 2. This is an ad hoc signed preview without Developer ID or notarization. If macOS cannot verify the developer, verify the source and consult [Apple's instructions](https://support.apple.com/en-us/102445). Stop if macOS reports malicious software.
-3. A normal launch opens the compact dictation window. Click **Открыть студию** (Open Studio) there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
+3. A normal launch opens the [compact dictation window](Design/Interface.png). Click **Открыть студию** (Open Studio) there or in the microphone menu for the full workspace. Launch at login keeps the app in the menu bar.
 4. Grant microphone or system audio access when you first use that source. For the global dictation shortcut and insertion, enable DickTator under Privacy & Security → Accessibility. Files and text translation do not require those permissions.
 
 When both a microphone and app audio are selected, DickTator connects the apps first. While macOS waits for approval, DickTator keeps the microphone off and creates no recording folder. Choose **Отмена** (Cancel) to stop setup. Approving the system prompt later will not start a recording. Press **Записать** (Record) again to start.
@@ -67,6 +67,8 @@ When both a microphone and app audio are selected, DickTator connects the apps f
 ## Review and correct a recording
 
 ![Two audio tracks and a translated transcript in the Windows player](Design/Studio-Windows.png)
+
+[Reviewing a recording in macOS dark mode](Design/Timeline-macOS.png)
 
 Open `session.dicktator` under **Файлы** (Files) or drop it into the window. Copy the entire session folder when moving between computers. Text and search work without audio. Keep all WAV parts beside the project for playback.
 
@@ -93,6 +95,8 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 - **Existing subtitles.** Open UTF-8 SRT or WebVTT, or UTF-16 SRT with a byte order mark (BOM). Files can contain up to 8 MiB and 50,000 cues. Click **Перевести** (Translate) with translation enabled or **Открыть** (Open) with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
 - **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.
+
+When a sentence spans several consecutive subtitle cues, translation can use the rest of the sentence without changing the timestamps. Manual translations, overlapping cues, a change of track or a long pause end the group.
 
 For text and subtitles, the app tries to keep URLs, email addresses and version numbers intact. Put commands or file names in backticks, such as `` `cargo test` ``, to keep them verbatim. Check names, numbers and negations before sharing.
 

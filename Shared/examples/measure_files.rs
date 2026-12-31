@@ -228,8 +228,9 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let base = PathBuf::from(args.next().ok_or("Expected FLEURS root")?);
     let split = args.next().ok_or("Expected dev or test")?;
+    let mut args = args.peekable();
     let limit = args
-        .next()
+        .next_if(|v| v != "--asr-only")
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(usize::MAX);
@@ -239,7 +240,7 @@ fn main() -> Result<()> {
         _ => return Err("Expected --asr-only or no flag".into()),
     };
     if args.next().is_some() || !matches!(split.as_str(), "dev" | "test") || limit == 0 {
-        return Err("Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE [--asr-only]]".into());
+        return Err("Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE] [--asr-only]".into());
     }
     let ru = corpus(&base.join("ru").join(&split))?;
     let en = corpus(&base.join("en").join(&split))?;

@@ -39,8 +39,8 @@ Translations и Licenses. Интернет, установщик и права �
   реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
   дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
   Нажми на имя дорожки для прослушивания только её, ещё раз для возврата
-  к общему миксу. Кнопка «В WAV»
-  сохранит весь выбранный звук в новой папке, стерео 48 кГц.
+  к общему миксу. Кнопка «В WAV» сохранит весь выбранный звук в новой
+  папке, стерео 48 кГц.
   Для перехода между страницами по 200 реплик выбери диапазон над текстом
   или нажми Ctrl+Page Up / Page Down. Поиск, кнопки копирования и экспорт
   охватывают весь текст.
@@ -58,6 +58,8 @@ Translations и Licenses. Интернет, установщик и права �
 • В «Файлах» можно открыть или перевести готовые субтитры SRT и WebVTT
   в UTF-8 и SRT в UTF-16 с BOM. До 8 МиБ и 50 000 реплик. Точность до
   миллисекунды. Оформление и расположение строк в копию не переносятся.
+  При переводе частей одного предложения учитывается продолжение в соседних
+  репликах той же дорожки. Время строк и ручные переводы сохраняются.
 • Во вкладке «Перевод» введи текст и нажми «Перевести». «Авто» выбирает
   направление по кириллице и латинице. Проверь короткие и смешанные тексты.
   Кнопка направления до перевода отключает «Авто» и меняет язык вручную,
@@ -111,6 +113,8 @@ This unsigned preview runs locally without an installer or administrator rights.
   CAF support depends on the codec. Open UTF-8 SRT or WebVTT files, or
   UTF-16 SRT files with a BOM. The limits are 8 MiB and 50,000 cues.
   Copies preserve millisecond timing and discard styles and layout.
+  Translation can use the rest of a sentence across consecutive cues on
+  the same track. Timestamps and manual translations stay intact.
 • Reopen session.dicktator under Files. Keep the WAV parts beside it for
   playback. After an interruption look for the last complete recovery file
   (recovery-….dicktator). The final seconds and phrases may be missing.
