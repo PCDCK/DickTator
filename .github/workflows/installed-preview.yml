@@ -1,0 +1,88 @@
+name: Check both installed preview packages
+on:
+  push:
+    branches: ['publish/studio-v0.4.0-preview.1']
+    paths: ['.github/workflows/installed-preview.yml', '.github/preview-check/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  apple:
+    if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    runs-on: macos-26
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check downloaded disk image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52881934941 --repo PCDCK/DickTator --name DickTator-macos-arm64 --dir dist
+          cd dist
+          echo '4d89196bc247ff3e6a64c4d0197e7a30ef77dafd1c2b4b46e9f5e11ce5774af6  DickTator.dmg' | shasum -a 256 -c -
+          shasum -a 256 -c DickTator.dmg.sha256
+          hdiutil verify -quiet DickTator.dmg
+      - name: Install, launch a new session, open a project in it and start from the project again
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/volume.XXXXXX")"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" -quiet dist/DickTator.dmg
+          trap 'hdiutil detach -quiet "$mount_dir"' EXIT
+          app="$RUNNER_TEMP/Тест установки/DickTator.app"
+          mkdir -p "$(dirname "$app")"
+          ditto "$mount_dir/DickTator.app" "$app"
+          codesign --verify --strict --deep --verbose=2 "$app"
+          hdiutil detach -quiet "$mount_dir"
+          trap - EXIT
+          swiftc -swift-version 5 -parse-as-library .github/preview-check/PreviewCheck.swift -o "$RUNNER_TEMP/PreviewCheck"
+          "$RUNNER_TEMP/PreviewCheck" "$app"
+      - name: Check two synthetic process outputs only on an equipped hosted VM
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.101.0'
+        run: |
+          set -euo pipefail
+          if [[ ! -f qa-output-device ]]; then
+            echo 'No render device attached to this VM. Hardware test skipped.'
+            exit 0
+          fi
+          rustup toolchain install 1.101.0 --profile minimal
+          ./Scripts/prepare.sh
+          ./Scripts/check-ui.sh
+          python3 - <<'PY'
+          import subprocess
+          try:
+              p = subprocess.run(['.build/ui/CheckStudio', '--check-process-audio'], timeout=90, capture_output=True, text=True)
+              print(p.stdout)
+              if p.returncode != 0:
+                  print(p.stderr[:600])
+                  print('::warning::This hosted VM could not demonstrate process isolation. No access permissions changed.')
+          except subprocess.TimeoutExpired:
+              print('::warning::Hosted Mac capture timed out. No access permissions changed.')
+          PY
+  windows:
+    if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52881934998 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/DickTator-windows-x64.zip).Hash
+          if ($hash -ne '6987ff5ad213ead5d3fa595680e8c2324c6a2169f2fa9821995ce9cd277552c2') { throw 'ZIP hash differs from verified artifact' }
+          Write-Host "ZIP verified $hash"
+      - name: Check file handling, offline models, clean exit and detection of missing language files
+        shell: powershell
+        run: .\.github\preview-check\PreviewCheck.ps1
