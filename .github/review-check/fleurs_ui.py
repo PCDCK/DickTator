@@ -270,8 +270,8 @@ def paired_file(root, table, i, pause_ms, order):
     # FLEURS test recordings are mono float32 WAV at 16 kHz.
     clips = []
     fields = []
-    for lang in order:
-        index = (37 * i + (19 if lang == "ru" else 11)) % len(table[lang])
+    for pos,lang in enumerate(order):
+        index = (37 * i + 53 * (pos//2) + (19 if lang == "ru" else 11)) % len(table[lang])
         path = root / lang / f"voice-{lang}-{index:04}.wav"
         raw = path.read_bytes()
         assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
@@ -286,7 +286,7 @@ def paired_file(root, table, i, pause_ms, order):
         assert len(chunks[b"data"]) % 4 == 0
         clips.append(chunks[b"data"])
         fields.append(table[lang][index][3])
-    data = clips[0] + bytes(64 * pause_ms) + clips[1]
+    data = bytes(64 * pause_ms).join(clips)
     fmt = struct.pack("<HHIIHHH", 3, 1, 16000, 64000, 4, 32, 0)
     def chunk(name, buf):
         return name + struct.pack("<I", len(buf)) + buf
@@ -299,7 +299,7 @@ def paired_file(root, table, i, pause_ms, order):
 def dialogs(exe, base, table):
     for pause in (0, 200):
         summary = dict(pairs=0, pause_ms=pause, exact_directions=0, mistakes=0, words=0, empty=0)
-        for i in range(4):
+        for i in range(64):
             order = ("ru","en") if i % 2 == 0 else ("en","ru")
             wav, reference = paired_file(base, table, i, pause, order)
             original, translated, _, labels = process(exe, wav, order[0], True)
@@ -311,9 +311,39 @@ def dialogs(exe, base, table):
             summary["words"] += len(tokens(reference))
         summary["wer"]=round(100*summary["mistakes"]/summary["words"],4)
         print("Alternating turns",json.dumps(summary,sort_keys=True))
-        if summary["empty"] or summary["exact_directions"] < 4:
+        if summary["empty"] or summary["exact_directions"] < 56:
             raise RuntimeError("Missing bilingual turns")
 
+
+
+def longer_turns(exe,base,table):
+    # Twelve distinct source files per dialog, alternating languages on
+    # a single channel without creating a session or resetting at each cut.
+    total=dict(clips=0,turns=0,switches=0,exact=0,word_errors=0,words=0,cues=0,missing=0,unexpected_translation_script=0)
+    for i in range(12):
+        expected=("ru","en")*6 if i%2==0 else ("en","ru")*6
+        pause=(0,100,400)[i//4]
+        wav,source=paired_file(base, table, 400+i, pause,expected)
+        left,right,elapsed,labels=process(exe,wav,expected[0],True)
+        direction=[a.lower() for j,a in enumerate(labels) if not j or a!=labels[j-1]]
+        ok=tuple(direction)==expected
+        total["clips"]+=1
+        total["turns"]+=len(expected)
+        total["switches"]+=len(expected)-1
+        total["exact"]+=int(ok)
+        total["cues"]+=len(labels)
+        total["word_errors"]+=edits(tokens(source),tokens(left))
+        total["words"]+=len(tokens(source))
+        if len(labels)!=len(left.splitlines()) or len(labels)!=len(right.splitlines()) or not left.strip() or not right.strip():
+            total["missing"]+=1
+        for lang,translation in zip(labels,right.splitlines()):
+            if not re.search("[A-Za-z]" if lang=="RU" else "[А-ЯЁа-яё]",translation):
+                total["unexpected_translation_script"]+=1
+        print("Long dialog",i+1,"turns",len(direction),"ordered",ok,"pause",pause,"cues",len(labels),"seconds",round(elapsed,2))
+    total["wer"]=round(total["word_errors"]*100/total["words"],3)
+    print("Long conversation metrics",json.dumps(total,sort_keys=True))
+    if total["missing"] or total["exact"]<10:
+        raise RuntimeError("Multi-turn failure")
 
 
 def evaluate(base):
@@ -325,13 +355,21 @@ def evaluate(base):
     table = {lang: load(base / lang, lang) for lang in ("ru", "en")}
     empty = 0
     automatic = os.environ['SPEECH_MODE'] == 'auto'
+    if os.environ["SPEECH_MODE"]=="conversation":
+        longer_turns(exe,base,table)
+        print("Visible and copied text", json.dumps(stats,sort_keys=True))
+        message(0,0x111,117,0)
+        if stats["display_differences"] or app.wait(timeout=25) != 0:
+            raise RuntimeError("Visible text or exit")
+        return
     if automatic:
         dialogs(exe, base, table)
+        longer_turns(exe,base,table)
     for lang, other in (("ru", "en"), ("en", "ru")):
         result = Score(table[other])
         elapsed = 0
         detected = 0
-        for i, row in enumerate(table[lang][:8]):
+        for i, row in enumerate(table[lang]):
             wav = base / lang / f"voice-{lang}-{i:04}.wav"
             original, translated, delay, labels = process(exe, wav, lang, automatic)
             detected += int(set(labels)=={lang.upper()})
