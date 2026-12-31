@@ -1,4 +1,4 @@
-name: Time local TinyASR dictation on the same Windows machine
+name: Verify lossless TinyASR finalization and measure key-up latency on Windows
 on:
   push:
     branches: ['qa/studio-ui-0.5']
@@ -18,20 +18,20 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 0f84aeef71a60ff9182cc99bb0b15450098cf644
+          ref: ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64
           path: p1
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 106fc87cb6b75d4265cb9d8b920b9e121a937561
+          ref: ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64
           path: p2
           persist-credentials: false
       - name: Prepare identical speech models and public FLEURS test input
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if ((git -C p1 rev-parse HEAD) -ne '0f84aeef71a60ff9182cc99bb0b15450098cf644') {throw 'Previous preview mismatch'}
-          if ((git -C p2 rev-parse HEAD) -ne '106fc87cb6b75d4265cb9d8b920b9e121a937561') {throw 'Current preview mismatch'}
+          if ((git -C p1 rev-parse HEAD) -ne 'ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64') {throw 'Previous preview mismatch'}
+          if ((git -C p2 rev-parse HEAD) -ne 'ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64') {throw 'Current preview mismatch'}
           Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
           rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE) {throw 'Missing Rust'}
@@ -39,33 +39,45 @@ jobs:
           ./p2/Windows/Build.ps1 -PrepareOnly
           python .github/review-check/bench_pcm.py
           if ($LASTEXITCODE) {throw 'Invalid input'}
-      - name: Compare exact decoder revisions with manual, automatic and switched speech
+      - name: Check every event before measuring end-of-speech latency
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $target = "x86_64-pc-windows-msvc"
           $name = "measure_release_latency"
-          foreach ($v in "p1", "p2") {
-              Copy-Item ".github/review-check/$name.rs" "$v/Shared/examples/$name.rs"
-              $flags = @("rustc", "--manifest-path", "$v/Shared/Cargo.toml", "--release", "--locked",
-                         "--example", $name, "--target", $target, "--target-dir", "build-$v")
-              if ($v -eq "p1") { $flags += @("--", "--cfg", "preview1") }
+          python -c "from pathlib import Path; p=Path('.github/review-check/finish.patch');p.write_bytes(p.read_bytes().replace(b'\r\n',b'\n'))"
+          if ($LASTEXITCODE) { throw "Cannot prepare candidate" }
+          git -C p2 apply --check --ignore-space-change ../.github/review-check/finish.patch
+          if ($LASTEXITCODE) { throw "Unexpected baseline" }
+          git -C p2 apply --ignore-space-change ../.github/review-check/finish.patch
+          if ($LASTEXITCODE) { throw "Cannot apply candidate" }
+          python .github/review-check/verify_candidate.py
+          if ($LASTEXITCODE) { throw "Candidate sources changed" }
+          foreach ($v in "old", "new") {
+              $c = if ($v -eq "old") { "p1" } else { "p2" }
+              foreach ($src in $name,"compare_events") {
+                  Copy-Item ".github/review-check/$src.rs" "$c/Shared/examples/$src.rs"
+              }
+              $flags = @("build","--manifest-path","$c/Shared/Cargo.toml","--release","--locked","--example",$name,"--example","compare_events","--target",$target,"--target-dir","build-$v")
               & cargo @flags
               if ($LASTEXITCODE) { throw "Build failed" }
+              & "./build-$v/$target/release/examples/compare_events.exe" pcm p2/.build/Models > "$v.events.txt"
+              if ($LASTEXITCODE) { throw "Session fixture failed" }
           }
-          function Invoke-DecoderMeasurement($version, $mode, $runs, $label) {
-              $exe = "./build-$version/$target/release/examples/$name.exe"
-              & $exe pcm p2/.build/Models $runs $mode ru "$label.raw.tsv" > "$label.summary.tsv"
+          if ((Get-FileHash old.events.txt).Hash -ne (Get-FileHash new.events.txt).Hash) {
+              throw "Recognizer events changed"
+          }
+          function Invoke-DecoderMeasurement($version,$label) {
+              & "./build-$version/$target/release/examples/$name.exe" pcm p2/.build/Models 2 all ru "$label.raw.tsv" > "$label.summary.tsv"
               if ($LASTEXITCODE) { throw "Measurement failed" }
           }
-          Invoke-DecoderMeasurement p1 manual 3 p1a
-          Invoke-DecoderMeasurement p2 manual 3 p2a
-          Invoke-DecoderMeasurement p2 manual 3 p2b
-          Invoke-DecoderMeasurement p1 manual 3 p1b
-          Invoke-DecoderMeasurement p2 auto 3 auto
-          python .github/review-check/verify_latency.py p1a.raw.tsv p2a.raw.tsv p2b.raw.tsv p1b.raw.tsv auto.raw.tsv > groups.tsv
-          if ($LASTEXITCODE) { throw "Unmatched latency measurements" }
-          Get-Content groups.tsv | Select-String "all\s+all|^preview"
+          Invoke-DecoderMeasurement old olda
+          Invoke-DecoderMeasurement new newa
+          Invoke-DecoderMeasurement new newb
+          Invoke-DecoderMeasurement old oldb
+          python .github/review-check/compare_latency.py > groups.tsv
+          if ($LASTEXITCODE) { throw "Unmatched data" }
+          Get-Content groups.tsv | Select-String "all\s+all|^version|differences|digests"
       - name: Save only aggregate timings and anonymized measurements
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

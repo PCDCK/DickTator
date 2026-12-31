@@ -1,0 +1,186 @@
+--- a/Vendor/tinyasr/src/model.rs
++++ b/Vendor/tinyasr/src/model.rs
+@@ -2543,7 +2543,6 @@
+     states: Vec<Vec<LayerState>>,
+     processed: usize, // 50 Hz frames through the encoder
+     dec: Decoding,
+-    finished: bool,
+     /// Encoder output of every chunk so far (frames x 512), kept when `keep_enc` is set (tests).
+     pub keep_enc: bool,
+     pub enc: Vec<f32>,
+@@ -2584,7 +2583,6 @@
+             states,
+             processed: 0,
+             dec: Decoding::new(m, lang),
+-            finished: false,
+             keep_enc: false,
+             enc: Vec::new(),
+             zap_feats: Vec::new(),
+@@ -2599,7 +2597,9 @@
+     pub fn accept(&mut self, x: &[f32]) -> Vec<Token> {
+         self.audio.extend_from_slice(x);
+         let n = self.audio0 + self.audio.len();
+-        let ready = if self.finished { Fbank::num_frames(n) } else { Fbank::num_ready(n) };
++        // DickTator: only live previews use this stream. Session finalizes
++        // from the original audio with the full-context recognizer.
++        let ready = Fbank::num_ready(n);
+         if ready > self.nfeat {
+             let f = self.fb.frames_at(&self.audio, self.audio0, self.nfeat, ready);
+             self.feats.extend_from_slice(&f);
+@@ -2624,15 +2624,6 @@
+             self.audio.drain(..a0 - self.audio0);
+             self.audio0 = a0;
+         }
+-        out
+-    }
+-
+-    /// End of input: pad with silence so the last audio goes through (like sherpa-onnx's tail padding).
+-    pub fn finish(&mut self) -> Vec<Token> {
+-        let pad = vec![0.0; (self.window() * 160).max(16000)];
+-        let mut out = self.accept(&pad);
+-        self.finished = true;
+-        out.extend(self.accept(&[]));
+         out
+     }
+ 
+--- a/Vendor/tinyasr/src/session.rs
++++ b/Vendor/tinyasr/src/session.rs
+@@ -45,6 +45,14 @@
+ /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
+ pub(crate) const TAIL: usize = 12800;
+ 
++// DickTator: finalizing directly after a preview can request the exact
++// same pass. Only tokens and absolute frame indices survive until the next
++// input frame. No audio, model activations or cross-session state are cached.
++struct LastPass {
++    frames: Vec<i64>,
++    tokens: Vec<Token>,
++}
++
+ pub struct Session<'m> {
+     m: &'m Models,
+     opt: Options,
+@@ -53,6 +61,8 @@
+     lang: usize, // its place among the model's languages
+     stream: crate::model::Stream<'m>,
+     stoks: Vec<Token>,
++    last_pass: Option<LastPass>,
++    last_eou: Option<(i64, i64, f32)>,
+     pending: Vec<f32>, // input not making a whole frame yet
+     aud: Vec<f32>,     // kept audio, whole frames
+     vf: Vec<bool>,     // their voiced flags
+@@ -105,6 +115,8 @@
+             lang,
+             stream: m.asr.stream(lang),
+             stoks: Vec::new(),
++            last_pass: None,
++            last_eou: None,
+             pending: Vec::new(),
+             aud: Vec::new(),
+             vf: Vec::new(),
+@@ -147,6 +159,7 @@
+     /// Bias full-context re-decodes toward rare / OOV words automatically extracted from prioritized raw text sources
+     /// `(text, weight)`. Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear.
+     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
++        self.last_pass = None;
+         if sources.is_empty() || sources.iter().all(|(s, w)| s.trim().is_empty() || *w <= 0.0) {
+             self.ctx_graph = None;
+             return;
+@@ -156,6 +169,7 @@
+ 
+     /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
+     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
++        self.last_pass = None;
+         if phrases.is_empty() {
+             self.ctx_graph = None;
+             return;
+@@ -203,9 +217,8 @@
+             self.frame(&rest);
+         }
+         self.finished = true;
+-        if !self.skip_stream {
+-            self.stream.finish();
+-        }
++        // The speculative decoder's padded tail was discarded. The full
++        // pass below still sees the last partial frame and its own padding.
+         self.redecode(true);
+         self.close_last();
+         self.commit(true);
+@@ -364,7 +377,14 @@
+         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
+         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
+-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
++        // The immutable samples at these indices plus the constant tail
++        // uniquely determine x. The beam, language and context must agree.
++        // Always run word alignment and commit bookkeeping, even on a hit.
++        let cached = self.last_pass.take().filter(|p| self.finished && p.frames == map);
++        let tk = match cached {
++            Some(pass) => pass.tokens,
++            None => self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref()),
++        };
+         let secs = match (t0, self.now()) {
+             (Some(a), Some(b)) => b - a,
+             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
+@@ -379,8 +399,11 @@
+         let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
+         self.gap = mult * secs * SR as f64;
+         // output frames are 40 ms = one input frame: back to the original timeline
+-        let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
+-        let all = words(&self.m.asr.pieces, &tk, 0.0);
++        let aligned: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
++        if !final_pass && beam == self.opt.beam {
++            self.last_pass = Some(LastPass { frames: map, tokens: tk });
++        }
++        let all = words(&self.m.asr.pieces, &aligned, 0.0);
+         let prev = core::mem::take(&mut self.open);
+         // the left context's own words are dropped
+         let o0 = self.open0 as f64 / SR as f64 - 0.02;
+@@ -507,9 +530,19 @@
+         }
+         let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
+         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+-        let mut turn = self.audio(from, self.pos).to_vec();
+-        turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
+-        let Some(p) = self.m.eou(&turn, self.lang) else { return };
++        // A pause ending exactly on a head probe needs the same score.
++        // Preserve both EOU events and the original punctuation decision.
++        let cached = self.last_eou.filter(|&(start, end, _)| {
++            self.quiet >= PAD && from == start && self.pos == end
++        });
++        let p = if let Some((_, _, p)) = cached {
++            p
++        } else {
++            let mut turn = self.audio(from, self.pos).to_vec();
++            turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
++            let Some(p) = self.m.eou(&turn, self.lang) else { return };
++            p
++        };
+         self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
+         if let Some(last) = self.open.last_mut() {
+             last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
+@@ -518,6 +551,8 @@
+ 
+     /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
+     fn frame(&mut self, fr: &[f32]) {
++        self.last_pass = None;
++        self.last_eou = None;
+         let mut f = vec![0.0; FR as usize];
+         f[..fr.len()].copy_from_slice(fr);
+         self.aud.extend_from_slice(&f);
+@@ -562,6 +597,7 @@
+             if head && !self.opt.low_cpu && q == 6 {
+                 let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                 if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
++                    self.last_eou = Some((from, self.pos, p));
+                     self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
+                     if p > 0.5 {
+                         self.eou = true;
+@@ -585,6 +621,7 @@
+                             };
+                             self.gap += 3.0 * secs * SR as f64;
+                         }
++                        self.last_eou = Some((from, self.pos, p));
+                         self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
+                         end = p > 0.5;
+                         self.unfinished = !end;
