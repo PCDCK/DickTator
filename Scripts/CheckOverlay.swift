@@ -639,9 +639,30 @@ private final class PendingAudioInput: StudioInput {
     job.expand()
     precondition(job.expanded)
     try render(view, theme + "-studio-search", small.width, small.height)
+    let overlapping = StudioSnapshot.Cue(track: 0, start: 77_000, end: 78_500,
+                                         original: "Да", translated: "Yes")
+    job.seek(77_000)
+    precondition(job.atPlayhead(job.history[1]) && !job.atPlayhead(overlapping))
     job.isolate(-1)
-    job.seek(36_930)
+    precondition(job.atPlayhead(job.history[1]) && job.atPlayhead(overlapping))
+    job.seek(78_500)
+    precondition(job.atPlayhead(job.history[1]) && !job.atPlayhead(overlapping))
+    job.history = [
+      .init(track: 0, start: 2000, end: 7100, original: "Проверим оба микрофона.",
+            translated: "Let's check both microphones."),
+      .init(track: 1, start: 11_200, end: 16_000, original: "I can hear you clearly.",
+            translated: "Я тебя хорошо слышу."),
+      .init(track: 0, start: 20_800, end: 26_100, original: "Сначала запишем вступление.",
+            translated: "Let's record the introduction first."),
+      .init(track: 1, start: 30_000, end: 35_400, original: "I'll send you the script.",
+            translated: "Я пришлю тебе сценарий."),
+    ] + job.snapshot.recent
+    job.snapshot.count = job.history.count
+    job.seek(23_760)
+    precondition(job.history.filter(job.atPlayhead) == [job.history[2]])
     try render(view, theme + "-studio-timeline", ideal.width, ideal.height)
+    job.history = job.snapshot.recent
+    job.snapshot.count = job.history.count
     job.edit(at: 1)
     job.update(\.translated, value: "Начнём после перерыва.")
     try render(view, theme + "-studio-editor", small.width, small.height)

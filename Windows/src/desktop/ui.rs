@@ -666,6 +666,12 @@ impl Ui {
         transcript.phrase_at(position)
     }
 
+    pub fn highlight(&self, previous: &[transcript::Marker], active: &[transcript::Marker]) {
+        if self.rich {
+            transcript::highlight(unsafe { GetDlgItem(self.main, RESULT) }, previous, active);
+        }
+    }
+
     pub fn result(&self, text: &Transcript, tail: bool, interactive: bool) {
         unsafe {
             let edit = GetDlgItem(self.main, RESULT);

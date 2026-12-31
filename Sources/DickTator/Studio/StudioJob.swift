@@ -90,6 +90,12 @@ struct StudioLane: Identifiable, Equatable {
       ((page == .file && (snapshot.restored != nil || snapshot.progress == 100)) ||
        (page == .record && snapshot.folder != nil))
   }
+  // Evaluate the visible rows only. Several speakers can overlap, and a
+  // paused playhead should keep its place while the user reads the text.
+  func atPlayhead(_ cue: StudioSnapshot.Cue) -> Bool {
+    (playing || positionMs > 0) && (solo == -1 || solo == cue.track) &&
+      cue.start <= positionMs && positionMs < cue.end && reviewable
+  }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
   var feedback: String? {

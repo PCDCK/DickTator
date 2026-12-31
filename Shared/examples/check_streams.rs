@@ -144,6 +144,7 @@ fn main() {
     let state = session.snapshot();
     assert!(state.error.is_empty(), "{}", state.error);
     assert!(state.duration_ms.abs_diff(length) < 500);
+    println!("Finalized in {} ms", end.elapsed().as_millis());
     let dir = state.folder.unwrap();
     assert!(recovery_files(&dir).is_empty());
     println!(
@@ -158,8 +159,32 @@ fn main() {
     assert!(cues.windows(2).all(|w| w[0].start <= w[1].start));
     assert!(
         cues.iter()
+            .all(|cue| cue.start < cue.end && cue.end <= state.duration_ms),
+        "a cue lies outside the recording"
+    );
+    assert!(
+        cues.iter()
             .all(|c| !c.original.is_empty() && !c.translated.is_empty())
     );
+    // Restore from PCM16 independently, across segment boundaries. The
+    // recording pass measured Float32, so allow for WAV quantization.
+    let original = session.waveform().unwrap();
+    let scan = Instant::now();
+    let restored = loop {
+        if let Some(rows) = reopened.waveform() {
+            break rows;
+        }
+        assert!(scan.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(restored.len(), SOURCES.len());
+    assert_eq!(original.len(), restored.len());
+    for (a, b) in original.iter().zip(restored.iter()) {
+        assert!(!a.is_empty() && a.len() == b.len());
+        assert!(a.iter().any(|v| *v > 0));
+        assert!(a.iter().zip(b).all(|(&x, &y)| x.abs_diff(y) <= 2));
+    }
+    println!("Waveforms restored in {} ms", scan.elapsed().as_millis());
     for (i, (rate, channels, _)) in SOURCES.into_iter().enumerate() {
         let count = cues.iter().filter(|cue| cue.track == i).count();
         assert!(count > 0);

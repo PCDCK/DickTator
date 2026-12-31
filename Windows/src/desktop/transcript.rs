@@ -2,13 +2,14 @@
 //! and as a fallback on systems without the native Rich Edit control.
 use super::{
     layout::{self, CUE, RESULT},
-    paint::transcript_colors,
+    paint::{timestamp_colors, transcript_colors},
     project::timestamp,
     ui::ACTION,
 };
 use dicktator_core::studio::{Cue, Meter, Mode, Track};
 use std::{fmt::Write, ptr, sync::OnceLock};
 use windows::Win32::UI::Controls::RichEdit::*;
+use windows_core::{IUnknown, Interface};
 use windows_sys::Win32::UI::{
     Controls::EM_GETSEL,
     Shell::{DefSubclassProc, SetWindowSubclass},
@@ -21,7 +22,7 @@ use windows_sys::{
 #[derive(Copy, Clone)]
 enum Part {
     Time,
-    Speaker,
+    Speaker(usize),
     Original,
     Draft,
     Translation,
@@ -29,11 +30,20 @@ enum Part {
     Break,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    offset: u32,
+    width: u32,
+    start: u64,
+    end: u64,
+    track: usize,
+}
+
 #[derive(Default)]
 pub struct Transcript {
     pub plain: String,
     parts: Vec<(Part, usize)>,
-    markers: Vec<(u32, u64)>,
+    markers: Vec<Marker>,
     units: u32,
 }
 
@@ -47,7 +57,7 @@ impl Transcript {
                 out.line(
                     tracks,
                     cue.track,
-                    Some(cue.start),
+                    Some((cue.start, cue.end)),
                     &cue.original,
                     &cue.translated,
                 );
@@ -68,14 +78,24 @@ impl Transcript {
         self.units = 0;
     }
     pub fn timestamp_at(&self, offset: u32) -> Option<u64> {
-        let end = self.markers.partition_point(|&(pos, _)| pos <= offset);
-        let &(pos, time) = self.markers.get(end.checked_sub(1)?)?;
-        (offset - pos <= 8).then_some(time)
+        let end = self.markers.partition_point(|mark| mark.offset <= offset);
+        let mark = self.markers.get(end.checked_sub(1)?)?;
+        (offset - mark.offset <= mark.width).then_some(mark.start)
     }
     pub fn phrase_at(&self, offset: u32) -> usize {
         self.markers
-            .partition_point(|&(pos, _)| pos <= offset)
+            .partition_point(|mark| mark.offset <= offset)
             .saturating_sub(1)
+    }
+
+    // The control contains only the current page. Preserve overlapping
+    // speakers and filter muted tracks even when paused at a timestamp.
+    pub fn active(&self, position: u64, solo: Option<usize>) -> impl Iterator<Item = Marker> + '_ {
+        self.markers.iter().copied().filter(move |marker| {
+            marker.start <= position
+                && position < marker.end
+                && solo.is_none_or(|index| marker.track == index)
+        })
     }
 
     fn push(&mut self, part: Part, text: &str) {
@@ -85,7 +105,7 @@ impl Transcript {
         self.units += if matches!(part, Part::Break) {
             1
         } else {
-            text.encode_utf16().count() as u32
+            text.encode_utf16().filter(|&unit| unit != 13).count() as u32
         };
     }
 
@@ -93,23 +113,31 @@ impl Transcript {
         &mut self,
         tracks: &[Track],
         track: usize,
-        start: Option<u64>,
+        interval: Option<(u64, u64)>,
         speech: &str,
         translation: &str,
     ) {
         if !self.plain.is_empty() {
             self.push(Part::Break, "\n\n");
         }
-        if let Some(ms) = start {
-            self.markers.push((self.units, ms));
+        let time = interval
+            .map(|(start, _)| timestamp(start))
+            .unwrap_or_else(|| "•••".into());
+        if let Some((start, end)) = interval {
+            self.markers.push(Marker {
+                offset: self.units,
+                width: time.len() as u32,
+                start,
+                end,
+                track,
+            });
         }
-        let time = start.map(timestamp).unwrap_or_else(|| "•••".into());
         self.push(Part::Time, &format!("{time}\t"));
         if tracks.len() > 1 {
-            self.push(Part::Speaker, &format!("{}\n", tracks[track].name));
+            self.push(Part::Speaker(track), &format!("{}\n", tracks[track].name));
         }
         self.push(
-            if start.is_some() {
+            if interval.is_some() {
                 Part::Original
             } else {
                 Part::Draft
@@ -121,7 +149,7 @@ impl Transcript {
         }
     }
 
-    fn rtf(&self, colors: [u32; 5], interactive: bool) -> String {
+    fn rtf(&self, colors: [u32; 6], interactive: bool) -> String {
         let mut out = String::from(r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Segoe UI;}}{\colortbl ;");
         for value in &colors[1..] {
             let [r, g, b, _] = value.to_le_bytes();
@@ -135,7 +163,9 @@ impl Transcript {
             out.push_str(match part {
                 Part::Time if interactive => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf3 ",
                 Part::Time => r"\pard\li1185\fi-1185\tx1185\sa145\f0\fs19\b0\cf2 ",
-                Part::Speaker => r"\f0\fs18\b\cf3 ",
+                Part::Speaker(1) => r"\f0\fs18\b\cf4 ",
+                Part::Speaker(2) => r"\f0\fs18\b\cf5 ",
+                Part::Speaker(_) => r"\f0\fs18\b\cf3 ",
                 Part::Original => r"\f0\fs22\b0\cf1 ",
                 Part::Draft => r"\f0\fs22\b0\cf2 ",
                 Part::Translation => r"\f0\fs22\b0\cf4 ",
@@ -178,6 +208,34 @@ impl Transcript {
             )
         };
         stream.dwError == 0 && read > 0
+    }
+}
+
+// Use a separate Text Object Model range for the timestamp. Changing the
+// control's selection would disrupt copying and could scroll a long result.
+// EM_GETOLEINTERFACE returns an owned reference. Release it on this thread.
+pub fn highlight(edit: HWND, previous: &[Marker], active: &[Marker]) {
+    let mut ole: Option<IUnknown> = None;
+    unsafe {
+        SendMessageW(edit, EM_GETOLEINTERFACE, 0, (&raw mut ole) as isize);
+        let Some(document) = ole.and_then(|value| value.cast::<ITextDocument>().ok()) else {
+            return;
+        };
+        for (group, other, current) in [(previous, active, false), (active, previous, true)] {
+            for m in group {
+                if other.contains(m) {
+                    continue;
+                }
+                let start = m.offset as i32;
+                if let Ok(range) = document.Range(start, start + m.width as i32)
+                    && let Ok(font) = range.GetFont()
+                {
+                    let (ink, fill) = timestamp_colors(m.track, current);
+                    let _ = font.SetBackColor(fill as i32);
+                    let _ = font.SetForeColor(ink as i32);
+                }
+            }
+        }
     }
 }
 
@@ -314,8 +372,8 @@ mod tests {
     #[test]
     fn timestamp_indices_match_rich_edit_utf16_and_paragraphs() {
         let mut t = Transcript::default();
-        t.line(&[], 0, Some(555), "🙂 да", "yes");
-        t.line(&[], 0, Some(8900), "ok", "ок");
+        t.line(&[], 0, Some((555, 8900)), "🙂 да", "yes");
+        t.line(&[], 0, Some((8900, 10_000)), "ok", "ок");
         assert_eq!(t.timestamp_at(0), Some(555));
         assert_eq!(t.timestamp_at(9), None);
         let offset = "00:00:00\t🙂 да\nyes\n".encode_utf16().count() as u32;
@@ -323,6 +381,22 @@ mod tests {
         assert_eq!(t.timestamp_at(offset + 7), Some(8900));
         t.clear();
         assert_eq!(t.timestamp_at(offset), None);
+    }
+
+    #[test]
+    fn playhead_matches_overlapping_rows_with_half_open_intervals_and_solo() {
+        let mut t = Transcript::default();
+        t.line(&[], 0, Some((1200, 3200)), "пример\r\n🙂", "example");
+        t.line(&[], 1, Some((2400, 3900)), "test", "тест");
+        let at = |ms, solo| t.active(ms, solo).map(|m| m.track).collect::<Vec<_>>();
+        assert!(at(1199, None).is_empty());
+        assert_eq!(at(1200, None), [0]);
+        assert_eq!(at(2400, None), [0, 1]);
+        assert_eq!(at(2400, Some(1)), [1]);
+        assert_eq!(at(3200, None), [1]);
+        assert!(at(3900, None).is_empty());
+        let second = "00:00:01\tпример\n🙂\nexample\n".encode_utf16().count() as u32;
+        assert_eq!(t.timestamp_at(second), Some(2400));
     }
 
     #[test]

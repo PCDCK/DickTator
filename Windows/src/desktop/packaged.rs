@@ -9,9 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, RECT},
     UI::{
-        Controls::{EM_REPLACESEL, EM_SETSEL},
+        Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::*,
     },
@@ -311,6 +311,22 @@ fn files(app: &std::path::Path) {
     wait("recorded waveform loaded", || unsafe {
         IsWindowVisible(ui.child(FORWARD_FIVE)) != 0
     });
+    // Drag across both timestamps without sound. Formatting a timestamp
+    // must not move a text selection or change the underlying transcript.
+    let transcript = ui.text(RESULT);
+    ui.send(RESULT, EM_SETSEL, 9, 20);
+    let selected = 9 | (20 << 16);
+    assert_eq!(ui.send(RESULT, EM_GETSEL, 0, 0), selected);
+    let mut bounds = RECT::default();
+    assert_ne!(unsafe { GetClientRect(ui.child(SEEK), &mut bounds) }, 0);
+    for part in [1, 3] {
+        let point = ((bounds.bottom / 2) << 16) | (bounds.right * part / 4);
+        ui.send(SEEK, WM_LBUTTONDOWN, 1, point as isize);
+        ui.send(SEEK, WM_LBUTTONUP, 0, point as isize);
+        wait("playhead follows the drag", || {
+            ui.send(SEEK, WM_USER, 0, 0).abs_diff(part as usize * 2500) < 500
+        });
+    }
     ui.click(FORWARD_FIVE);
     wait("seek clamped to end", || {
         ui.text(POSITION) == "00:00:01 / 00:00:01"
@@ -319,6 +335,9 @@ fn files(app: &std::path::Path) {
     wait("seek clamped to start", || {
         ui.text(POSITION) == "00:00:00 / 00:00:01"
     });
+    assert_eq!(ui.send(RESULT, EM_GETSEL, 0, 0), selected);
+    assert_eq!(ui.text(RESULT), transcript);
+    eprintln!("Extracted app: playhead movement preserved the selection and transcript");
     // Hide only our own test window. A headless runner may not have a tray.
     ui.click(TEXT);
     unsafe { ShowWindowAsync(ui.handle, SW_HIDE) };

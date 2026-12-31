@@ -36,7 +36,10 @@ Translations и Licenses. Интернет, установщик и права �
   записи последний полный recovery-….dicktator. Последние секунды и фразы
   могут отсутствовать. Дорожки WAV можно распознать и по отдельности.
 • Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
-  реплики, чтобы прослушать её. Выбери все дорожки или одну. Кнопка «В WAV»
+  реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
+  дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
+  Нажми на имя дорожки для прослушивания только её, ещё раз для возврата
+  к общему миксу. Кнопка «В WAV»
   сохранит весь выбранный звук в новой папке, стерео 48 кГц.
   Для перехода между страницами по 200 реплик выбери диапазон над текстом
   или нажми Ctrl+Page Up / Page Down. Поиск, кнопки копирования и экспорт
@@ -113,8 +116,11 @@ This unsigned preview runs locally without an installer or administrator rights.
   (recovery-….dicktator). The final seconds and phrases may be missing.
   Explorer's Open with command restores the running copy from the tray.
   Finish any work or edits in Files before opening another project.
-• Ctrl+F searches both languages. Click a timecode to listen. Select all
-  tracks or one. В WAV exports the whole mix or track to 48 kHz stereo.
+• Ctrl+F searches both languages. Click a timecode to listen. Active
+  timecodes use their track colors. Drag along the waveform, press the arrow
+  keys or skip five seconds with −5 с and +5 с. Click a track name to listen
+  to it alone or click it again for the full mix. В WAV exports the selected
+  track or mix to 48 kHz stereo.
   Pick a range or use Ctrl+Page Up / Page Down for pages of 200 cues.
   Search, copy buttons and export include every page.
 • Правка (Edit) opens the editor. Ctrl+[ and Ctrl+] move between phrases.

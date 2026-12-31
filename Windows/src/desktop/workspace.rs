@@ -7,6 +7,7 @@ use super::{
     loopback, paint,
     project::{Project, timestamp},
     settings, target,
+    transcript::Marker,
     ui::Ui,
 };
 use dicktator_core::studio::Mode;
@@ -25,10 +26,32 @@ struct Choice {
 struct Rendered {
     text: String,
     interactive: bool,
+    current: Vec<Marker>,
     time: String,
     status: String,
     progress: String,
     caption: Option<(String, String, bool)>,
+}
+
+impl Rendered {
+    fn playhead(&mut self, ui: &Ui, job: &Project) {
+        if !self.interactive {
+            return;
+        }
+        if job.position == 0 && job.player.is_none() {
+            if !self.current.is_empty() {
+                ui.highlight(&self.current, &[]);
+                self.current.clear();
+            }
+            return;
+        }
+        let active = || job.result.active(job.position, job.solo);
+        if !active().eq(self.current.iter().copied()) {
+            let next = active().collect::<Vec<_>>();
+            ui.highlight(&self.current, &next);
+            self.current = next;
+        }
+    }
 }
 
 pub struct Workspace {
@@ -682,6 +705,7 @@ impl Workspace {
                 changed |= job.poll_player();
                 if index == i {
                     ui.position(job.position, job.state.duration_ms);
+                    self.rendered.playhead(ui, job);
                 }
             }
             if job.busy() {
@@ -806,6 +830,7 @@ impl Workspace {
             }
         }
         if job.result.plain != cache.text || job.reviewable() != cache.interactive {
+            cache.current.clear();
             cache.interactive = job.reviewable();
             if !job.result.plain.is_empty() {
                 ui.result(&job.result, job.running, cache.interactive);
@@ -814,6 +839,7 @@ impl Workspace {
             }
             cache.text.clone_from(&job.result.plain);
         }
+        cache.playhead(ui, job);
         let screen = job.screen(self.page);
         layout::apply(ui.main, screen, false);
         let signal = paint::Signal {

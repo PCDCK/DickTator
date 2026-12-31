@@ -41,7 +41,7 @@ pub(crate) fn update_waveform(
     }
 }
 
-fn color(index: usize) -> u32 {
+pub(super) fn color(index: usize) -> u32 {
     let p = colors();
     match index {
         0 => p.accent,

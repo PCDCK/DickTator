@@ -135,8 +135,10 @@ struct StudioResult: View {
         LazyVStack(alignment: .leading, spacing: 15) {
           ForEach(0..<(matches?.count ?? visible.count), id: \.self) { index in
             let cue = visible[matches?[index] ?? index]
+            let current = job.atPlayhead(cue)
             HStack(alignment: .top) {
-              line(track: cue.track, time: cue.start, text: cue.original, translation: cue.translated)
+              line(track: cue.track, time: cue.start, text: cue.original,
+                   translation: cue.translated, current: current)
               if job.expanded {
                 Button { job.editVisible(at: index) } label: {
                   Image(systemName: "pencil").frame(width: 24, height: 22)
@@ -144,6 +146,13 @@ struct StudioResult: View {
                 }.buttonStyle(.plain).disabled(job.saving)
                   .help("Исправить фразу и перевод")
                   .accessibilityLabel("Исправить фразу " + StudioSnapshot.timestamp(cue.start))
+              }
+            }
+            .background {
+              if current {
+                RoundedRectangle(cornerRadius: 8)
+                  .fill(p.track(cue.track).opacity(0.08)).padding(-7)
+                  .allowsHitTesting(false)
               }
             }
           }
@@ -169,13 +178,20 @@ struct StudioResult: View {
     }
   }
 
-  private func line(track: Int, time: Int?, text: String, translation: String) -> some View {
+  private func line(track: Int, time: Int?, text: String, translation: String,
+                    current: Bool = false) -> some View {
     HStack(alignment: .top, spacing: 14) {
       Group {
         if let time, job.reviewable {
           Button(StudioSnapshot.timestamp(time)) {
             job.seek(time, play: true)
-          }.buttonStyle(.plain).foregroundStyle(p.accent)
+          }.buttonStyle(.plain).foregroundStyle(current ? p.onAccent : p.accent)
+            .background {
+              if current {
+                RoundedRectangle(cornerRadius: 4).fill(p.track(track)).padding(-3)
+              }
+            }
+            .accessibilityAddTraits(current ? .isSelected : [])
             .help("Слушать с этого момента")
             .accessibilityLabel("Слушать с " + StudioSnapshot.timestamp(time))
         } else {

@@ -182,7 +182,7 @@ fn colors() -> Colors {
     THEME.get().unwrap_or_else(|| Colors::load(null_mut()))
 }
 
-pub fn transcript_colors() -> [u32; 5] {
+pub fn transcript_colors() -> [u32; 6] {
     let p = colors();
     [
         p.field,
@@ -190,7 +190,26 @@ pub fn transcript_colors() -> [u32; 5] {
         p.dim,
         if p.contrast { p.ink } else { p.accent },
         p.mint,
+        if p.contrast {
+            p.ink
+        } else {
+            timeline::color(2)
+        },
     ]
+}
+
+pub fn timestamp_colors(track: usize, current: bool) -> (u32, u32) {
+    let p = colors();
+    if current {
+        let fill = if p.contrast {
+            p.accent
+        } else {
+            timeline::color(track)
+        };
+        (p.on_accent, fill)
+    } else {
+        (if p.contrast { p.ink } else { p.accent }, p.field)
+    }
 }
 
 pub fn update_signal(hwnd: HWND, signal: Signal) {
