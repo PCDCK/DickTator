@@ -87,7 +87,7 @@ After an interruption, look for `recovery-….dicktator` in the recording folder
 
 ## Media, subtitles and text
 
-- **Audio or video.** Drop one file into the window. If it contains multiple audio streams, select one, check its language and click **Распознать** (Transcribe). Supported formats include WAV, MP3, FLAC and Opus, plus compatible streams in M4A, MP4, MKV, WebM, Ogg, AIFF and CAF. Support depends on the codec. Only the selected audio stream is processed.
+- **Audio or video.** Drop one file into the window. If it contains multiple audio streams, select one, check its language and click **Распознать** (Transcribe). Supported formats include WAV, MP3, FLAC and Opus, plus compatible streams in M4A, MP4, MKV, MKA, WebM, Ogg, AIFF and CAF. Support depends on the codec. DickTator uses RU and EN track tags to suggest a language. You can override it. Reopen the source if the file changes.
 - **Existing subtitles.** Open UTF-8 SRT or WebVTT up to 8 MiB and 50,000 cues. Click **Перевести** (Translate) with translation enabled or **Открыть** (Open) with it off. Copies preserve millisecond timestamps. Styling, placement and line wrapping within a cue are discarded.
 - **Text.** In **Перевод** (Translate), enter text and click **Перевести**. **Авто** (Auto) uses Cyrillic and Latin letters to select a direction. Check short or mixed-language input. Swapping before translation turns off Auto and changes the direction manually. Swapping after translation uses the result as the next input. Copy or save the result.
 - **Live captions.** Choose sources as for recording and show the floating captions. Save any text you want to keep.

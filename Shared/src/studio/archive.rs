@@ -157,6 +157,7 @@ impl Studio {
                 "Открыт текст. Проверь, что все дорожки WAV целы и лежат рядом с проектом.".into();
         }
         let control = Arc::new(Control {
+            media: Default::default(),
             state: Mutex::new(State {
                 view,
                 cues: doc.cues,
@@ -176,7 +177,6 @@ impl Studio {
             mode,
             tracks,
             input: None,
-            audio_track: None,
         })
     }
 }

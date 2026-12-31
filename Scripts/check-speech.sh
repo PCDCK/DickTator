@@ -32,7 +32,7 @@ cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --all
 check=Shared/target/release/examples/check_project
 "$check" "$fixtures"
 "$check" "$fixtures" "$fixtures/ru.wav"
-unset DICKTATOR_TEST_MEDIA DICKTATOR_TEST_PROJECT DICKTATOR_TEST_RECOVERY
+unset DICKTATOR_TEST_MEDIA DICKTATOR_TEST_MP4 DICKTATOR_TEST_PROJECT DICKTATOR_TEST_RECOVERY
 if command -v ffmpeg >/dev/null; then
     for container in mkv mp4; do
         codec=flac
@@ -44,7 +44,16 @@ if command -v ffmpeg >/dev/null; then
         "$check" "$fixtures" "$file" 0 ru
         "$check" "$fixtures" "$file" 1 en
     done
+    # Force several Matroska cluster boundaries. A seek within the first
+    # cluster alone would miss regressions in the container's cue table.
+    ffmpeg -nostdin -v error -stream_loop 4 -i "$fixtures/en.wav" \
+        -t 17 -ar 44100 -c:a flac -cluster_time_limit 3000 "$fixtures/seek.mka"
+    "$check" "$fixtures" "$fixtures/seek.mka" 0 en
+    ffmpeg -nostdin -v error -i "$fixtures/en.wav" -c:a flac -live 1 \
+        -metadata:s:a:0 language=eng "$fixtures/live.mka"
+    "$check" "$fixtures" "$fixtures/live.mka" 0 en
     export DICKTATOR_TEST_MEDIA="$fixtures/dual.mkv"
+    export DICKTATOR_TEST_MP4="$fixtures/dual.mp4"
 else
     echo 'Skipping multitrack MKV and MP4 checks. Install ffmpeg to include them.'
 fi

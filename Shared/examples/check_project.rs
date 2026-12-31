@@ -43,6 +43,46 @@ fn load(path: &Path) -> Vec<f32> {
         .map(|x| i16::from_le_bytes(*x) as f32 / 32768.)
         .collect()
 }
+// Compare the actual signal with a continuous decode. Duration alone cannot
+// detect a seek to the wrong phrase or a cold decoder losing one packet.
+fn compare_seeks(session: &Studio) {
+    let mut reference = Vec::new();
+    let mut continuous = session.playback(0, None).unwrap();
+    let mut data = [0.; 8192];
+    while reference.len() < 17 * 48000 * 2 {
+        let frames = continuous.read(&mut data).unwrap();
+        if frames == 0 {
+            break;
+        }
+        reference.extend_from_slice(&data[..frames * 2]);
+    }
+    let mut checked = 0;
+    for ms in [11, 747, 2321, 5593, 8961, 14483, 15511] {
+        if ms >= session.snapshot().duration_ms {
+            continue;
+        }
+        let mut player = session.playback(ms, None).unwrap();
+        let mut delta = 0.;
+        let mut energy = 0.;
+        let start = ms as usize * 96;
+        let end = reference.len().min(start + 96000);
+        assert!(end > start);
+        for chunk in reference[start..end].chunks(8192) {
+            let frames = player.read(&mut data[..chunk.len()]).unwrap();
+            assert_eq!(frames * 2, chunk.len());
+            for (a, b) in chunk.iter().zip(data.iter()) {
+                delta += f64::from(a - b).powi(2);
+                energy += f64::from(*a).powi(2);
+            }
+        }
+        // Lossy codecs can synthesize slightly different background noise
+        // after a restart. Keep the residual below 0.5% of signal energy.
+        assert!(delta <= 0.005 * energy + 1e-7, "misaligned at {ms} ms");
+        checked += 1;
+    }
+    println!("Matched {checked} seeks to continuous playback");
+}
+
 fn main() {
     let folder = PathBuf::from(env::args_os().nth(1).expect("synthetic fixture directory"));
     let out = folder.canonicalize().unwrap().join("studio-test");
@@ -87,6 +127,7 @@ fn main() {
             "привет"
         };
         assert!(imported.text(false).to_lowercase().contains(needle));
+        compare_seeks(&imported);
         let mut data = [0.; 4096];
         for start in [0, imported.snapshot().duration_ms / 2] {
             let mut player = imported.playback(start, None).unwrap();

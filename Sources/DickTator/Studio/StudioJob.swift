@@ -85,7 +85,8 @@ struct StudioLane: Identifiable, Equatable {
   }
   var reviewable: Bool {
     !running && !isSubtitle && snapshot.done && snapshot.durationMs > 0 && snapshot.restored?.audio != false &&
-      (page == .file || (page == .record && snapshot.folder != nil))
+      ((page == .file && (snapshot.restored != nil || snapshot.progress == 100)) ||
+       (page == .record && snapshot.folder != nil))
   }
   var mayChooseApp: Bool { OutputProcess.supported && !lanes.contains { $0.source == .system } }
   var hasResult: Bool { snapshot.count > 0 }
@@ -269,7 +270,7 @@ struct StudioLane: Identifiable, Equatable {
           let stream = mediaTracks.first(where: { $0.id == id }) else { return }
     clear()
     selectedTrack = id
-    if mediaTracks.count > 1, let hint = stream.language, let value = Language(rawValue: hint) {
+    if let hint = stream.language, let value = Language(rawValue: hint) {
       language = value
     }
   }

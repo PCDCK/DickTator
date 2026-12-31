@@ -30,7 +30,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -337,6 +337,7 @@ struct Control {
     state: Mutex<State>,
     clock: Mutex<Clock>,
     stop: AtomicBool,
+    media: OnceLock<audio::SeekIndex>,
 }
 
 impl Control {
@@ -364,7 +365,6 @@ pub struct Studio {
     mode: Mode,
     tracks: Vec<Track>,
     input: Option<PathBuf>,
-    audio_track: Option<u32>,
 }
 
 fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
@@ -396,6 +396,7 @@ impl Studio {
         };
         let control = Arc::new(Control {
             state: Mutex::new(state),
+            media: OnceLock::new(),
             stop: AtomicBool::new(false),
             clock: Mutex::new(Clock {
                 start: Some(Instant::now()),
@@ -411,7 +412,6 @@ impl Studio {
         let (tx, rx) = mpsc::sync_channel(512);
         let mode = config.mode;
         let input = config.input.clone().filter(|path| !is_subtitle(path));
-        let audio_track = config.audio_track;
         let tracks = config.tracks.clone();
         let worker = control.clone();
         thread::Builder::new()
@@ -487,7 +487,6 @@ impl Studio {
             mode,
             tracks,
             input,
-            audio_track,
         })
     }
 

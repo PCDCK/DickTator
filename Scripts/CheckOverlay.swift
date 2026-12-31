@@ -450,7 +450,13 @@ private final class PendingAudioInput: StudioInput {
     precondition(source == example)
     files.suspend()
     print("WebVTT import, offline translation and timing OK")
-    if let media = ProcessInfo.processInfo.environment["DICKTATOR_TEST_MEDIA"] {
+    files.snapshot.done = true
+    files.snapshot.durationMs = 900
+    files.snapshot.progress = 30
+    precondition(!files.reviewable)
+    files.clear()
+    for key in ["DICKTATOR_TEST_MEDIA", "DICKTATOR_TEST_MP4"] {
+      guard let media = ProcessInfo.processInfo.environment[key] else { continue }
       let url = URL(fileURLWithPath: media)
       files.selectAudio(url)
       files.selectAudio(manifest)
@@ -473,7 +479,7 @@ private final class PendingAudioInput: StudioInput {
       }
       files.suspend()
       precondition(files.mediaTracks.isEmpty && files.selectedTrack == nil)
-      print("Multi-track file OK · two languages, separate transcriptions, no stale file")
+      print("Multi-track file OK · \(url.pathExtension), two languages, separate transcriptions, no stale file")
     }
     let mic = StudioSource.microphone("")
     precondition((try? StudioSource.validate([mic, mic])) == nil)
