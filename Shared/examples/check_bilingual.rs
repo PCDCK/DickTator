@@ -88,7 +88,7 @@ fn check_finish(models: &tinyasr::Models, language: &str, pcm: &[f32]) -> Result
         let prime = [0.; RATE / 5];
         assert!(cached.push(&prime) == fresh.push(&prime));
         let mut checked = false;
-        for block in pcm.chunks_exact(RATE / 25) {
+        for block in pcm.as_chunks::<{ RATE / 25 }>().0 {
             let events = cached.push(block);
             assert!(events == fresh.push(block));
             if events
