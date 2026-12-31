@@ -172,27 +172,30 @@ def snapshot(label):
         data=C.string_at(bits,width*height*4)
     finally:
         select(dc,old);delete(handle);release(dc)
-    # Keep only the source controls, never the transcript area. The client
-    # area has no title bar. Cap at the nominal height also on high-DPI VMs.
-    height=min(322,height)
-    data=data[:4*width*height]
+    # Dedicated hosted client with just the two selected test programmes.
+    # Capture the real dark timer strip and source controls only.
+    assert width==990 and height>=636,(width,height)
+    x0=210
+    y0=64
     stride=4*width
+    width,height=772,272
     rows=bytearray()
-    for i in range(height):
+    for i in range(y0,y0+height):
         rgb=bytearray(width*3)
-        src=data[i*stride:i*stride+stride]
+        src=data[i*stride+4*x0:i*stride+4*(x0+width)]
         for c in range(3):rgb[c::3]=src[2-c::4]
         rows.extend(b'\0');rows.extend(rgb)
     result=b'\x89PNG\r\n\x1a\n'+png(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+png(b'IDAT',zlib.compress(rows,3))+png(b'IEND',b'')
     assert len(result)>3200
     Path('meters',label+'.png').write_bytes(result)
-    print(label,width,height,len(result),len(set(data)))
+    if not label.startswith("frame-"):print(label,width,height,len(result))
 
 
 def check_spoken_turns():
     Path('meters').mkdir(exist_ok=True)
     heard=[[],[]]
     start=time.monotonic()
+    stamps=[]
     first=last=False
     while True:
         names=[read(470+lane).split()[0] for lane in range(2)]
@@ -200,6 +203,10 @@ def check_spoken_turns():
             if lang in ("RU","EN") and (not heard[lane] or lang!=heard[lane][-1]):
                 heard[lane].append(lang)
                 print("Live language",lane+1,lang,"at",round(time.monotonic()-start,2))
+        stamp=time.monotonic()-start
+        frame="frame-%04d"%len(stamps)
+        snapshot(frame)
+        stamps.append({"file":frame+".png","at":stamp})
         if names==["EN","RU"] and not first:
             snapshot("bilingual-before")
             first=True
@@ -209,7 +216,9 @@ def check_spoken_turns():
         if all((temp/f"played-{i}").exists() for i in range(2)):break
         if time.monotonic()-start>40:raise TimeoutError("both players")
         assert app.poll() is None and all(p.poll() is None for p in players)
-        time.sleep(.105)
+        time.sleep(max(.008,.105-(time.monotonic()-start-stamp)))
+    Path("meters/stamps.json").write_text(json.dumps(stamps),encoding="utf8")
+    print("Recorded mixer controls",len(stamps),round(stamps[-1]['at'],2))
     print("Live language sequences",heard,"first and second language pairs",first,last)
     assert all(heard[i] and heard[i][0]==expected[0] and heard[i][-1]==expected[-1]
                for i,expected in enumerate([["EN","RU"],["RU","EN"]])),heard
