@@ -216,6 +216,7 @@ def caption(h,index):
     assert send(item,13,len(buf),C.addressof(buf),2,2500,C.byref(result))
     return buf.value
 
+sampled_pairs={}
 def caption_checks(h,stamp,seen):
     def columns():return [tuple(caption(h,i+j) for j in range(3)) for i in [600,603]]
     cols=columns()
@@ -244,6 +245,11 @@ def caption_checks(h,stamp,seen):
     if codes==[('en','ru'),('ru','en')]:key='first'
     elif codes==[('ru','en'),('en','ru')]:key='second'
     else:return
+    # Keep the progression of real drafts and settled pairs. The longest
+    # draft is often a partial sentence and does not represent the final text.
+    if sampled_pairs.get(key)!=cols:
+        if snapshot("sample-%s-%05d"%(key,round(stamp*1000)),h,lambda:cols==columns()):
+            sampled_pairs[key]=cols
     spaces=sum(len(b)+len(c) for a,b,c in cols)
     if spaces>seen.get(key,0) and snapshot("paired-"+key,h,lambda:cols==columns()):
         seen[key]=spaces
@@ -285,6 +291,11 @@ def check_spoken_turns():
                for i,expected in enumerate([["EN","RU"],["RU","EN"]])),heard
     assert first and last
     assert seen, "No simultaneous original and translation pairs in captions"
+    for _ in range(11):
+        time.sleep(.08)
+        caption_checks(panel,time.monotonic()-start,seen)
+    assert set(sampled_pairs)=={"first","second"}, "Both translation directions must appear on both sides"
+    print("Bilingual caption pairs observed in both directions")
 
 from bilingual import prepare, verify
 refs = prepare(temp)
@@ -390,7 +401,7 @@ try:
     time.sleep(1.25)
     (temp/"speak").touch()
     check_spoken_turns()
-    time.sleep(1.5)
+    time.sleep(.6)
     stopping_at=time.monotonic()
     click(416)
     wait(lambda:ready(416) and ready(421) and read(416)=="Записать","recording stopped")
