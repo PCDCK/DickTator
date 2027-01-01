@@ -210,11 +210,13 @@ mod tests {
         let edits = vec![
             Correction {
                 index: 0,
+                language: None,
                 original: "Сегодня хорошая погода.".into(),
                 translated: " ".into(),
             },
             Correction {
                 index: 2,
+                language: None,
                 original: "Привет".into(),
                 translated: "Hi there!".into(),
             },
@@ -251,6 +253,7 @@ mod tests {
             .enumerate()
             .map(|(index, cue)| Correction {
                 index,
+                language: None,
                 original: cue.original.clone(),
                 translated: "OK".into(),
             })

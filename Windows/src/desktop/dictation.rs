@@ -4,7 +4,7 @@ use super::{
     App, CANCEL, DICTATION_STOP, INTERRUPTED, Phase,
     audio::DictationMic,
     concealed, down,
-    engine::{Event, Recording},
+    engine::{Event, MIN_HOLD, Recording, StartError},
     paint,
     settings::{KEYS, Settings},
     target::{Outcome, Target},
@@ -13,17 +13,12 @@ use crate::{
     interface::tr,
     recognition::{SPEECH_LANGUAGES, speech_index},
 };
-use std::{
-    sync::mpsc::TryRecvError,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::HWND,
     System::SystemInformation::GetTickCount64,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow},
 };
-
-const MIN_HOLD: Duration = Duration::from_millis(180);
 
 // WM_HOTKEY records a wrapping millisecond count when posted. Include
 // queueing in the deadline. A press that sat in the queue during a
@@ -267,14 +262,24 @@ impl App {
         };
         let key = KEYS[self.prefs.key].1;
         let language = self.prefs.language;
-        let Some(recording) = self
+        let recording = match self
             .engine
             .start(SPEECH_LANGUAGES[language], mic, move || down(key))
-        else {
-            self.phase = Phase::Failed;
-            self.reset();
-            self.ui.show();
-            return;
+        {
+            Ok(recording) => recording,
+            Err(StartError::Model) => {
+                self.model_failed();
+                return;
+            }
+            Err(StartError::Audio(error)) => {
+                self.notice(
+                    tr("Не удалось начать запись", "Could not start recording"),
+                    error,
+                    None,
+                    None,
+                );
+                return;
+            }
         };
         INTERRUPTED.set(false);
         DICTATION_STOP.replace(Some(recording.cancelled.clone()));
@@ -328,10 +333,13 @@ impl App {
         }
     }
 
-    pub(super) fn recording_events(&mut self) {
+    pub(super) fn recording_events(&mut self, ticket: Option<usize>) {
         let Phase::Active(gesture) = &mut self.phase else {
             return;
         };
+        if !gesture.recording.drain(ticket) {
+            return;
+        }
         if INTERRUPTED.get()
             || down(VK_ESCAPE)
             || down(VK_MENU)
@@ -342,24 +350,26 @@ impl App {
             self.reset();
             return;
         }
+        if !gesture.released {
+            gesture.recording.observe_key(down(KEYS[self.prefs.key].1));
+        }
         if gesture.target.as_ref().is_some_and(|t| !t.current()) {
             gesture.target = None;
         }
-        loop {
-            let event = match gesture.recording.events.try_recv() {
-                Ok(event) => event,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    Event::Error(tr("Распознавание прервано", "Transcription interrupted"))
-                }
-            };
+        while let Some(event) = gesture.recording.poll() {
             match event {
                 Event::Listening if !gesture.released => self
                     .ui
                     .heading(tr("Слушаю", "Listening"), paint::Indicator::Listening),
                 Event::Level(level) if !gesture.released => self.ui.level(level),
-                Event::Language(code) => self.ui.speech_badge(code),
-                Event::Draft(text) if !text.is_empty() => self.ui.draft(&text),
+                Event::Preview(language, text) => {
+                    if let Some(code) = language {
+                        self.ui.speech_badge(code);
+                    }
+                    if let Some(text) = text {
+                        self.ui.draft(&text);
+                    }
+                }
                 Event::Error(error) => {
                     self.notice(
                         tr("Не удалось записать речь", "Unable to record speech"),

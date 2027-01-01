@@ -542,30 +542,56 @@ struct StudioReview: View {
 
 struct StudioCaptions: View {
   @ObservedObject var job: StudioJob
-  private var paused: Bool { job.snapshot.paused }
 
-  private var lines: (source: String, translation: String, waiting: Bool) {
-    if paused { return (tr("Пауза", "Paused"), "", false) }
-    if job.mutedInputs { return (tr("Все дорожки заглушены", "All tracks muted"), "", false) }
-    var source = "", target = ""
-    for meter in job.snapshot.meters where !meter.draft.isEmpty {
-      if !source.isEmpty { source += "  ·  " }
-      source += meter.draft
-      if !meter.translated.isEmpty {
-        if !target.isEmpty { target += "  ·  " }
-        target += meter.translated
+  struct Column: Identifiable, Equatable {
+    let id: Int
+    let title: String?
+    let source: String
+    let translated: String
+  }
+
+  var presentation: (columns: [Column], waiting: Bool) {
+    func status(_ text: String, waiting: Bool = false) -> ([Column], Bool) {
+      ([Column(id: -1, title: nil, source: text, translated: "")], waiting)
+    }
+    let state = job.snapshot
+    if state.paused { return status(tr("Пауза", "Paused")) }
+    if job.mutedInputs { return status(tr("Все дорожки заглушены", "All tracks muted")) }
+
+    // Empty input slots have no track. Muted ones still own their track number.
+    let inputs = job.lanes.lazy.filter { $0.source != nil }
+    var columns = [Column]()
+    for (index, lane) in zip(job.tracks.indices, inputs) where !lane.muted {
+      let source, translated: String
+      let meter = state.meters.indices.contains(index) ? state.meters[index] : nil
+      if let meter, !meter.draft.isEmpty {
+        source = meter.draft
+        // A new draft invalidates even this track's previous translation.
+        translated = meter.translated
+      } else if let cue = state.recent.last(where: { $0.track == index }),
+                state.durationMs - cue.end < 6500 || state.durationMs < (meter?.captionUntilMs ?? 0) {
+        source = cue.original
+        translated = cue.translated
+      } else { continue }
+      // The picker uses a process ID to disambiguate applications.
+      // The compact overlay already distinguishes tracks by number.
+      let name: String
+      if case .application(let app) = lane.source {
+        name = app.name
+      } else {
+        name = job.tracks[index].name
       }
+      let title = job.tracks.count > 1 ? "\(index + 1) · \(name)" : nil
+      columns.append(Column(id: index, title: title, source: source, translated: translated))
     }
-    if !source.isEmpty { return (source, target, false) }
-    if let cue = job.snapshot.recent.last, job.snapshot.durationMs - cue.end < 6500 {
-      return (cue.original, cue.translated, false)
-    }
-    return (job.snapshot.loading ? tr("Подготовка…", "Preparing…") : tr("Ожидаю речь…", "Waiting for speech…"), "", true)
+    if !columns.isEmpty { return (columns, false) }
+    return status(state.loading ? tr("Подготовка…", "Preparing…") : tr("Ожидаю речь…", "Waiting for speech…"),
+                  waiting: true)
   }
 
   var body: some View {
-    let (source, translated, waiting) = lines
-    StudioCaptionPanel(job: job, paused: paused, waiting: waiting, source: source, translated: translated)
+    let (columns, waiting) = presentation
+    StudioCaptionPanel(job: job, paused: job.snapshot.paused, waiting: waiting, columns: columns)
   }
 }
 
@@ -574,8 +600,7 @@ private struct StudioCaptionPanel: View {
   let job: StudioJob
   let paused: Bool
   let waiting: Bool
-  let source: String
-  let translated: String
+  let columns: [StudioCaptions.Column]
 
   var body: some View {
     let action = paused ? tr("Продолжить", "Resume") : tr("Пауза", "Pause")
@@ -604,7 +629,17 @@ private struct StudioCaptionPanel: View {
         }
         .accessibilityLabel(stop).help(stop)
       }
-      StudioCaptionText(source: source, translated: translated).equatable()
+      HStack(spacing: 16) {
+        ForEach(columns) { column in
+          StudioCaptionText(column: column).equatable()
+            .overlay(alignment: .trailing) {
+              if column.id != columns.last?.id {
+                Rectangle().fill(.white.opacity(0.2)).frame(width: 1)
+                  .padding(.vertical, 6).offset(x: 8).accessibilityHidden(true)
+              }
+            }
+        }
+      }
       Button { job.floating = false } label: {
         Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
           .frame(width: 32, height: 32)
@@ -625,30 +660,49 @@ private struct StudioCaptionPanel: View {
 /// and cuts the middle of the sentence. Keep the most recent *words* as one
 /// continuous suffix. Meter changes do not trigger another text measurement.
 private struct StudioCaptionText: View, Equatable {
-  let source: String
-  let translated: String
-  private static let original = NSFont.systemFont(ofSize: 19, weight: .medium)
-  private static let target = NSFont.systemFont(ofSize: 21, weight: .semibold)
-  private static let originalHeight = ceil(NSLayoutManager().defaultLineHeight(for: original))
-  private static let targetHeight = ceil(NSLayoutManager().defaultLineHeight(for: target))
+  let column: StudioCaptions.Column
+
+  @MainActor private struct Style {
+    let font: NSFont
+    let height: CGFloat
+
+    init(_ size: CGFloat, _ weight: NSFont.Weight) {
+      font = NSFont.systemFont(ofSize: size, weight: weight)
+      height = ceil(NSLayoutManager().defaultLineHeight(for: font))
+    }
+
+    func text(_ value: String, width: CGFloat, lines: Int) -> some View {
+      Text(DraftLayout.suffix(value, width: width, font: font, maxHeight: height * CGFloat(lines)))
+        .font(Font(font)).lineLimit(lines).accessibilityLabel(value)
+    }
+  }
+
+  private static let original = Style(19, .medium)
+  private static let target = Style(21, .semibold)
+  private static let namedOriginal = Style(16, .medium)
+  private static let namedTarget = Style(18, .semibold)
 
   var body: some View {
     GeometryReader { frame in
       let w = max(1, frame.size.width - 6)
-      let lines = translated.isEmpty ? 4 : 2
-      VStack(spacing: 6) {
-        Text(DraftLayout.suffix(source, width: w, font: Self.original,
-                                maxHeight: Self.originalHeight * CGFloat(lines)))
-          .font(Font(Self.original)).lineLimit(lines).accessibilityLabel(source)
-        if !translated.isEmpty {
-          Text(DraftLayout.suffix(translated, width: w, font: Self.target,
-                                  maxHeight: Self.targetHeight * 2))
-            .font(Font(Self.target)).lineLimit(2).foregroundStyle(PulsePalette.sea)
-            .accessibilityLabel(translated)
+      let named = column.title != nil
+      let original = named ? Self.namedOriginal : Self.original
+      let target = named ? Self.namedTarget : Self.target
+      VStack(spacing: 3) {
+        if let title = column.title {
+          Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
+            .lineLimit(1).truncationMode(.tail).accessibilityLabel(title)
         }
+        VStack(spacing: named ? 4 : 6) {
+          original.text(column.source, width: w, lines: column.translated.isEmpty ? 4 : 2)
+          if !column.translated.isEmpty {
+            target.text(column.translated, width: w, lines: 2).foregroundStyle(PulsePalette.sea)
+          }
+        }
+        .lineSpacing(1).multilineTextAlignment(.center).truncationMode(.head)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-      .lineSpacing(1).multilineTextAlignment(.center).truncationMode(.head)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .accessibilityElement(children: .combine)
     }
   }
 }

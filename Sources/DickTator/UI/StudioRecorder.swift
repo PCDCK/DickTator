@@ -468,10 +468,10 @@ private struct StudioSourceRow: View {
         .background(p.ink.opacity(0.055), in: Capsule())
       }
       .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-      .accessibilityLabel(tr("Уровень записи · ", "Recording level · ") + title)
+      .accessibilityLabel(tr("Уровень входа · ", "Input gain · ") + title)
       .accessibilityValue("\(lane.percent)%")
-      .help(tr("Уровень для записи и распознавания. Громкость устройства не изменится.",
-               "Adjust the recording and transcription level without changing device volume."))
+      .help(tr("Уровень входа в Studio. Выше 100% возможны искажения. Громкость устройства не изменится.",
+               "Input gain in Studio. Levels above 100% can distort audio. Device volume stays unchanged."))
       Button {
         job.mix(index: index, percent: lane.percent, muted: !lane.muted)
       } label: {

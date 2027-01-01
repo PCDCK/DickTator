@@ -36,10 +36,11 @@ impl Dictation<'_> {
 }
 
 /// Automatic dictation uses the same decoder as an explicit language. Only
-/// completed language runs are joined here. Partial words stay replaceable.
+/// completed segments are joined here. Partial words stay replaceable.
 pub struct AutoDecoder<'a> {
     // Keep manual sessions small when both modes share one opaque handle.
     detector: Box<StreamingDetector<'a>>,
+    level: crate::level::Level<'a>,
     text: Segments<'a>,
 }
 
@@ -56,6 +57,7 @@ impl<'a> AutoDecoder<'a> {
     ) -> Result<Self> {
         Ok(Self {
             detector: Box::new(StreamingDetector::new(models, lid, fallback)?),
+            level: crate::level::Level::new(models),
             text: Segments {
                 models,
                 prime,
@@ -78,11 +80,13 @@ impl<'a> AutoDecoder<'a> {
 
     pub fn try_push(&mut self, pcm: &[f32]) -> Result<Option<String>> {
         let mut preview = None;
-        self.detector.push(pcm, |chunk| {
-            if let Some(draft) = self.text.push(chunk)? {
-                preview = Some(draft);
-            }
-            Ok(())
+        self.level.push_with_replies(pcm, |block, reply| {
+            self.detector.push_with_reply(block, reply, |chunk| {
+                if let Some(draft) = self.text.push(chunk)? {
+                    preview = Some(draft);
+                }
+                Ok(())
+            })
         })?;
         Ok(preview)
     }
@@ -93,6 +97,11 @@ impl<'a> AutoDecoder<'a> {
 
     /// The final, short utterance may decide the language only at stop.
     pub fn try_finish(mut self) -> Result<(String, Option<&'static str>)> {
+        let (tail, reply) = self.level.finish_with_reply();
+        if !tail.is_empty() {
+            self.detector
+                .push_with_reply(&tail, reply, |chunk| self.text.push(chunk).map(drop))?;
+        }
         self.detector
             .finish(|chunk| self.text.push(chunk).map(drop))?;
         self.text.commit();
@@ -131,7 +140,7 @@ impl Segments<'_> {
         let changed = self
             .decoder
             .as_ref()
-            .is_some_and(|d| d.session.lang() != chunk.language);
+            .is_some_and(|d| chunk.restart || d.session.lang() != chunk.language);
         if changed {
             self.commit();
             self.hint = None;
@@ -143,21 +152,33 @@ impl Segments<'_> {
                     .map_err(|_| MODEL)?,
             ),
         };
-        let draft = decoder.push(chunk.pcm);
-        if let Some(text) = &draft
-            && let Some(language) = latest_language(text)
-        {
-            self.hint = Some(language);
+        let draft = decoder.push_ready(chunk.pcm);
+        if let Some(text) = &draft {
+            if text.is_empty() {
+                self.hint = None;
+            } else if let Some(language) = latest_language(text) {
+                self.hint = Some(language);
+            }
         }
-        if self.committed.is_empty() || (draft.is_none() && !changed) {
-            return Ok(draft);
-        }
-        let mut text = suffix(&self.committed, 300).to_owned();
-        if let Some(draft) = draft {
-            join(&mut text, &draft);
-        }
-        Ok(Some(suffix(&text, 300).to_owned()))
+        Ok(preview(&self.committed, draft, changed))
     }
+}
+
+// On a switch the old decoder may have withdrawn its only draft at finish.
+// Publish the committed text even if the new decoder has nothing to show yet.
+// With no switch, None means the visible draft should stay as it is.
+fn preview(committed: &str, draft: Option<String>, changed: bool) -> Option<String> {
+    if committed.is_empty() {
+        return draft.or_else(|| changed.then(String::new));
+    }
+    if draft.is_none() && !changed {
+        return None;
+    }
+    let mut text = suffix(committed, 300).to_owned();
+    if let Some(draft) = draft {
+        join(&mut text, &draft);
+    }
+    Some(suffix(&text, 300).to_owned())
 }
 
 fn join(prefix: &mut String, text: &str) {
@@ -169,6 +190,22 @@ fn join(prefix: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_switch_retires_the_previous_draft_even_when_both_results_are_empty() {
+        assert_eq!(preview("", None, false), None);
+        assert_eq!(preview("", None, true).as_deref(), Some(""));
+        assert_eq!(preview("Да.", None, false), None);
+        assert_eq!(preview("Да.", None, true).as_deref(), Some("Да."));
+        assert_eq!(
+            preview("Да.", Some(String::new()), false).as_deref(),
+            Some("Да.")
+        );
+        assert_eq!(
+            preview("Да.", Some("Yes.".into()), true).as_deref(),
+            Some("Да. Yes.")
+        );
+    }
 
     #[test]
     fn badge_uses_only_the_latest_phrase() {

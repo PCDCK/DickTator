@@ -74,9 +74,14 @@ struct StudioSnapshot: Decodable, Equatable {
     let recovery: Bool
     let tracks: [StudioTrack]
   }
+  enum TrackIssue: String, Decodable {
+    case muted, silent, unrecognized
+  }
   struct Meter: Decodable, Equatable {
+    var issue: TrackIssue?
     var level = 0
     var active = false
+    var captionUntilMs: Int?
     var draft = ""
     var translated = ""
     var language: String?
@@ -101,6 +106,29 @@ struct StudioSnapshot: Decodable, Equatable {
   var restored: Restored?
   var error = ""
 
+  func completionNotice(for tracks: [StudioTrack], streams: Bool) -> String? {
+    if count == 0 {
+      if streams && !meters.isEmpty && meters.allSatisfy({ $0.issue == .muted }) {
+        return tr("Все дорожки заглушены.", "All tracks were muted.")
+      }
+      if streams && !meters.contains(where: \.active) {
+        return tr("Нет звука. Проверь источник и разрешения.", "No audio. Check the source and permissions.")
+      }
+      return tr("Речь не распознана. Проверь язык и уровень звука.",
+                "No speech recognized. Check the language and input level.")
+    }
+    guard streams else { return nil }
+    let labels: [(TrackIssue, String)] = [
+      (.unrecognized, tr("Речь не распознана", "No speech recognized")),
+      (.silent, tr("Без звука", "No audio"))
+    ]
+    let parts = labels.compactMap { issue, label -> String? in
+      let names = zip(tracks, meters).filter { $0.1.issue == issue }.map { $0.0.name }
+      return names.isEmpty ? nil : label + " · " + names.joined(separator: ", ")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: "  /  ")
+  }
+
   static func timestamp(_ ms: Int) -> String {
     String(format: "%02d:%02d:%02d", ms / 3_600_000, ms / 60000 % 60, ms / 1000 % 60)
   }
@@ -110,12 +138,23 @@ struct StudioCorrection: Codable, Equatable, Sendable {
   let index: Int
   var original: String
   var translated: String
+  // A missing override retains the detector's original decision. Fixed tracks
+  // and corrections saved by earlier versions never send a language.
+  var language: String? = nil
+
+  func changed(from cue: StudioSnapshot.Cue) -> Bool {
+    original != cue.original || translated != cue.translated ||
+      (language != nil && language != cue.language)
+  }
 }
 
 // A handle owns the Rust worker. Strong references in the capture queues keep
 // it alive until their last buffer. No callbacks from Rust into Swift.
 final class StudioSession: @unchecked Sendable {
   private let handle: OpaquePointer
+  // Only live capture has an input gate. File jobs and direct PCM imports
+  // keep their existing session lifetime.
+  let inputLink: StudioCapture.InputLink?
 
   fileprivate static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
     guard let pointer else { return "" }
@@ -133,7 +172,8 @@ final class StudioSession: @unchecked Sendable {
     })
   }
 
-  init(_ config: StudioConfig, resources: URL) throws {
+  init(_ config: StudioConfig, resources: URL, capture: StudioCapture? = nil) throws {
+    inputLink = capture.map { StudioCapture.InputLink(owner: $0) }
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     let json = String(decoding: try encoder.encode(config), as: UTF8.self)
@@ -161,8 +201,12 @@ final class StudioSession: @unchecked Sendable {
   }
 
   func feed(_ index: Int, rate: UInt32, channels: Int, pcm: UnsafePointer<Float>, count: Int,
-            age: UInt64 = 0) -> Bool {
-    studio_feed(handle, index, rate, channels, pcm, count, age)
+            age: UInt64 = 0, estimated: Bool = false) -> Bool {
+    studio_feed(handle, index, rate, channels, pcm, count, age, estimated)
+  }
+
+  func confirmIdle(_ index: Int, age: UInt64) {
+    studio_confirm_idle(handle, index, age)
   }
 
   func snapshot() throws -> StudioSnapshot {
@@ -242,6 +286,7 @@ final class StudioSession: @unchecked Sendable {
     }
     return StudioPlayer(reader)
   }
+  func freezeInputClock() { studio_freeze_input_clock(handle) }
   func stop() { studio_stop(handle, nil) }
   func fail(_ reason: String) { studio_stop(handle, reason) }
 }

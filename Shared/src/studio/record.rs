@@ -9,6 +9,13 @@ use std::{
     time::Duration,
 };
 
+pub(super) enum Input {
+    Audio(Packet),
+    // A producer confirmed that its queue contains no earlier audio.
+    // Keep this marker in the same channel as PCM to preserve ordering.
+    Idle { track: usize, through: Duration },
+}
+
 pub(super) struct Packet {
     pub track: usize,
     pub rate: u32,
@@ -20,6 +27,44 @@ pub(super) struct Packet {
 pub(super) struct Block {
     pub track: usize,
     pub pcm: Vec<f32>,
+}
+
+// The writer must keep consuming device packets even when recognition
+// falls behind. Once input is sealed, backpressure is safe and prevents
+// losing the last syllable just because the speech queue is full.
+enum SpeechQueue<'a> {
+    Capture(&'a SyncSender<Block>),
+    Drain(&'a SyncSender<Block>),
+    Behind,
+}
+
+impl SpeechQueue<'_> {
+    fn send(&mut self, block: Block) {
+        let failed = match self {
+            Self::Capture(tx) => tx.try_send(block).is_err(),
+            Self::Drain(tx) => tx.send(block).is_err(),
+            Self::Behind => return,
+        };
+        if failed {
+            *self = Self::Behind;
+        }
+    }
+
+    fn seal(&mut self) {
+        if let Self::Capture(tx) = *self {
+            *self = Self::Drain(tx);
+        }
+    }
+
+    fn check(&self, recording: bool) -> Result<()> {
+        match self {
+            Self::Behind if recording => {
+                Err("Дорожки записаны. Обработай их в «Файлах» для полной расшифровки.")
+            }
+            Self::Behind => Err("Распознавание не успевает за звуком"),
+            _ => Ok(()),
+        }
+    }
 }
 
 struct Source {
@@ -47,13 +92,7 @@ impl Source {
     fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.frames as f64 / self.filter.rate as f64)
     }
-    fn write(
-        &mut self,
-        samples: &[f32],
-        end: bool,
-        speech: &SyncSender<Block>,
-        behind: &mut bool,
-    ) -> Result<()> {
+    fn write(&mut self, samples: &[f32], end: bool, speech: &mut SpeechQueue<'_>) -> Result<()> {
         if let Some(wav) = &mut self.wav {
             wav.write(samples)?;
             self.envelope.push(samples);
@@ -62,50 +101,32 @@ impl Source {
             }
         }
         self.frames += (samples.len() / self.filter.channels) as u64;
-        if !*behind {
+        if !matches!(speech, SpeechQueue::Behind) {
             self.pending.extend(self.filter.convert(samples, end));
             if (end || self.pending.len() >= 800) && !self.pending.is_empty() {
                 let block = Block {
                     track: self.index,
                     pcm: std::mem::take(&mut self.pending),
                 };
-                // Keep the source files even if speech inference can't keep up.
-                if speech.try_send(block).is_err() {
-                    *behind = true;
-                }
+                speech.send(block);
             }
         }
         Ok(())
     }
 
-    fn pad(
-        &mut self,
-        until: Duration,
-        speech: &SyncSender<Block>,
-        behind: &mut bool,
-    ) -> Result<()> {
+    fn pad(&mut self, until: Duration, speech: &mut SpeechQueue<'_>) -> Result<()> {
         let target = (until.as_secs_f64() * self.filter.rate as f64).round() as u64;
         let mut gap = target.saturating_sub(self.frames);
         let silence = [0.; 8192];
         while gap > 0 {
             let n = gap.min(4096);
-            self.write(
-                &silence[..n as usize * self.filter.channels],
-                false,
-                speech,
-                behind,
-            )?;
+            self.write(&silence[..n as usize * self.filter.channels], false, speech)?;
             gap -= n;
         }
         Ok(())
     }
 
-    fn accept(
-        &mut self,
-        mut packet: Packet,
-        speech: &SyncSender<Block>,
-        behind: &mut bool,
-    ) -> Result<()> {
+    fn accept(&mut self, mut packet: Packet, speech: &mut SpeechQueue<'_>) -> Result<()> {
         if packet.rate != self.filter.rate || packet.channels != self.filter.channels {
             return Err("Формат источника изменился. Запусти запись заново.");
         }
@@ -120,7 +141,7 @@ impl Source {
         // Align the first packet and real gaps. Ignore ordinary scheduler jitter.
         let gap = if packet.timed { 8 } else { 120 };
         if self.frames == 0 || start > self.duration() + Duration::from_millis(gap) {
-            self.pad(start, speech, behind)?;
+            self.pad(start, speech)?;
         } else if packet.timed && start.abs_diff(self.duration()) > Duration::from_millis(3) {
             // Independent input and render clocks can differ by tens of ppm.
             // Slew by at most one frame per packet at a low-energy transition.
@@ -131,7 +152,7 @@ impl Source {
                 start > self.duration(),
             );
         }
-        self.write(&packet.samples, false, speech, behind)
+        self.write(&packet.samples, false, speech)
     }
 }
 
@@ -173,35 +194,56 @@ pub(super) fn collect(
     control: &Control,
     count: usize,
     folder: Option<&Path>,
-    rx: Receiver<Packet>,
+    rx: Receiver<Input>,
     speech: SyncSender<Block>,
     checkpoints: Option<SyncSender<u64>>,
 ) -> Result<()> {
     let mut sources: Vec<Option<Source>> = (0..count).map(|_| None).collect();
-    let mut behind = false;
+    let mut speech = SpeechQueue::Capture(&speech);
     let mut checked = Duration::ZERO;
     let mut next_checkpoint = 5_000;
     loop {
-        let packet = match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(packet) => Some(packet),
-            Err(RecvTimeoutError::Timeout) if !control.stopped() => None,
+        // A quiet loopback and a stalled capture queue look identical from
+        // the writer. Only advance a lane from its own packets, a confirmed
+        // idle boundary, or the final drain after every producer has stopped.
+        let now = match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Input::Audio(packet)) => {
+                let index = packet.track;
+                let peak = packet
+                    .samples
+                    .iter()
+                    .fold(0f32, |p, v| p.max(audio::sample(*v).abs()));
+                {
+                    let mut state = control.lock();
+                    let meter = &mut state.view.meters[index];
+                    meter.level = (100. * peak.sqrt()).round() as u8;
+                    meter.active |= peak > 1e-5;
+                }
+                let source = match &mut sources[index] {
+                    Some(s) => s,
+                    slot => slot.insert(Source::new(index, packet.rate, packet.channels, folder)?),
+                };
+                let end = packet.end;
+                source.accept(packet, &mut speech)?;
+                end
+            }
+            Ok(Input::Idle { track, through }) => {
+                if let Some(source) = &mut sources[track]
+                    && source.duration() < through
+                {
+                    control.lock().view.meters[track].level = 0;
+                    source.pad(through, &mut speech)?;
+                }
+                through
+            }
+            Err(RecvTimeoutError::Timeout) if !control.stopped() => continue,
             Err(_) => break,
         };
-        // Idle loopback devices can go minutes between packets. Advance their
-        // clocks with silence so speech can finalize and no burst of buffered
-        // silence overwhelms inference at stop. Leave room for scheduling jitter.
-        let now = packet
-            .as_ref()
-            .map_or_else(|| control.time().duration(), |p| p.end);
+        if folder.is_none() {
+            speech.check(false)?;
+        }
         if now >= checked + Duration::from_millis(100) {
             checked = now;
-            let target = now.saturating_sub(Duration::from_millis(200));
-            for source in sources.iter_mut().flatten() {
-                if source.duration() < target {
-                    control.lock().view.meters[source.index].level = 0;
-                    source.pad(target, &speech, &mut behind)?;
-                }
-            }
             // Never let a slow checkpoint or an unavailable disk delay
             // recording. Publish only audio covered by every WAV header.
             if let Some(tx) = &checkpoints
@@ -221,27 +263,8 @@ pub(super) fn collect(
                 }
             }
         }
-        let Some(packet) = packet else { continue };
-        let index = packet.track;
-        let peak = packet
-            .samples
-            .iter()
-            .fold(0f32, |p, v| p.max(audio::sample(*v).abs()));
-        {
-            let mut state = control.lock();
-            let meter = &mut state.view.meters[index];
-            meter.level = (100. * peak.sqrt()).round() as u8;
-            meter.active |= peak > 1e-5;
-        }
-        let source = match &mut sources[index] {
-            Some(s) => s,
-            slot => slot.insert(Source::new(index, packet.rate, packet.channels, folder)?),
-        };
-        source.accept(packet, &speech, &mut behind)?;
-        if behind && folder.is_none() {
-            return Err("Распознавание не успевает за звуком");
-        }
     }
+    speech.seal();
     let mut duration = control.time().duration();
     for src in sources.iter().flatten() {
         duration = duration.max(src.duration());
@@ -255,27 +278,73 @@ pub(super) fn collect(
             None if folder.is_some() => Source::new(i, 48000, 2, folder)?,
             None => continue,
         };
-        src.pad(duration, &speech, &mut behind)?;
-        src.write(&[], true, &speech, &mut behind)?;
+        src.pad(duration, &mut speech)?;
+        src.write(&[], true, &mut speech)?;
         if folder.is_some() {
             rows.push(src.envelope.finish(duration.as_millis() as u64));
         }
     }
     let _ = control.waveform.set(std::sync::Arc::new(rows));
-    if behind {
-        return Err("Дорожки записаны. Обработай их в «Файлах» для полной расшифровки.");
-    }
-    Ok(())
+    speech.check(folder.is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_capture_keeps_writing_after_an_overflow_and_never_claims_live_audio_was_saved() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let mut queue = SpeechQueue::Capture(&tx);
+        let dir = super::super::export::create_folder(&std::env::temp_dir()).unwrap();
+        let mut source = Source::new(0, 16000, 1, Some(&dir)).unwrap();
+        source.write(&[0.25; 1200], false, &mut queue).unwrap();
+        assert!(matches!(queue, SpeechQueue::Behind));
+        assert_eq!(
+            rx.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Empty)
+        );
+        source.write(&[-0.25; 1600], false, &mut queue).unwrap();
+        queue.seal();
+        source.write(&[], true, &mut queue).unwrap();
+        assert_eq!(
+            queue.check(false),
+            Err("Распознавание не успевает за звуком")
+        );
+        assert!(queue.check(true).unwrap_err().contains("Дорожки записаны"));
+        let mut file = hound::WavReader::open(dir.join("track-01.wav")).unwrap();
+        let samples = file
+            .samples::<i16>()
+            .map(|v| v.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 2800);
+        assert_eq!((&samples[0], &samples[2799]), (&8192, &-8192));
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drain_respects_queue_capacity_and_forwards_a_partial_last_frame_once() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let writer = std::thread::spawn(move || {
+            let mut source = Source::new(0, 16000, 1, None).unwrap();
+            let mut queue = SpeechQueue::Capture(&tx);
+            source.write(&[0.25; 800], false, &mut queue).unwrap();
+            source.write(&[-0.25; 17], false, &mut queue).unwrap();
+            queue.seal();
+            source.write(&[], true, &mut queue).unwrap();
+            queue.check(false).unwrap();
+        });
+        let blocks = rx.into_iter().map(|block| block.pcm).collect::<Vec<_>>();
+        writer.join().unwrap();
+        assert_eq!(blocks.concat(), [vec![0.25; 800], vec![-0.25; 17]].concat());
+    }
+
     #[test]
     fn tracks_preserve_leading_silence_and_are_aligned() {
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let mut src = Source::new(1, 48000, 2, None).unwrap();
-        let mut behind = false;
+        let mut speech = SpeechQueue::Capture(&tx);
         src.accept(
             Packet {
                 track: 1,
@@ -285,13 +354,12 @@ mod tests {
                 end: Duration::from_millis(350),
                 timed: false,
             },
-            &tx,
-            &mut behind,
+            &mut speech,
         )
         .unwrap();
-        src.pad(Duration::from_secs(1), &tx, &mut behind).unwrap();
-        src.write(&[], true, &tx, &mut behind).unwrap();
-        assert!(!behind);
+        src.pad(Duration::from_secs(1), &mut speech).unwrap();
+        src.write(&[], true, &mut speech).unwrap();
+        speech.check(false).unwrap();
         let data: Vec<f32> = rx.try_iter().flat_map(|chunk| chunk.pcm).collect();
         assert_eq!(data.len(), 16000);
         assert!(data[..3950].iter().all(|v| *v == 0.));
@@ -300,21 +368,29 @@ mod tests {
     }
 
     #[test]
-    fn speech_uses_inverted_stereo_without_rewriting_recorded_audio() {
+    fn speech_recovers_inverted_and_one_sided_stereo_without_rewriting_recorded_audio() {
         use crate::studio::export::create_folder;
         let dir = create_folder(&std::env::temp_dir()).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let mut source = Source::new(0, 16000, 2, Some(&dir)).unwrap();
-        let mut behind = false;
+        let mut speech = SpeechQueue::Capture(&tx);
         let input = (0..1607)
             .map(|n| if n % 2 == 0 { 0.5 } else { -0.25 })
             .collect::<Vec<_>>();
-        let stereo = input.iter().flat_map(|&v| [v, -v]).collect::<Vec<_>>();
+        let stereo = input
+            .iter()
+            .enumerate()
+            .flat_map(|(n, &v)| match (n / 160) % 3 {
+                0 => [v, -v],
+                1 => [v, 0.],
+                _ => [0., v],
+            })
+            .collect::<Vec<_>>();
         for packet in stereo.chunks(234) {
-            source.write(packet, false, &tx, &mut behind).unwrap();
+            source.write(packet, false, &mut speech).unwrap();
         }
-        source.write(&[], true, &tx, &mut behind).unwrap();
-        assert!(!behind);
+        source.write(&[], true, &mut speech).unwrap();
+        speech.check(false).unwrap();
         let pcm = rx
             .try_iter()
             .flat_map(|block| block.pcm)
@@ -339,12 +415,116 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn delayed_inputs(inputs: Vec<Input>, expected: [&[f32]; 2]) {
+        use super::super::{Clock, Meter};
+        let frames = expected[0].len();
+        assert_eq!(expected[1].len(), frames);
+        let control = Control {
+            restore_waveform: std::sync::Once::new(),
+            state: Default::default(),
+            waveform: Default::default(),
+            media: Default::default(),
+            stop: Default::default(),
+            clock: std::sync::Mutex::new(Clock {
+                start: None,
+                end: None,
+                before: Duration::from_secs_f64(frames as f64 / 16000.),
+                history: Default::default(),
+                gains: Vec::new(),
+            }),
+        };
+        control.lock().view.meters = vec![Meter::default(); 2];
+        let (tx, rx) = std::sync::mpsc::sync_channel(inputs.len());
+        for message in inputs {
+            tx.send(message).unwrap();
+        }
+        drop(tx);
+        let (speech, out) = std::sync::mpsc::sync_channel(64);
+        let dir = super::super::export::create_folder(&std::env::temp_dir()).unwrap();
+        collect(&control, 2, Some(&dir), rx, speech, None).unwrap();
+        let mut pcm = [Vec::new(), Vec::new()];
+        for block in out {
+            pcm[block.track].extend(block.pcm);
+        }
+        let wav: Vec<Vec<_>> = (1..=2)
+            .map(|i| {
+                hound::WavReader::open(dir.join(format!("track-{i:02}.wav")))
+                    .unwrap()
+                    .samples::<i16>()
+                    .map(|v| v.unwrap() as f32 / 32768.)
+                    .collect()
+            })
+            .collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(control.lock().view.duration_ms, (frames / 16) as u64);
+        for (i, reference) in expected.into_iter().enumerate() {
+            assert_eq!(wav[i].len(), frames);
+            assert_eq!(pcm[i].len(), frames);
+            assert_eq!(wav[i], reference);
+            assert_eq!(pcm[i], reference);
+        }
+    }
+
+    fn tone(track: usize, end_ms: u64, length_ms: usize, level: f32) -> Input {
+        Input::Audio(Packet {
+            track,
+            rate: 16000,
+            channels: 1,
+            samples: vec![level; length_ms * 16],
+            end: Duration::from_millis(end_ms),
+            timed: true,
+        })
+    }
+
+    #[test]
+    fn confirmed_idle_advances_only_its_lane_once_and_never_consumes_the_next_packet() {
+        let idle = |ms| Input::Idle {
+            track: 0,
+            through: Duration::from_millis(ms),
+        };
+        let audio = vec![
+            tone(0, 600, 0, 0.), // format notification can arrive late
+            tone(1, 0, 0, 0.),
+            tone(0, 100, 100, 0.125),
+            idle(600),
+            idle(600),
+            idle(550),
+            tone(1, 700, 700, -0.25),
+            tone(0, 700, 100, 0.5),
+        ];
+        let first = [vec![0.125; 1600], vec![0.; 8000], vec![0.5; 1600]].concat();
+        delayed_inputs(audio, [&first, &vec![-0.25; 11200]]);
+    }
+
+    #[test]
+    fn a_slow_input_keeps_its_initial_packets_when_the_other_input_is_ahead() {
+        let mut audio = vec![tone(0, 0, 0, 0.), tone(1, 0, 0, 0.)];
+        for (i, sample) in [(1, 0.25), (0, -0.5)] {
+            for n in 1..=6 {
+                audio.push(tone(i, n * 100, 100, sample));
+            }
+        }
+        delayed_inputs(audio, [&vec![-0.5; 9600], &vec![0.25; 9600]]);
+    }
+
+    #[test]
+    fn one_long_callback_and_a_real_gap_keep_the_same_timeline() {
+        let audio = vec![
+            tone(0, 0, 0, 0.),
+            tone(1, 0, 0, 0.),
+            tone(0, 600, 600, -0.25),
+            tone(1, 100, 100, 0.25),
+            tone(1, 600, 200, 0.5),
+        ];
+        let second = [vec![0.25; 1600], vec![0.; 4800], vec![0.5; 3200]].concat();
+        delayed_inputs(audio, [&vec![-0.25; 9600], &second]);
+    }
+
     #[test]
     fn device_times_preserve_small_gaps_and_limit_clock_drift() {
-        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
         // Simulate the file writer without speech so no inference or device
         // speed affects the two clocks. One packet per 100 ms.
-        let mut behind = true;
+        let mut speech = SpeechQueue::Behind;
         for skew in [-12_i64, 12] {
             let mut lane = Source::new(0, 16000, 1, None).unwrap();
             for n in 1..=3600 {
@@ -358,8 +538,7 @@ mod tests {
                         end,
                         timed: true,
                     },
-                    &tx,
-                    &mut behind,
+                    &mut speech,
                 )
                 .unwrap();
                 assert!(end.abs_diff(lane.duration()) < Duration::from_millis(4));
@@ -374,8 +553,7 @@ mod tests {
                     end,
                     timed: true,
                 },
-                &tx,
-                &mut behind,
+                &mut speech,
             )
             .unwrap();
             assert_eq!(lane.duration(), end);

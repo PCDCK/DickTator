@@ -232,6 +232,7 @@ mod tests {
         }
         let edit = Correction {
             index: 0,
+            language: None,
             original: "Привет!".into(),
             translated: "Hello!".into(),
         };

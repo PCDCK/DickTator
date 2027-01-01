@@ -26,15 +26,24 @@ impl StereoSpeech {
     }
 
     // Work in 10 ms windows on the input clock, independent of packet size.
-    // Use the difference only when the sum is down by more than 20 dB.
+    // A hard-panned voice or a mono mic exposed as stereo can have an
+    // entirely empty channel. Do not halve that voice. For genuine stereo
+    // prefer the sum unless opposite polarities attenuate it by over 20 dB.
     fn flush(&mut self, out: &mut Vec<f32>) {
-        let (mut mid, mut side) = (0., 0.);
-        for [m, s] in &self.pending {
-            mid += m * m;
-            side += s * s;
+        if let Some(silent) = (0..2).find(|&i| self.pending.iter().all(|frame| frame[i] == 0.)) {
+            out.extend(self.pending.iter().map(|frame| frame[1 - silent]));
+        } else {
+            let (mut mid, mut side) = (0., 0.);
+            for frame in &mut self.pending {
+                let [l, r] = *frame;
+                let (m, s) = ((l + r) * 0.5, (l - r) * 0.5);
+                mid += m * m;
+                side += s * s;
+                *frame = [m, s];
+            }
+            let channel = usize::from(100. * mid < side);
+            out.extend(self.pending.iter().map(|frame| frame[channel]));
         }
-        let channel = usize::from(100. * mid < side);
-        out.extend(self.pending.iter().map(|frame| frame[channel]));
         self.pending.clear();
     }
 
@@ -52,8 +61,7 @@ impl StereoSpeech {
     ) {
         out.reserve(self.pending.len() + pairs.len());
         for [l, r] in pairs {
-            let (l, r) = (sample(l), sample(r));
-            self.pending.push([(l + r) * 0.5, (l - r) * 0.5]);
+            self.pending.push([sample(l), sample(r)]);
             if self.pending.len() == self.window {
                 self.flush(out);
             }
@@ -69,16 +77,16 @@ mod tests {
     use super::super::Resampler;
 
     #[test]
-    fn inverted_stereo_recovers_speech_across_packets_and_flushes_tail() {
+    fn inverted_and_one_sided_stereo_match_mono_across_packets_and_flush_the_tail() {
         for rate in [8000, 16000, 44100, 48000, 192000] {
             let mono = (0..rate + 39)
                 .map(|i| (i as f32 * 4000. / rate as f32).sin() * 0.5)
                 .collect::<Vec<_>>();
             let expected = Resampler::new(rate, 1).unwrap().convert(&mono, true);
-            for polarity in [1., -1.] {
+            for (left, right) in [(1., 1.), (1., -1.), (0., 1.), (1., 0.)] {
                 let stereo = mono
                     .iter()
-                    .flat_map(|&v| [v, polarity * v])
+                    .flat_map(|&v| [left * v, right * v])
                     .collect::<Vec<_>>();
                 let mut speech = Resampler::new(rate, 2).unwrap();
                 let mut got = Vec::new();
@@ -87,18 +95,19 @@ mod tests {
                 }
                 got.extend(speech.convert(&[], true));
                 assert_eq!(got.len(), expected.len());
-                assert!(got == expected, "rate {rate}, polarity {polarity}");
+                assert!(got == expected, "rate {rate}, channels {left} {right}");
             }
         }
     }
 
     #[test]
-    fn one_sided_audio_and_ordinary_stereo_keep_the_original_mix() {
+    fn only_an_entirely_silent_channel_is_excluded_from_the_mix() {
         let mut r = Resampler::new(16000, 2).unwrap();
         for (l, rgt, expected) in [
             (0.4, 0.2, 0.3),
-            (0., 0.5, 0.25),
-            (-0.25, 0., -0.125),
+            (0., 0.5, 0.5),
+            (-0.25, 0., -0.25),
+            (0.0001, 0.5, 0.25005),
             (0.4, -0.2, 0.1),
             (0., 0., 0.),
             (0.5, -0.475, 0.4875),
@@ -108,6 +117,10 @@ mod tests {
             assert_eq!(out.len(), 160);
             assert!(out.iter().all(|v| (v - expected).abs() < 1e-6));
         }
+        // A packet boundary is not a mixing boundary. Both channels
+        // contributed, even if the active side changed halfway through.
+        assert!(r.convert(&[0., 0.25].repeat(80), false).is_empty());
+        assert_eq!(r.convert(&[0.25, 0.].repeat(80), false), [0.125; 160]);
         assert!(r.convert(&[], true).is_empty());
     }
 

@@ -155,7 +155,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
     menu.addItem(.separator())
     choices(
-      menu, tr("Язык речи", "Speech Language"), "globe", settings.language.name,
+      menu, tr("Язык диктовки", "Dictation Language"), "globe", settings.language.name,
       Language.allCases.map { ($0.rawValue, $0.name) }, settings.language.rawValue,
       #selector(language))
     choices(

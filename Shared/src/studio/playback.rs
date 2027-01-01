@@ -31,14 +31,18 @@ struct Source {
 }
 
 impl Source {
-    fn at(start: u64, open: impl FnOnce(u64) -> Result<AudioFile>) -> Result<Self> {
+    fn at(
+        start: u64,
+        open: impl FnOnce(u64) -> Result<(AudioFile, Option<NextPart>)>,
+    ) -> Result<Self> {
         // Rebuild the sinc filter's history from an integral second where
         // the source and output clocks line up, even for 44.1 kHz material.
         // Trim *output* frames to retain the same phase as continuous play.
         let base = start.saturating_sub(5) / 1000 * 1000;
+        let (file, next) = open(base)?;
         Ok(Self {
-            file: open(base)?,
-            next: None,
+            file,
+            next,
             filters: Vec::new(),
             pending: VecDeque::new(),
             trim: (start - base) as usize * (Playback::RATE as usize / 1000),
@@ -47,27 +51,45 @@ impl Source {
     }
 
     fn imported(path: &Path, start: u64, index: &SeekIndex) -> Result<Self> {
-        Self::at(start, |base| index.open(path, base))
+        Self::at(start, |base| Ok((index.open(path, base)?, None)))
     }
 
     fn recorded(folder: &Path, track: usize, start: u64, last: usize) -> Result<Self> {
-        let part = (start / HOUR) as usize + 1;
-        let path = folder.join(wave_name(track, part));
-        if part > last || !super::archive::regular_file(&path) {
-            return Err(ERROR);
-        }
-        let mut source = Self::at(start % HOUR, |base| AudioFile::open(&path, base, None))?;
-        source.next = Some(NextPart {
-            folder: folder.into(),
-            track,
-            number: part + 1,
-            last,
-        });
-        Ok(source)
+        // Select the part by the filter's starting position. Seeking to
+        // the very start of a new WAV may need the end of the previous one.
+        Self::at(start, |base| {
+            let part = (base / HOUR) as usize + 1;
+            let path = folder.join(wave_name(track, part));
+            if part > last || !super::archive::regular_file(&path) {
+                return Err(ERROR);
+            }
+            let file = AudioFile::open(&path, base % HOUR, None)?;
+            let next = NextPart {
+                folder: folder.into(),
+                track,
+                number: part + 1,
+                last,
+            };
+            Ok((file, Some(next)))
+        })
     }
 
     fn decode(&mut self) -> Result<()> {
         let format = self.file.read()?;
+        // WAV parts share a sample clock and format. Keep the overlapping
+        // filter samples until the real end, including when exporting a mix.
+        if format.is_none()
+            && let Some(next) = &mut self.next
+            && next.number <= next.last
+        {
+            let path = next.folder.join(wave_name(next.track, next.number));
+            if !super::archive::regular_file(&path) {
+                return Err(ERROR);
+            }
+            self.file = AudioFile::open(&path, 0, None)?;
+            next.number += 1;
+            return Ok(());
+        }
         if let Some((rate, channels)) = format {
             if let Some(f) = self.filters.first() {
                 if f.channels != channels || f.rate != rate {
@@ -104,21 +126,7 @@ impl Source {
                     .flat_map(|(&a, &b)| [a, b]),
             );
         }
-        if end {
-            if let Some(next) = &mut self.next
-                && next.number <= next.last
-            {
-                let path = next.folder.join(wave_name(next.track, next.number));
-                if !super::archive::regular_file(&path) {
-                    return Err(ERROR);
-                }
-                self.file = AudioFile::open(&path, 0, None)?;
-                self.filters.clear();
-                next.number += 1;
-                return Ok(());
-            }
-            self.ended = true;
-        }
+        self.ended = end;
         Ok(())
     }
 
@@ -236,20 +244,51 @@ mod tests {
     use crate::studio::export::{Wave, create_folder};
     use std::fs;
 
+    fn render(mut source: Source) -> Vec<f32> {
+        let mut data = [0.; 2048];
+        let mut output = Vec::new();
+        loop {
+            let n = source.mix(&mut data).unwrap();
+            if n == 0 {
+                return output;
+            }
+            output.extend_from_slice(&data[..n]);
+            data.fill(0.);
+        }
+    }
+
+    #[test]
+    #[ignore = "writes and removes 55 MiB of synthetic audio"]
+    fn wav_rollover_and_seeks_sound_like_one_uninterrupted_signal() {
+        let folder = create_folder(&std::env::temp_dir()).unwrap();
+        let signal: Vec<_> = (0..8000)
+            .map(|n| 0.5 * (std::f32::consts::TAU * (n * 337 % 8000) as f32 / 8000.).cos())
+            .collect();
+        let mut parts = Wave::new(&folder, 0, 8000, 1).unwrap();
+        for _ in 0..3601 {
+            parts.write(&signal).unwrap();
+        }
+        parts.finish().unwrap();
+        let mut single = Wave::new(&folder, 1, 8000, 1).unwrap();
+        single.write(&signal.repeat(2)).unwrap();
+        single.finish().unwrap();
+
+        let reference = render(Source::recorded(&folder, 1, 0, 1).unwrap());
+        assert_eq!(reference.len(), 2 * 48_000 * 2);
+        // Start in the first part, exactly on the split, and within the
+        // first few milliseconds while the filter still needs prior PCM.
+        for ms in [HOUR - 417, HOUR, HOUR + 1, HOUR + 5] {
+            let output = render(Source::recorded(&folder, 0, ms, 2).unwrap());
+            let offset = (ms - (HOUR - 1000)) as usize * 96;
+            let expected = &reference[offset..];
+            assert_eq!(output.len(), expected.len());
+            assert!(output == expected, "discontinuity at {ms} ms");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn seeking_a_44100_hz_import_and_a_recording_preserves_the_exact_output_phase() {
-        fn render(mut source: Source) -> Vec<f32> {
-            let mut data = [0.; 2048];
-            let mut output = Vec::new();
-            loop {
-                let n = source.mix(&mut data).unwrap();
-                if n == 0 {
-                    return output;
-                }
-                output.extend_from_slice(&data[..n]);
-                data.fill(0.);
-            }
-        }
         let folder = create_folder(&std::env::temp_dir()).unwrap();
         let path = folder.join(wave_name(0, 1));
         let mut wav = Wave::new(&folder, 0, 44100, 1).unwrap();

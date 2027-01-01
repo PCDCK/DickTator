@@ -210,7 +210,7 @@ private final class PendingAudioInput: StudioInput {
       precondition(choices.count == 3 && choices.allSatisfy { $0.isEnabled == !phase.busy })
       let speech = InterfaceLanguage.current == .russian
         ? ["Авто", "Русский", "Английский"] : ["Auto", "Russian", "English"]
-      precondition(choices[0].title.hasPrefix(tr("Язык речи", "Speech Language")))
+      precondition(choices[0].title.hasPrefix(tr("Язык диктовки", "Dictation Language")))
       precondition(choices[0].submenu?.items.map(\.title) == speech)
       for (choice, value) in zip(
         choices, [settings.language.rawValue, settings.shortcut.rawValue, settings.device])
@@ -432,11 +432,22 @@ private final class PendingAudioInput: StudioInput {
     precondition(job.preparingAudio && job.preparationHint != nil && !job.capturing)
     job.stop()
     precondition(!job.running && !job.stopping && job.preparationHint == nil)
-    // The first dialog returns after a second attempt has already started.
-    job.start()
-    precondition(second.pending.wait(timeout: .now() + 5) == .success)
+    // A canceled hardware call can still be waiting for macOS. Repeated
+    // clicks must neither enter that driver nor queue work for later.
+    for _ in 0..<20 {
+      job.start()
+      precondition(!job.running && job.feedback == StudioCaptureIssue.busy.message)
+    }
+    precondition(devices.count == 1)
     first.answer.signal()
     precondition(first.closed.wait(timeout: .now() + 5) == .success)
+    // Keep the old completion on the main queue until a new request owns the job.
+    let limit = DispatchTime.now() + 3
+    while (try? StudioCapture.checkAvailable([.system])) == nil && DispatchTime.now() < limit {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    job.start()
+    precondition(second.pending.wait(timeout: .now() + 5) == .success)
     wait(0.05)
     precondition(job.preparingAudio && !job.capturing && job.error.isEmpty)
     job.suspend()
@@ -446,7 +457,80 @@ private final class PendingAudioInput: StudioInput {
     wait(0.05)
     precondition(!job.running && job.error.isEmpty && !job.capturing)
     precondition(!FileManager.default.fileExists(atPath: job.output.path))
-    print("Pending audio consent · cancel, retry, late response and suspend left no recording")
+    print("Pending audio consent · 20 busy retries, late response and suspend left no recording")
+  }
+
+  // Exercise the native shortcut with an offscreen window. No key event is
+  // posted to the system and these simulated jobs never open a device.
+  static func checkTransportShortcut(_ defaults: UserDefaults) {
+    for page in [StudioPage.record, .live, .file, .text] {
+      let job = StudioJob(page, preferences: defaults)
+      job.canStart = { fatalError("Restarted a running job") }
+      job.running = true
+      let host = NSHostingController(rootView: StudioDesk(job: job))
+      let window = StudioWindow(contentViewController: host)
+      window.isReleasedWhenClosed = false
+      window.setContentSize(StudioView.ideal)
+      defer { window.close() }
+      wait()
+      func press(repeated: Bool) {
+        let key = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: .command,
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+          isARepeat: repeated, keyCode: 36)!
+        precondition(window.performKeyEquivalent(with: key), "Missing ⌘Return for \(page)")
+        wait()
+      }
+      press(repeated: true)
+      precondition(!job.stopping, "Auto-repeat stopped \(page)")
+      press(repeated: false)
+      precondition(job.stopping, "Unable to stop \(page)")
+    }
+    print("Studio shortcuts OK · ⌘Return stops all four jobs on a fresh press only")
+  }
+
+  static func checkEditedLanguage(_ preferences: UserDefaults, _ resources: URL) throws {
+    let manifest = resources.appendingPathComponent("Bilingual.dicktator")
+    let project = """
+    {"version":2,"audio":false,"duration_ms":2000,"tracks":[{"name":"Player","language":"auto"}],
+     "cues":[{"track":0,"start":0,"end":850,"language":"ru","original":"The weather is nice today.","translated":""},
+             {"track":0,"start":905,"end":1900,"language":"ru","original":"Привет","translated":"Hi there!"}]}
+    """
+    try project.write(to: manifest, atomically: true, encoding: .utf8)
+    let job = StudioJob(.file, preferences: preferences, resources: resources)
+    job.selectAudio(manifest)
+    job.start()
+    let deadline = Date().addingTimeInterval(30)
+    while job.running && Date() < deadline { wait(0.01) }
+    precondition(job.history.count == 2 && job.error.isEmpty, job.error)
+    job.edit(at: 0)
+    job.correctLanguage(.english, at: 0)
+    job.suspend()
+    precondition(job.hasSuspendedEdits && job.history.isEmpty && job.draft == nil)
+    job.resume()
+    precondition(job.draft?.language == "en" && job.history[0].language == "ru")
+    job.translateGaps()
+    while job.translationProgress != nil && Date() < deadline { wait(0.02) }
+    precondition(job.error.isEmpty && job.draft?.translated.lowercased().contains("погод") == true, job.error)
+    precondition(job.draft?.language == "en" && job.corrections.count == 1)
+    job.persistCorrections(to: resources)
+    while job.saving && Date() < deadline { wait(0.01) }
+    precondition(job.error.isEmpty && job.corrections.isEmpty && job.history[0].language == "en", job.error)
+    guard let path = job.snapshot.folder else { fatalError("Missing bilingual copy") }
+    let folder = URL(fileURLWithPath: path)
+    let copy = StudioConfig(mode: "file", tracks: job.tracks, translate: false,
+                            input: folder.appendingPathComponent("session.dicktator").path)
+    let reopened = try StudioSession(copy, resources: resources).cues()
+    let original = try String(contentsOf: manifest, encoding: .utf8)
+    precondition(original == project && reopened == job.history)
+    for ext in ["txt", "srt", "vtt"] {
+      let en = try String(contentsOf: folder.appendingPathComponent("en." + ext), encoding: .utf8)
+      let ru = try String(contentsOf: folder.appendingPathComponent("ru." + ext), encoding: .utf8)
+      precondition(en.contains("weather") && en.contains("Hi there!") && !en.contains("Привет"))
+      precondition(ru.lowercased().contains("погод") && ru.contains("Привет") && !ru.contains("weather"))
+    }
+    print("Corrected Auto cue · suspended draft, translation, saved copy and RU/EN exports OK")
   }
 
   static func checkJobs() throws {
@@ -463,7 +547,9 @@ private final class PendingAudioInput: StudioInput {
                                  withDestinationURL: URL(fileURLWithPath: "Vendor/Models"))
     try manager.createSymbolicLink(at: temp.appendingPathComponent("Models"),
                                  withDestinationURL: URL(fileURLWithPath: ".build/Models"))
+    checkTransportShortcut(defaults)
     checkPendingAudio(defaults, temp)
+    try checkEditedLanguage(defaults, temp)
     let job = StudioJob(.text, preferences: defaults, resources: temp)
     let setup = StudioJob(.record, preferences: defaults, resources: temp)
     setup.mix(index: 0, percent: 50, muted: true)
@@ -817,9 +903,27 @@ private final class PendingAudioInput: StudioInput {
     try render(WelcomeView(status: status, settings: workspace.settings), theme + "-busy", WelcomeView.width)
     try render(view, theme + "-studio-record", ideal.width, ideal.height)
     try render(StudioCaptions(job: job), theme + "-captions", 770, 146)
-    job.lanes.append(.init(microphone: false, source: .application(
-      .init(id: 100, pid: 4321, name: "Long audio application name for testing layout")), language: .english))
-    job.snapshot.meters.append(.init(level: 45, active: true))
+    let meters = job.snapshot.meters
+    for cue in job.snapshot.recent {
+      job.snapshot.meters[cue.track].draft = cue.original
+      job.snapshot.meters[cue.track].translated = cue.translated
+    }
+    precondition(StudioCaptions(job: job).presentation.columns.map(\.translated) == job.snapshot.recent.map(\.translated))
+    try render(StudioCaptions(job: job), theme + "-captions-pair", 770, 146)
+    job.snapshot.meters[0].draft = "Мы договорились обсудить последние изменения и записать вступление после перерыва."
+    job.snapshot.meters[0].translated = "We agreed to discuss the latest changes and record the introduction after the break."
+    job.snapshot.meters[1].draft = "Before we start the next recording, can you check that everyone can hear both speakers clearly?"
+    job.snapshot.meters[1].translated = ""
+    precondition(StudioCaptions(job: job).presentation.columns.map(\.translated) == [job.snapshot.meters[0].translated, ""])
+    let third = OutputProcess(id: 100, pid: 4321, name: tr("Видеозвонок", "Video call"))
+    job.lanes.append(.init(microphone: false, source: .application(third), language: .english))
+    job.tracks.append(.init(name: third.title, language: "en"))
+    job.snapshot.meters.append(.init(level: 45, active: true, draft: "I hear you.", translated: "Я вас слышу."))
+    try render(StudioCaptions(job: job), theme + "-captions-trio", 770, 146)
+    job.tracks.removeLast()
+    job.lanes[2].source = .application(.init(id: third.id, pid: third.pid,
+      name: "Long audio application name for testing layout"))
+    job.snapshot.meters = meters + [.init(level: 45, active: true)]
     job.error = tr("Источник больше недоступен. Включи в нём звук и обнови список.",
                    "The source is unavailable. Play audio in the app and refresh the list.")
     try render(view, theme + "-studio-small", small.width, small.height)
@@ -1001,10 +1105,11 @@ private final class PendingAudioInput: StudioInput {
   }
 
   static func checkCaptionDrafts() {
-    for (size, weight, lines) in [(19, NSFont.Weight.medium, 4), (19, .medium, 2), (21, .semibold, 2)] {
+    for (size, weight, lines) in [(19, NSFont.Weight.medium, 4), (19, .medium, 2), (21, .semibold, 2),
+                                  (16, .medium, 4), (16, .medium, 2), (18, .semibold, 2)] {
       let font = NSFont.systemFont(ofSize: CGFloat(size), weight: weight)
       let limit = ceil(NSLayoutManager().defaultLineHeight(for: font)) * CGFloat(lines)
-      for width: CGFloat in [284, 506, 636] {
+      for width: CGFloat in [197, 284, 307, 506, 636] {
         let tail = "Давай начнём. Let's begin. e\u{301}🌍"
         for text in [tail, String(repeating: "Пример длинной фразы. ", count: 35) + tail,
                      String(repeating: "W", count: 600) + "e\u{301}🌍"] {
@@ -1165,6 +1270,56 @@ private final class PendingAudioInput: StudioInput {
     print("draft suffixes OK")
   }
 
+  // Exercise the actual close and minimize selectors inside this process.
+  // No global shortcuts, display capture or audio devices are needed.
+  static func checkMenuBarWindows() {
+    let suite = "DickTator.MenuBar." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let status = WelcomeStatus()
+    let workspace = StudioWorkspace(
+      settings: SettingsStore(defaults), status: status, preferences: defaults)
+    defer { workspace.suspend(.system) }
+
+    func shown() -> NSWindow {
+      let windows = NSApp.windows.filter { $0.delegate === workspace && $0.isVisible }
+      precondition(windows.count == 1 && NSApp.activationPolicy() == .accessory)
+      precondition(!windows[0].isMiniaturized)
+      return windows[0]
+    }
+
+    func hidden(_ window: NSWindow) {
+      precondition(!window.isVisible && !window.isMiniaturized && !workspace.showingDictation)
+      precondition(!NSApp.windows.contains { $0.delegate === workspace && $0.isVisible })
+    }
+
+    workspace.showDictation()
+    let compact = shown()
+    precondition(workspace.showingDictation && !compact.styleMask.contains(.resizable))
+    compact.performClose(nil)
+    hidden(compact)
+    workspace.reopen()
+    precondition(shown() === compact)
+    compact.performMiniaturize(nil)
+    hidden(compact)
+
+    workspace.show(.text)
+    let studio = shown()
+    precondition(studio !== compact && studio.styleMask.contains(.resizable))
+    let draft = workspace.jobs[.text]!
+    draft.input = "Сохрани эту строку."
+    studio.performMiniaturize(nil)
+    hidden(studio)
+    workspace.reopen()
+    precondition(shown() === compact)
+    status.openStudio()
+    precondition(shown() === studio && workspace.page == .text)
+    precondition(workspace.jobs[.text]?.input == "Сохрани эту строку.")
+    studio.performClose(nil)
+    hidden(studio)
+    print("Compact dictation and Studio close, minimize and reopen in the menu bar")
+  }
+
   static func main() throws {
     let a = NSApplication.shared
     a.setActivationPolicy(.accessory)
@@ -1181,6 +1336,7 @@ private final class PendingAudioInput: StudioInput {
     if composited {
       checkScrubber()
       checkStudioFocus()
+      checkMenuBarWindows()
     }
     checkCaptionDrafts()
     checkMenu()
@@ -1223,6 +1379,16 @@ private final class PendingAudioInput: StudioInput {
       // An early language decision must preserve the text already on screen.
       overlay.draft(nil, language: .russian)
       try check("detected-ru")
+      let draftFrame = panel.frame
+      overlay.draft("", language: .russian)
+      panel.displayIfNeeded()
+      precondition(panel.frame == draftFrame)
+      overlay.processing()
+      precondition(panel.frame == draftFrame)
+      overlay.draft("Да.", language: .russian)
+      panel.displayIfNeeded()
+      precondition(panel.frame == draftFrame && !panel.isKeyWindow)
+      print(name, "HUD · frame stable through retraction, key-up and final draft", draftFrame.size)
       overlay.begin(Language.russian.shortName)
       overlay.listening()
       for n: Float in [0.63, 0.83, 0.97] { overlay.volume(n) }

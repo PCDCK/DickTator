@@ -1,14 +1,14 @@
 //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
-use super::Com;
+use super::{Com, driver::Access};
 use std::{
     ptr, slice,
     sync::{OnceLock, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{E_CHANGED_STATE, E_FAIL},
+        Foundation::{E_ABORT, E_CHANGED_STATE, E_FAIL},
         Media::{Audio::*, Multimedia::WAVE_FORMAT_IEEE_FLOAT},
         System::Com::{
             CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -27,7 +27,7 @@ pub struct Device {
 
 // GetBuffer reports the first frame in 100 ns units, unlike the raw ticks
 // returned by QueryPerformanceCounter. Do the scaling in integer arithmetic.
-fn packet_age(first: u64) -> Option<Duration> {
+pub(super) fn qpc_now() -> Option<u64> {
     static FREQUENCY: OnceLock<u64> = OnceLock::new();
     let hz = *FREQUENCY.get_or_init(|| {
         let mut hz = 0;
@@ -37,12 +37,137 @@ fn packet_age(first: u64) -> Option<Duration> {
         hz.max(0) as u64
     });
     let mut now = 0;
-    if first == 0 || hz == 0 || unsafe { QueryPerformanceCounter(&mut now) } == 0 {
+    if hz == 0 || unsafe { QueryPerformanceCounter(&mut now) } == 0 {
         return None;
     }
     let now = u128::from(u64::try_from(now).ok()?) * 10_000_000 / u128::from(hz);
-    let delay = u64::try_from(now).ok()?.checked_sub(first)?;
-    Some(Duration::from_nanos(delay.checked_mul(100)?))
+    u64::try_from(now).ok()
+}
+
+fn packet_age(first: u64) -> Option<Duration> {
+    if first == 0 {
+        return None;
+    }
+    let delay = qpc_now()?.checked_sub(first)?;
+    // Match the Studio clock's upper bound on a trustworthy timestamp.
+    let age = Duration::from_nanos(delay.checked_mul(100)?);
+    (age <= Duration::from_secs(30)).then_some(age)
+}
+
+fn packet_stamp(timestamp: u64, flags: u32) -> Option<u64> {
+    // A driver can return a negative reference time through the unsigned
+    // WASAPI field even without TIMESTAMP_ERROR. Treat this like a missing
+    // clock. Studio still applies its empty-queue bound after Pause or Mute.
+    (timestamp != 0
+        && timestamp <= i64::MAX as u64
+        && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+        .then_some(timestamp)
+}
+
+pub(super) enum Packet {
+    Empty,
+    Skipped,
+    Timed(u64),
+    Untimed(Instant),
+}
+
+// GetNextPacketSize == 0 proves that the queue was drained, not that
+// the endpoint had no packet in progress. Leave an extra full buffer
+// behind that observation. Never advance the boundary on a partial read.
+#[derive(Clone, Copy)]
+pub(super) struct QueueClock {
+    since: Instant,
+    guard: Duration,
+    latest: u64,
+}
+
+impl QueueClock {
+    pub(super) fn new(frames: Option<u32>, rate: u32) -> Self {
+        let guard = frames
+            .filter(|&n| n > 0)
+            .map_or(Duration::from_secs(3), |n| {
+                Duration::from_secs_f64(f64::from(n) / f64::from(rate))
+                    .max(Duration::from_millis(200))
+                    * 2
+            });
+        // The first packet can already be in flight when Start returns.
+        let now = Instant::now();
+        Self {
+            since: now.checked_sub(guard).unwrap_or(now),
+            guard,
+            latest: 0,
+        }
+    }
+
+    pub(super) fn drained(&mut self, checked: Instant) -> Instant {
+        if let Some(bound) = checked.checked_sub(self.guard) {
+            self.since = self.since.max(bound);
+        }
+        self.since
+    }
+
+    pub(super) fn max_delay(&self) -> Duration {
+        self.since.elapsed()
+    }
+
+    // Never turn an expired, future or repeated positive QPC into a
+    // newly arrived untimed packet. Only missing/error stamps may fall
+    // back to the conservative queue bound.
+    pub(super) fn age(&mut self, stamp: u64) -> Option<Duration> {
+        if stamp <= self.latest {
+            return None;
+        }
+        let age = packet_age(stamp)?;
+        // A stale stamp may still be younger than the core's 30 s
+        // history but predate the last proven empty device queue.
+        if age > self.max_delay() {
+            return None;
+        }
+        self.latest = stamp;
+        Some(age)
+    }
+}
+
+// Frame counts are per channel. Keep complete frames before the stop,
+// independently for every GetBuffer, even across loopback discontinuities.
+fn retained_frames(
+    frames: u32,
+    rate: u32,
+    age: Option<Duration>,
+    delay: Duration,
+    stopped_after: Option<Duration>,
+) -> usize {
+    let scale = |time: Duration| time.as_nanos() * u128::from(rate);
+    let frames = u128::from(frames);
+    match age {
+        Some(age) => (scale(age.saturating_sub(delay)) / 1_000_000_000).min(frames) as usize,
+        // Without QPC the packet must end before GetBuffer returned, or
+        // before Stop returned if this stream already stopped successfully.
+        // A different client's Stop may have held up our final drain.
+        None => {
+            let late = stopped_after.unwrap_or(delay);
+            frames.saturating_sub(scale(late).div_ceil(1_000_000_000)) as usize
+        }
+    }
+}
+
+pub(super) fn frames_until(
+    frames: u32,
+    rate: u32,
+    stamp: Option<u64>,
+    stop: Option<Instant>,
+    stopped_at: Option<Instant>,
+) -> usize {
+    match stop {
+        None => frames as usize,
+        Some(end) => retained_frames(
+            frames,
+            rate,
+            stamp.and_then(packet_age),
+            end.elapsed(),
+            stopped_at.map(|stopped| stopped.saturating_duration_since(end)),
+        ),
+    }
 }
 
 pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
@@ -96,6 +221,14 @@ pub(super) enum DictationMic {
 }
 
 impl DictationMic {
+    pub fn reserve(&self) -> std::result::Result<std::sync::Arc<Access>, &'static str> {
+        let id = match self {
+            Self::Selected(id) => id.as_str(),
+            Self::PendingDefault(_) => "",
+        };
+        Access::microphone(id).reserve()
+    }
+
     pub fn deferred(id: &str) -> Self {
         if !id.is_empty() {
             return Self::Selected(id.to_owned());
@@ -103,6 +236,10 @@ impl DictationMic {
         // This runs only for a pending press in a verified editor. No
         // persistent watcher, device activation or COM call on the UI thread.
         let (send, snapshot) = mpsc::channel();
+        let Ok(lease) = Access::DefaultProbe.reserve() else {
+            // Never reuse a snapshot from an earlier press.
+            return Self::PendingDefault(snapshot);
+        };
         let _ = std::thread::Builder::new()
             .name("check-input".into())
             .spawn(move || {
@@ -113,7 +250,9 @@ impl DictationMic {
                         Ok(take_string(device.GetId()?))
                     }
                 };
-                if let Ok(id) = read()
+                let result = read();
+                drop(lease);
+                if let Ok(id) = result
                     && !id.is_empty()
                 {
                     let _ = send.send(id);
@@ -157,9 +296,11 @@ pub struct Capture {
     process: Option<super::process::Process>,
     pub rate: u32,
     pub channels: usize,
+    pub(super) queue: QueueClock,
     received: bool,
     loopback: bool,
     started: bool,
+    stopped_at: Option<Instant>,
     _com: Com,
 }
 
@@ -188,7 +329,12 @@ impl Capture {
     pub fn open(mic: &DictationMic, requested: impl Fn() -> bool) -> Result<Option<Self>> {
         let Some(mut input) = while_requested(&requested, || {
             let (id, expected) = mic.request()?;
-            Self::prepare_checked(&Source::Mic(id.into()), true, expected.as_deref())
+            Self::prepare_checked(
+                &Source::Mic(id.into()),
+                true,
+                expected.as_deref(),
+                &requested,
+            )
         })?
         else {
             return Ok(None);
@@ -197,39 +343,60 @@ impl Capture {
         Ok(while_requested(&requested, || input.start())?.map(|()| input))
     }
 
-    pub fn prepare(source: &Source, dictation: bool) -> Result<Self> {
-        Self::prepare_checked(source, dictation, None)
+    pub fn prepare(source: &Source, requested: &impl Fn() -> bool) -> Result<Self> {
+        Self::prepare_checked(source, false, None, requested)
     }
 
-    fn prepare_checked(source: &Source, dictation: bool, expected: Option<&str>) -> Result<Self> {
+    fn prepare_checked(
+        source: &Source,
+        dictation: bool,
+        expected: Option<&str>,
+        requested: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let check = || -> Result<()> {
+            if requested() {
+                Ok(())
+            } else {
+                Err(E_ABORT.into())
+            }
+        };
         let com = Com::worker()?;
+        check()?;
         let loopback = !matches!(source, Source::Mic(_));
         let mut process = None;
         unsafe {
             let client: IAudioClient = match source {
                 Source::Mic(id) => {
                     let devices = enumerator()?;
+                    check()?;
                     let device = if id.is_empty() {
                         devices.GetDefaultAudioEndpoint(eCapture, eConsole)?
                     } else {
                         devices.GetDevice(&HSTRING::from(id))?
                     };
-                    if let Some(expected) = expected
-                        && take_string(device.GetId()?) != expected
-                    {
-                        return Err(E_CHANGED_STATE.into());
+                    if let Some(expected) = expected {
+                        check()?;
+                        if take_string(device.GetId()?) != expected {
+                            return Err(E_CHANGED_STATE.into());
+                        }
                     }
+                    check()?;
                     device.Activate(CLSCTX_ALL, None)?
                 }
-                Source::Speakers => enumerator()?
-                    .GetDefaultAudioEndpoint(eRender, eConsole)?
-                    .Activate(CLSCTX_ALL, None)?,
+                Source::Speakers => {
+                    let devices = enumerator()?;
+                    check()?;
+                    let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    check()?;
+                    device.Activate(CLSCTX_ALL, None)?
+                }
                 Source::Application(app) => {
-                    let (client, owner) = app.open()?;
+                    let (client, owner) = app.open(requested)?;
                     process = Some(owner);
                     client
                 }
             };
+            check()?;
             let channels = if loopback {
                 2
             } else {
@@ -261,6 +428,7 @@ impl Capture {
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
+            check()?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
@@ -269,6 +437,14 @@ impl Capture {
                 &format,
                 None,
             )?;
+            check()?;
+            let frames = if dictation {
+                None
+            } else {
+                let size = client.GetBufferSize().ok();
+                check()?;
+                size
+            };
             let reader = client.GetService()?;
             Ok(Self {
                 reader,
@@ -276,9 +452,11 @@ impl Capture {
                 process,
                 rate,
                 channels,
+                queue: QueueClock::new(frames, rate),
                 received: false,
                 loopback,
                 started: false,
+                stopped_at: None,
                 _com: com,
             })
         }
@@ -286,6 +464,7 @@ impl Capture {
 
     pub fn start(&mut self) -> Result<()> {
         unsafe { self.client.Start()? }
+        self.stopped_at = None;
         self.started = true;
         Ok(())
     }
@@ -293,17 +472,58 @@ impl Capture {
     pub fn stop(&mut self) -> Result<()> {
         if self.started {
             unsafe { self.client.Stop()? }
+            self.stopped_at = Some(Instant::now());
             self.started = false;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn read(&mut self, buffer: &mut Vec<f32>) -> Result<()> {
-        self.read_timed(buffer).map(|_| ())
+        self.read_with_cutoff(buffer, &|| None).map(|_| ())
     }
 
-    pub fn read_timed(&mut self, buffer: &mut Vec<f32>) -> Result<Option<Duration>> {
+    // Studio must place each packet separately. A silent app may leave
+    // an arbitrarily long gap between two queued loopback packets.
+    pub fn read_until(
+        &mut self,
+        buffer: &mut Vec<f32>,
+        stop: &OnceLock<Instant>,
+    ) -> Result<Packet> {
+        self.read_buffers(buffer, &|| stop.get().copied(), true)
+    }
+
+    pub fn read_with_cutoff(
+        &mut self,
+        buffer: &mut Vec<f32>,
+        cutoff: &impl Fn() -> Option<Instant>,
+    ) -> Result<Option<Duration>> {
+        let offset = buffer.len();
+        let batch = self.read_buffers(buffer, cutoff, false)?;
+        // A late ReleaseBuffer or GetNextPacketSize must not slide
+        // previously read, untimestamped audio forward to the stop.
+        if let Packet::Untimed(end) = batch
+            && let Some(stop) = cutoff()
+        {
+            let frames = (buffer.len() - offset) / self.channels;
+            let span = Duration::from_secs_f64(frames as f64 / f64::from(self.rate));
+            return Ok(Some(end.min(stop).elapsed() + span));
+        }
+        Ok(match batch {
+            Packet::Timed(first) => packet_age(first),
+            _ => None,
+        })
+    }
+
+    fn read_buffers(
+        &mut self,
+        buffer: &mut Vec<f32>,
+        cutoff: &impl Fn() -> Option<Instant>,
+        single: bool,
+    ) -> Result<Packet> {
+        let offset = buffer.len();
         let mut first = None;
+        let mut untimed_end = None;
         if self.process.as_ref().is_some_and(|p| !p.alive()) {
             return Err(E_FAIL.into());
         }
@@ -319,11 +539,32 @@ impl Capture {
                     Some(&mut timestamp),
                 )?;
                 if frames == 0 {
+                    if single {
+                        return Ok(Packet::Skipped);
+                    }
                     break;
                 }
-                let samples = frames as usize * self.channels;
-                if buffer.is_empty() && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 {
-                    first = Some(timestamp);
+                if single && frames as usize > 32_768 / self.channels {
+                    self.reader.ReleaseBuffer(frames)?;
+                    return Err(E_FAIL.into());
+                }
+                // Stop or key-up can occur *inside* any of these WASAPI calls.
+                let stamp = packet_stamp(timestamp, flags);
+                let stop = cutoff();
+                let kept = frames_until(frames, self.rate, stamp, stop, self.stopped_at);
+                if kept == 0 {
+                    self.reader.ReleaseBuffer(frames)?;
+                    if single {
+                        return Ok(Packet::Skipped);
+                    }
+                    break;
+                }
+                let samples = kept * self.channels;
+                if buffer.len() == offset {
+                    first = stamp;
+                }
+                if first.is_none() {
+                    untimed_end = Some(stop.unwrap_or_else(Instant::now));
                 }
                 // Loopback may have no packets while the selected app is
                 // silent. The writer aligns these intervals to the same clock.
@@ -359,11 +600,15 @@ impl Capture {
                 }
                 self.reader.ReleaseBuffer(frames)?;
                 self.received = true;
-                if buffer.len() >= 32_768 {
+                if single || kept < frames as usize || buffer.len() >= 32_768 {
                     break;
                 }
             }
-            Ok(first.and_then(packet_age))
+            Ok(match (first, untimed_end) {
+                (Some(stamp), _) => Packet::Timed(stamp),
+                (_, Some(end)) => Packet::Untimed(end),
+                _ => Packet::Empty,
+            })
         }
     }
 }
@@ -378,6 +623,80 @@ impl Drop for Capture {
 mod tests {
     use super::*;
     use std::{thread::sleep, time::Duration};
+
+    #[test]
+    fn unreported_and_wrapped_driver_times_use_the_untimed_path() {
+        let now = qpc_now().unwrap();
+        assert_eq!(packet_stamp(0, 0), None);
+        assert_eq!(packet_stamp(u64::MAX, 0), None);
+        assert_eq!(packet_stamp((-187_739_226_892_i64) as u64, 0), None);
+        assert_eq!(packet_stamp(1, 0), Some(1));
+        assert_eq!(
+            packet_stamp(now, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32),
+            None
+        );
+        assert_eq!(
+            packet_stamp(now, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32),
+            Some(now)
+        );
+        let mut clock = QueueClock::new(None, 48_000);
+        assert_eq!(clock.guard, Duration::from_secs(3));
+        assert_eq!(clock.age(u64::MAX), None);
+        assert_eq!(clock.age(now.saturating_sub(310_000_000)), None);
+        assert_eq!(clock.age(now.saturating_sub(50_000_000)), None);
+        assert!(clock.age(now).is_some());
+        assert_eq!(clock.age(now), None);
+        assert_eq!(clock.age(now - 1), None);
+    }
+
+    #[test]
+    fn an_empty_queue_still_protects_the_device_buffer_and_an_inflight_packet() {
+        let mut clock = QueueClock::new(Some(4_800), 48_000);
+        let start = clock.since;
+        assert_eq!(clock.drained(start + Duration::from_millis(300)), start);
+        assert_eq!(
+            clock.drained(start + Duration::from_millis(900)),
+            start + Duration::from_millis(500)
+        );
+        let larger = QueueClock::new(Some(24_000), 48_000);
+        assert_eq!(larger.guard, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn delayed_wasapi_reads_preserve_only_frames_before_key_up_or_stop() {
+        let delay = Duration::from_secs(3);
+        let frames =
+            |age| retained_frames(160, 16_000, Some(Duration::from_millis(age)), delay, None);
+        // Several queued packets, then a discontinuity and a late packet.
+        assert_eq!(
+            [frames(3020), frames(3010), frames(3005), frames(2900)],
+            [160, 160, 80, 0]
+        );
+        let stereo = retained_frames(480, 48_000, Some(Duration::from_millis(3005)), delay, None);
+        assert_eq!(stereo * 2, 480);
+        assert_eq!(frames(3000), 0);
+    }
+
+    #[test]
+    fn a_missing_packet_timestamp_cannot_admit_a_late_sample() {
+        let frames = |delay| retained_frames(160, 16_000, None, delay, None);
+        assert_eq!(frames(Duration::ZERO), 160);
+        assert_eq!(frames(Duration::from_millis(5)), 80);
+        assert_eq!(frames(Duration::from_nanos(5_000_001)), 79);
+        assert_eq!(frames(Duration::from_secs(1)), 0);
+        // An untimestamped microphone stopped 1 ms after the request.
+        // A 4 s stall on a second endpoint cannot cost another 9 ms.
+        assert_eq!(
+            retained_frames(
+                160,
+                16_000,
+                None,
+                Duration::from_secs(4),
+                Some(Duration::from_millis(1))
+            ),
+            144
+        );
+    }
 
     #[test]
     fn key_up_during_a_device_call_discards_a_late_success_or_error() {

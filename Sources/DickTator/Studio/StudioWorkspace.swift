@@ -2,8 +2,16 @@ import AppKit
 import Core
 import SwiftUI
 
-private final class StudioWindow: NSWindow {
+final class StudioWindow: NSWindow {
   var cancelPreparation: (() -> Bool)?
+  // Holding Start must not activate the Stop button that takes its place.
+  // SwiftUI forwards repeated key equivalents even for non-repeating buttons.
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.type == .keyDown, event.isARepeat,
+       event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+       event.charactersIgnoringModifiers == "\r" { return true }
+    return super.performKeyEquivalent(with: event)
+  }
   override func miniaturize(_ sender: Any?) { performClose(sender) }
   override func cancelOperation(_ sender: Any?) {
     if isVisible, isKeyWindow, cancelPreparation?() == true { return }

@@ -4,8 +4,10 @@ mod archive;
 mod audio;
 #[cfg(feature = "c-api")]
 mod bridge;
+mod capture_time;
 mod document;
 mod export;
+mod gain;
 mod models;
 mod playback;
 mod record;
@@ -29,6 +31,7 @@ pub use suggestions::{Suggestion, SuggestionJob, SuggestionStatus};
 pub use waveform::Waveform;
 
 use crate::LANGUAGES;
+use gain::Gain;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -259,12 +262,27 @@ fn filtered(cues: &[Cue], query: &str) -> Vec<Cue> {
         .collect()
 }
 
+/// Final capture feedback. An input can carry audio but produce no words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackIssue {
+    Muted,
+    Silent,
+    Unrecognized,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Meter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<TrackIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<SpokenLanguage>,
     pub level: u8,
     pub active: bool,
+    // A delayed final translation gets a short reading window on the
+    // capture clock. It never moves the corresponding cue in a project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption_until_ms: Option<u64>,
     pub draft: String,
     pub translated: String,
 }
@@ -305,52 +323,63 @@ impl State {
         self.view.recent.push(cue.clone());
         self.cues.push(cue);
     }
+
+    // "recent" only holds the last 12 cues. Check the final transcript once,
+    // after all draft replacements, including for a source that spoke early.
+    fn report_empty_tracks(&mut self, muted: &[bool]) {
+        for (index, meter) in self.view.meters.iter_mut().enumerate() {
+            meter.issue = if self
+                .cues
+                .iter()
+                .any(|c| c.track == index && !c.original.trim().is_empty())
+            {
+                None
+            } else if muted.get(index) == Some(&true) {
+                Some(TrackIssue::Muted)
+            } else if meter.active {
+                Some(TrackIssue::Unrecognized)
+            } else {
+                Some(TrackIssue::Silent)
+            };
+        }
+    }
+}
+
+struct PacketTime {
+    age: Option<Duration>,
+    max_delay: Duration,
+    estimated: bool,
 }
 
 struct Clock {
     start: Option<Instant>,
+    end: Option<Arc<OnceLock<Instant>>>,
     before: Duration,
+    history: capture_time::History,
     gains: Vec<Gain>,
 }
 
-// The audio callback can trail the user's mute/unmute action. Keep the level
-// and the last unmute boundary on the same timeline as pause and resume.
-struct Gain {
-    percent: u16,
-    audible_from: Option<Duration>,
-}
-
-impl Gain {
-    fn set(&mut self, percent: u16, now: Duration) {
-        if self.percent == 0 && percent != 0 {
-            self.audible_from = Some(now);
-        }
-        self.percent = percent;
-    }
-
-    fn render(&self, samples: &[f32], channels: usize, rate: u32, end: Duration) -> Vec<f32> {
-        let mut pcm = mixed(samples, self.percent);
-        if let Some(boundary) = self.audible_from {
-            // Include only complete frames captured since unmute. For a
-            // device without timestamps, end is the packet arrival time.
-            let elapsed = end.saturating_sub(boundary).as_nanos();
-            let frames = elapsed * u128::from(rate) / 1_000_000_000;
-            let kept = frames.min((samples.len() / channels) as u128) as usize;
-            pcm[..samples.len() - kept * channels].fill(0.);
-        }
-        pcm
-    }
-}
-
 impl Clock {
+    fn muted_throughout(&self, initial: &[u16]) -> Vec<bool> {
+        // Every transition out of mute sets audible_from, even if the
+        // user mutes the same track again before pressing Stop.
+        initial
+            .iter()
+            .zip(&self.gains)
+            .map(|(&start, gain)| start == 0 && gain.last_unmute().is_none())
+            .collect()
+    }
+    fn cutoff(&self) -> Option<Instant> {
+        self.end.as_ref()?.get().copied()
+    }
     fn duration(&self) -> Duration {
-        self.before + self.start.map_or(Duration::ZERO, |t| t.elapsed())
+        self.before
+            + self.start.map_or(Duration::ZERO, |start| {
+                self.cutoff()
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(start)
+            })
     }
-    fn set_paused(&mut self, paused: bool) {
-        self.before = self.duration();
-        self.start = (!paused).then(Instant::now);
-    }
-
     // The device timestamp belongs to the first frame, not to the callback.
     // Reject buffered frames from before the current start/resume boundary.
     fn placement(
@@ -359,24 +388,26 @@ impl Clock {
         age: Option<Duration>,
         rate: u32,
         frames: usize,
-    ) -> (usize, Duration, bool) {
+    ) -> (usize, Duration, Option<Duration>) {
         let now = self.before + elapsed;
         let span = Duration::from_secs_f64(frames as f64 / f64::from(rate));
-        let first = age.filter(|age| {
-            *age <= Duration::from_secs(30) && *age + Duration::from_millis(20) >= span
-        });
+        let first = Self::valid_age(age, span);
         // Some drivers occasionally omit timestamps. On resume only keep
         // complete frames that can fit after the pause, even in that case.
         // An untimed initial feed can also come from an offline PCM fixture.
         let age = match (first, self.before.is_zero()) {
-            (None, true) => return (0, now, false),
+            (None, true) => return (0, now, None),
             (Some(age), true) => age,
             (age, false) => age.unwrap_or(span).max(span),
         };
         let skip = (age.saturating_sub(elapsed).as_nanos() * u128::from(rate))
             .div_ceil(1_000_000_000)
             .min(frames as u128) as usize;
-        (skip, (now + span).saturating_sub(age), first.is_some())
+        // Keep the original device end for the mixer. Moving an early
+        // packet back to the resume or stop boundary for file placement
+        // must not make any of its muted frames audible again.
+        let end = |age| (now + span).saturating_sub(age);
+        (skip, end(age), first.map(end))
     }
 }
 
@@ -402,7 +433,10 @@ impl Control {
     fn stop(&self) {
         let mut clock = self.time();
         if !self.stop.swap(true, Ordering::AcqRel) {
-            clock.set_paused(true);
+            // No more input will be accepted. Freeze time without opening
+            // a late-delivery window for an already stopped session.
+            clock.before = clock.duration();
+            clock.start = None;
         }
     }
 }
@@ -410,21 +444,10 @@ impl Control {
 pub struct Studio {
     control: Arc<Control>,
     revision_gate: Mutex<()>,
-    tx: SyncSender<record::Packet>,
+    tx: SyncSender<record::Input>,
     mode: Mode,
     tracks: Vec<Track>,
     input: Option<PathBuf>,
-}
-
-fn mixed(samples: &[f32], percent: u16) -> Vec<f32> {
-    match percent {
-        0 => vec![0.; samples.len()],
-        100 => samples.to_vec(),
-        _ => {
-            let scale = f32::from(percent) / 100.;
-            samples.iter().map(|&v| audio::sample(v * scale)).collect()
-        }
-    }
 }
 
 impl Studio {
@@ -436,6 +459,18 @@ impl Studio {
     /// before the first device started. This preserves the first frames while
     /// allowing all devices to start before any recording files are created.
     pub fn start_with_origin(config: Config, assets: Assets, origin: Instant) -> Result<Self> {
+        Self::start_with_input_clock(config, assets, origin, None)
+    }
+
+    /// Freeze the recording timeline at the user's stop request, independently
+    /// of device shutdown. The driver limits each packet to frames before
+    /// this same instant, drains those frames, then calls stop() as usual.
+    pub fn start_with_input_clock(
+        config: Config,
+        assets: Assets,
+        origin: Instant,
+        end: Option<Arc<OnceLock<Instant>>>,
+    ) -> Result<Self> {
         config.validate()?;
         if config.mode == Mode::File
             && let Some(file) = config.input.as_deref().filter(|p| is_project(p))
@@ -458,12 +493,11 @@ impl Studio {
             stop: AtomicBool::new(false),
             clock: Mutex::new(Clock {
                 start: Some(origin),
+                end,
                 before: Duration::ZERO,
+                history: Default::default(),
                 gains: (0..config.tracks.len())
-                    .map(|i| Gain {
-                        percent: config.initial_gain.get(i).copied().unwrap_or(100),
-                        audible_from: None,
-                    })
+                    .map(|i| Gain::new(config.initial_gain.get(i).copied().unwrap_or(100)))
                     .collect(),
             }),
         });
@@ -479,6 +513,7 @@ impl Studio {
                 let outcome = speech::run(&config, assets, &worker, rx, &mut recovery);
                 worker.waveform.get_or_init(Arc::default);
                 worker.stop();
+                let muted = worker.time().muted_throughout(&config.initial_gain);
                 let mut state = worker.lock();
                 if let Err(error) = outcome
                     && state.view.error.is_empty()
@@ -530,6 +565,9 @@ impl Studio {
                         state.view.error = error.into();
                     }
                 }
+                if mode.streams() && state.view.error.is_empty() {
+                    state.report_empty_tracks(&muted);
+                }
                 for m in &mut state.view.meters {
                     m.level = 0;
                     m.draft.clear();
@@ -554,7 +592,7 @@ impl Studio {
     /// never change the microphone, speaker or other application's volume.
     pub fn set_gain(&self, track: usize, percent: u16) -> bool {
         let mut clock = self.control.time();
-        if !self.mode.streams() || self.stopping() || percent > 200 {
+        if !self.mode.streams() || self.stopping() || clock.cutoff().is_some() || percent > 200 {
             return false;
         }
         let now = clock.duration();
@@ -581,6 +619,48 @@ impl Studio {
         samples: &[f32],
         age: Option<Duration>,
     ) -> bool {
+        self.feed_device(track, rate, channels, samples, age, Duration::ZERO)
+    }
+
+    /// A driver can queue several packets without a timestamp. A positive
+    /// delay bounds the age of the oldest possible frame of such a packet.
+    /// Check it together with Pause and Mute under the same capture lock.
+    /// Zero means a synchronous feed. MAX means there is no safe bound.
+    pub fn feed_device(
+        &self,
+        track: usize,
+        rate: u32,
+        channels: usize,
+        samples: &[f32],
+        age: Option<Duration>,
+        max_delay: Duration,
+    ) -> bool {
+        self.feed_input(
+            track,
+            rate,
+            channels,
+            samples,
+            PacketTime {
+                age,
+                max_delay,
+                estimated: false,
+            },
+        )
+    }
+
+    fn feed_input(
+        &self,
+        track: usize,
+        rate: u32,
+        channels: usize,
+        samples: &[f32],
+        time: PacketTime,
+    ) -> bool {
+        let PacketTime {
+            age,
+            max_delay,
+            estimated,
+        } = time;
         if self.stopping() {
             return false;
         }
@@ -593,30 +673,71 @@ impl Studio {
             self.fail(audio::FORMAT);
             return false;
         }
+        // The supplied age was measured just before this call. Waiting on
+        // another input's clock lock must not shift the buffer across Pause.
+        let now = Instant::now();
         let clock = self.control.time();
-        let Some(start) = clock.start else {
-            return !self.stopping();
-        };
-        let frames = samples.len() / channels;
-        let elapsed = start.elapsed();
-        let (skip, end, timed) = clock.placement(elapsed, age, rate, frames);
-        if frames > 0 && skip == frames {
-            return !self.stopping();
+        if self.stopping() {
+            return false;
         }
-        let packet = record::Packet {
-            track,
+        let current = clock.before
+            + clock
+                .start
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        if !samples.is_empty() {
+            if age.is_some_and(|age| age > capture_time::MAX_AGE) {
+                drop(clock);
+                self.fail("Не удалось записать звук вовремя");
+                return false;
+            }
+            if estimated || (!max_delay.is_zero() && clock.start.is_some()) {
+                let span =
+                    Duration::from_secs_f64((samples.len() / channels) as f64 / f64::from(rate));
+                let delay = if estimated {
+                    // A callback time still positions the packet across FIFO
+                    // delays, but does not include hardware queue delay. Keep
+                    // two extra buffers (at least 400 ms) after resume/unmute.
+                    age.unwrap_or(span).max(span) + (span * 2).max(Duration::from_millis(400))
+                } else {
+                    max_delay.max(span)
+                };
+                if (estimated || Clock::valid_age(age, span).is_none())
+                    && !clock.allows_untimed(track, current, delay)
+                {
+                    drop(clock);
+                    if delay == Duration::MAX {
+                        self.fail("Не удалось записать звук вовремя");
+                        return false;
+                    }
+                    // A later packet or the stop will pad this gap with silence.
+                    return true;
+                }
+            }
+        }
+        let ok = clock.deliver(
+            now,
+            age,
             rate,
-            channels,
-            end,
-            timed,
-            samples: clock.gains[track].render(
-                &samples[skip * channels..],
-                channels,
-                rate,
-                end.min(clock.before + elapsed),
-            ),
-        };
-        let ok = self.tx.try_send(packet).is_ok();
+            samples.len() / channels,
+            |range, end, device_end| {
+                self.tx
+                    .try_send(record::Input::Audio(record::Packet {
+                        track,
+                        rate,
+                        channels,
+                        end,
+                        timed: device_end.is_some(),
+                        samples: clock.gains[track].render(
+                            &samples[range.start * channels..range.end * channels],
+                            channels,
+                            rate,
+                            end.min(current),
+                            device_end,
+                        ),
+                    }))
+                    .is_ok()
+            },
+        );
         drop(clock);
         if !ok && !self.stopping() {
             self.fail("Не удалось записать звук вовремя");
@@ -624,12 +745,32 @@ impl Studio {
         ok
     }
 
+    /// Advance an idle endpoint after its driver queue and all preceding PCM
+    /// have drained. The caller accounts for any in-flight hardware buffer.
+    /// A missed marker is harmless: the next packet or Stop closes the gap.
+    pub fn confirm_idle(&self, track: usize, through: Instant) {
+        if !self.mode.streams() || track >= self.tracks.len() {
+            return;
+        }
+        let clock = self.control.time();
+        let Some(start) = clock.start else { return };
+        if self.stopping()
+            || clock.cutoff().is_some()
+            || through <= start
+            || through > Instant::now()
+        {
+            return;
+        }
+        let through = clock.before + through.duration_since(start);
+        let _ = self.tx.try_send(record::Input::Idle { track, through });
+    }
+
     pub fn pause(&self, paused: bool) {
         if !self.mode.streams() {
             return;
         }
         let mut clock = self.control.time();
-        if !self.stopping() {
+        if !self.stopping() && clock.cutoff().is_none() {
             clock.set_paused(paused);
         }
     }
@@ -728,6 +869,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_track_feedback_uses_final_words_and_distinguishes_mute_from_silence() {
+        let mut state = State::default();
+        state.view.meters = vec![Meter::default(); 4];
+        state.view.meters[0].active = true;
+        state.view.meters[1].active = true;
+        state.commit(Cue {
+            track: 0,
+            original: "First.".into(),
+            ..Cue::default()
+        });
+        for _ in 0..13 {
+            state.commit(Cue {
+                track: 1,
+                original: "Next.".into(),
+                ..Cue::default()
+            });
+        }
+        assert!(state.view.recent.iter().all(|c| c.track == 1));
+        let mut clock = Clock {
+            start: None,
+            end: None,
+            before: Duration::ZERO,
+            history: Default::default(),
+            gains: [100, 100, 0, 0].map(Gain::new).into(),
+        };
+        clock.gains[2].set(100, Duration::from_secs(1));
+        clock.gains[2].set(0, Duration::from_secs(2));
+        let muted = clock.muted_throughout(&[100, 100, 0, 0]);
+        state.report_empty_tracks(&muted);
+        let issues = |s: &State| s.view.meters.iter().map(|m| m.issue).collect::<Vec<_>>();
+        assert_eq!(
+            issues(&state),
+            [
+                None,
+                None,
+                Some(TrackIssue::Silent),
+                Some(TrackIssue::Muted)
+            ]
+        );
+
+        // Simulate a decoder retracting its only cue during the last pass.
+        state.cues.retain(|c| c.track != 0);
+        state.report_empty_tracks(&muted);
+        assert_eq!(state.view.meters[0].issue, Some(TrackIssue::Unrecognized));
+        let json = serde_json::to_value(&state.view).unwrap();
+        assert_eq!(json["meters"][0]["issue"], "unrecognized");
+        assert!(json["meters"][1].get("issue").is_none());
+    }
+
+    #[test]
     fn locate_respects_overlaps_boundaries_silences_tracks_and_filtered_row_numbers() {
         let cue = |track, start, end| Cue {
             track,
@@ -823,11 +1014,8 @@ mod tests {
         assert_eq!(matching_indices(&repeats, " "), [0, 1, 2]);
     }
 
-    #[test]
-    #[ignore = "requires the pinned speech models"]
-    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
-        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
-        let job = Studio::start(
+    fn recording(dir: &Path) -> (Config, Assets) {
+        (
             Config {
                 mode: Mode::Record,
                 tracks: vec![Track {
@@ -837,7 +1025,7 @@ mod tests {
                 translate: false,
                 text: String::new(),
                 input: None,
-                output: Some(dir.clone()),
+                output: Some(dir.to_owned()),
                 audio_track: None,
                 fallback_language: None,
                 initial_gain: vec![],
@@ -847,9 +1035,95 @@ mod tests {
                 translations: "unused".into(),
             },
         )
-        .unwrap();
-        assert!(job.feed(0, 16000, 1, &[0.2; 8000]));
-        assert!(job.feed(0, 44100, 1, &[0.2; 441]));
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn a_live_worker_startup_error_cannot_leave_other_inputs_waiting() {
+        let (mut config, mut assets) = recording(Path::new("unused"));
+        config.mode = Mode::Live;
+        config.output = None;
+        config.translate = true;
+        config.tracks[0].language = AUTO.into();
+        config.tracks.push(Track {
+            name: "Second".into(),
+            language: "ru".into(),
+        });
+        assets.translations = "missing-live-translations".into();
+        let job = Studio::start(config, assets).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // No packet or stop call to wake the receiver. A worker that fails
+        // during setup must stop collection and propagate its own error.
+        while !job.snapshot().done {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let state = job.snapshot();
+        assert!(!state.loading);
+        assert!(job.stopping());
+        assert!(state.error.contains("модели перевода"));
+        assert!(job.cues().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn a_late_driver_drains_the_last_packet_without_extending_the_saved_wave() {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let (config, assets) = recording(&dir);
+        let stop = Arc::new(OnceLock::new());
+        let at = Instant::now() - Duration::from_secs(1);
+        let origin = at - Duration::from_millis(100);
+        let job =
+            Studio::start_with_input_clock(config, assets, origin, Some(stop.clone())).unwrap();
+        stop.set(at).unwrap();
+        // The already-captured packet returns after Stop. Neither late controls
+        // nor device teardown may shift its time or extend the WAV with silence.
+        job.pause(true);
+        assert!(!job.set_gain(0, 0));
+        assert!(job.feed_timed(0, 48_000, 1, &[0.5; 4800], Some(origin.elapsed())));
+        job.stop();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !job.snapshot().done {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let view = job.snapshot();
+        assert_eq!(view.error, "");
+        assert_eq!(view.duration_ms, 100);
+        let path = view.folder.unwrap().join(export::wave_name(0, 1));
+        let wav = hound::WavReader::open(path).unwrap();
+        assert_eq!(wav.duration(), 4800);
+        assert!(wav.into_samples::<i16>().all(|s| s.unwrap() == 16_384));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn format_change_keeps_the_previous_audio_playable_without_a_checkpoint() {
+        check_interrupted_inputs(&[("en", 0.2)]);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech models"]
+    fn an_interrupted_multitrack_recording_recovers_each_source_separately() {
+        check_interrupted_inputs(&[(AUTO, 0.25), ("ru", -0.5), ("en", 0.125)]);
+    }
+
+    fn check_interrupted_inputs(inputs: &[(&str, f32)]) {
+        let dir = export::create_folder(&std::env::temp_dir()).unwrap();
+        let (mut config, assets) = recording(&dir);
+        config.tracks = inputs
+            .iter()
+            .map(|&(language, _)| Track {
+                name: language.into(),
+                language: language.into(),
+            })
+            .collect();
+        let job = Studio::start(config, assets).unwrap();
+        for (track, &(_, level)) in inputs.iter().enumerate() {
+            assert!(job.feed(track, 16000, 1, &[level; 8000]));
+        }
+        assert!(job.feed(inputs.len() / 2, 44100, 1, &[0.2; 441]));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !job.snapshot().done {
             assert!(Instant::now() < deadline);
@@ -859,13 +1133,18 @@ mod tests {
         assert!(view.error.contains("Формат источника"));
         let file = view.folder.unwrap().join(archive::NAME);
         let restored = Studio::open_project(&file).unwrap();
-        assert_eq!(restored.snapshot().duration_ms, 500);
-        assert_eq!(view.duration_ms, 500);
+        let flags = restored.snapshot().restored.unwrap();
+        assert!(flags.recovery && flags.audio);
+        assert_eq!(restored.cues(), job.cues());
         for session in [&job, &restored] {
-            let mut playback = session.playback(250, None).unwrap();
-            let mut pcm = [0.; 1024];
-            assert_eq!(playback.read(&mut pcm).unwrap(), 512);
-            assert!((pcm[200] - 0.2).abs() < 0.001);
+            assert_eq!(session.snapshot().duration_ms, 500);
+            for (track, &(_, level)) in inputs.iter().enumerate() {
+                let solo = (inputs.len() > 1).then_some(track);
+                let mut playback = session.playback(250, solo).unwrap();
+                let mut pcm = [0.; 1024];
+                assert_eq!(playback.read(&mut pcm).unwrap(), 512);
+                assert!((pcm[200] - level).abs() < 0.001);
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -940,51 +1219,37 @@ mod tests {
     }
 
     #[test]
-    fn mix_preserves_frame_count_and_clamps_boosted_audio() {
-        let stereo = [0.75, -0.75, 0.125, -0.25];
-        assert_eq!(mixed(&stereo, 0), [0.; 4]);
-        assert_eq!(mixed(&stereo, 50), [0.375, -0.375, 0.0625, -0.125]);
-        assert_eq!(mixed(&stereo, 100), stereo);
-        assert_eq!(mixed(&stereo, 200), [1., -1., 0.25, -0.5]);
-        assert_eq!(mixed(&[f32::NAN, f32::INFINITY], 200), [0., 0.]);
-    }
-
-    #[test]
-    fn unmute_keeps_the_tail_of_a_stereo_packet_and_respects_repeated_mutes() {
-        let mut gain = Gain {
-            percent: 0,
-            audible_from: None,
+    fn stopping_a_buffered_device_freezes_the_clock_before_it_returns() {
+        let stop = Arc::new(OnceLock::new());
+        let at = Instant::now() - Duration::from_secs(3);
+        let mut clock = Clock {
+            start: Some(at - Duration::from_millis(650)),
+            before: Duration::from_secs(2),
+            history: Default::default(),
+            end: Some(stop.clone()),
+            gains: vec![],
         };
-        let ms = Duration::from_millis;
-        let stereo = [0.5, -0.5].repeat(480);
-        gain.set(100, ms(105));
-        gain.set(50, ms(106));
-        for end in [95, 105] {
-            assert_eq!(gain.render(&stereo, 2, 48000, ms(end)), vec![0.; 960]);
-        }
-        let out = gain.render(&stereo, 2, 48000, ms(110));
-        assert_eq!(&out[..480], &[0.; 480]);
-        assert_eq!(&out[480..], [0.25, -0.25].repeat(240));
-        gain.set(0, ms(115));
-        assert_eq!(gain.render(&stereo, 2, 48000, ms(120)), vec![0.; 960]);
-        gain.set(100, ms(130));
-        let mono = gain.render(&[0.5; 441], 1, 44100, ms(131));
-        assert_eq!(&mono[..397], &[0.; 397]);
-        assert_eq!(&mono[397..], &[0.5; 44]);
-        assert_eq!(gain.render(&stereo, 2, 48000, ms(140)), stereo);
+        assert!(clock.duration() >= Duration::from_millis(5650));
+        assert!(stop.set(at).is_ok());
+        assert_eq!(clock.duration(), Duration::from_millis(2650));
+        assert!(stop.set(Instant::now()).is_err());
+        clock.set_paused(true);
+        assert_eq!(clock.duration(), Duration::from_millis(2650));
     }
 
     #[test]
     fn resume_cuts_pre_boundary_samples_out_of_a_delayed_device_buffer() {
         let paused = Clock {
             start: None,
+            end: None,
             before: Duration::from_secs(8),
+            history: Default::default(),
             gains: vec![],
         };
         let elapsed = Duration::from_millis(50);
-        let (skip, end, timed) =
+        let (skip, end, device_end) =
             paused.placement(elapsed, Some(Duration::from_millis(75)), 48000, 2400);
-        assert!(timed);
+        assert_eq!(device_end, Some(end));
         assert_eq!(skip, 1200);
         assert_eq!(end, Duration::from_millis(8025));
         assert_eq!(
@@ -995,12 +1260,12 @@ mod tests {
         );
         assert_eq!(
             paused.placement(elapsed, None, 48000, 2400),
-            (0, Duration::from_millis(8050), false)
+            (0, Duration::from_millis(8050), None)
         );
         for missing in [None, Some(Duration::from_secs(31)), Some(Duration::ZERO)] {
             assert_eq!(
                 paused.placement(elapsed, missing, 48000, 4800),
-                (2400, Duration::from_millis(8050), false)
+                (2400, Duration::from_millis(8050), None)
             );
         }
     }

@@ -49,11 +49,11 @@ struct Window {
     handle: HWND,
 }
 impl Window {
-    unsafe extern "system" fn find(window: HWND, data: isize) -> i32 {
+    unsafe extern "system" fn find<const CONTROL: i32>(window: HWND, data: isize) -> i32 {
         // EnumWindows is synchronous and borrows this single local Window.
         let instance = unsafe { &mut *(data as *mut Self) };
         if owner(window) == instance.pid
-            && unsafe { IsWindowVisible(window) != 0 && !GetDlgItem(window, TITLE).is_null() }
+            && unsafe { IsWindowVisible(window) != 0 && !GetDlgItem(window, CONTROL).is_null() }
         {
             instance.handle = window;
             return 0;
@@ -61,19 +61,22 @@ impl Window {
         1
     }
 
-    fn open(app: &mut Child) -> Self {
+    fn open<const CONTROL: i32>(app: &mut Child) -> Self {
         let mut window = Self {
             pid: app.id(),
             handle: ptr::null_mut(),
         };
-        wait("the main dialog of the extracted app", || {
-            assert!(
-                app.try_wait().unwrap().is_none(),
-                "Application exited during startup"
-            );
-            unsafe { EnumWindows(Some(Self::find), (&raw mut window) as isize) };
-            !window.handle.is_null()
-        });
+        wait(
+            &format!("the extracted app dialog with control {CONTROL}"),
+            || {
+                assert!(
+                    app.try_wait().unwrap().is_none(),
+                    "Application exited during startup"
+                );
+                unsafe { EnumWindows(Some(Self::find::<CONTROL>), (&raw mut window) as isize) };
+                !window.handle.is_null()
+            },
+        );
         let mut caption = [0u16; 32];
         let n =
             unsafe { GetWindowTextW(window.handle, caption.as_mut_ptr(), caption.len() as i32) };
@@ -167,7 +170,7 @@ fn packaged_ui() {
     let app = PathBuf::from(std::env::var_os("DICKTATOR_TEST_APP").expect("Extract the ZIP first"));
     assert!(app.is_absolute() && app.file_name().unwrap() == "DickTator.exe");
     let mut child = Instance(Command::new(&app).spawn().unwrap());
-    let ui = Window::open(&mut child.0);
+    let ui = Window::open::<TITLE>(&mut child.0);
     // Exercise the same commands that a close button, the native minimize
     // button and the notification icon send. No interaction with Explorer.
     let shown = |id| unsafe { IsWindowVisible(GetDlgItem(ui.handle, id)) != 0 };
@@ -256,6 +259,65 @@ fn packaged_ui() {
     println!("Extracted app: all five pages, RU → EN, swap, EN → RU, clear and exit OK");
 }
 
+// Simulate a primary that exits before creating its window. While the
+// forwarding copy's error is still visible, a new primary must start and
+// receive Open With requests even when the notice is first in Z order.
+fn open_through_notice(app: &std::path::Path, file: &std::path::Path) -> (Instance, Window) {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        },
+        core::w,
+    };
+    let primary = unsafe {
+        let handle = CreateMutexW(ptr::null(), 0, w!("Local\\DickTator.offline"));
+        let status = GetLastError();
+        assert!(!handle.is_null());
+        let held = OwnedHandle::from_raw_handle(handle);
+        assert_ne!(status, ERROR_ALREADY_EXISTS, "Use a clean test profile");
+        held
+    };
+    let mut stale = Instance(Command::new(app).arg(file).spawn().unwrap());
+    let notice = Window::open::<IDOK>(&mut stale.0);
+    assert!(unsafe { GetDlgItem(notice.handle, TITLE).is_null() });
+    drop(primary);
+
+    let mut child = Instance(Command::new(app).spawn().unwrap());
+    let ui = Window::open::<TITLE>(&mut child.0);
+    assert_eq!(owner(notice.handle), notice.pid);
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                notice.handle,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        },
+        0
+    );
+    let mut second = Instance(Command::new(app).arg(file).spawn().unwrap());
+    wait("file forwarded past the earlier notice", || {
+        second.0.try_wait().unwrap().is_some() && ui.text(TITLE) == tr("Файлы", "Files")
+    });
+    assert!(second.0.wait().unwrap().success());
+    // The primary is now active. BM_CLICK can be ignored by an inactive
+    // dialog, so close only our stale notice without changing foreground.
+    assert_eq!(owner(notice.handle), notice.pid);
+    assert_ne!(unsafe { PostMessageW(notice.handle, WM_CLOSE, 0, 0) }, 0);
+    wait("earlier notice closed", || {
+        stale.0.try_wait().unwrap().is_some()
+    });
+    assert!(stale.0.wait().unwrap().success());
+    println!("Extracted app: opened the subtitle file past an older error notice");
+    (child, ui)
+}
+
 fn files(app: &std::path::Path) {
     use std::fs;
     let stamp = std::time::SystemTime::now()
@@ -269,13 +331,13 @@ fn files(app: &std::path::Path) {
     fs::write(&subtitles, source).unwrap();
     let launch = |file: &std::path::Path| {
         let mut child = Instance(Command::new(app).arg(file).spawn().unwrap());
-        let ui = Window::open(&mut child.0);
+        let ui = Window::open::<TITLE>(&mut child.0);
         wait("a file selected at launch", || {
             ui.text(TITLE) == tr("Файлы", "Files")
         });
         (child, ui)
     };
-    let (mut child, ui) = launch(&subtitles);
+    let (mut child, ui) = open_through_notice(app, &subtitles);
     assert_eq!(ui.text(LANGUAGE), tr("Язык текста", "Text language"));
     assert_eq!(
         unsafe { IsWindowVisible(GetDlgItem(ui.handle, SOURCE_AUTO)) },
@@ -322,6 +384,8 @@ fn files(app: &std::path::Path) {
     };
     ui.click(EDIT);
     wait("first cue opened", || ui.text(ORIGINAL).contains("погода"));
+    assert_eq!(unsafe { IsWindowVisible(ui.child(CUE_RU)) }, 0);
+    assert_eq!(unsafe { IsWindowVisible(ui.child(CUE_EN)) }, 0);
     assert!(ui.text(TRANS).is_empty());
     ui.click(SUGGEST);
     wait("filling an untranslated cue", || {
@@ -523,6 +587,29 @@ fn files(app: &std::path::Path) {
     .unwrap();
     reopen(&timeline);
     wait("timed transcript", || ui.text(MATCHES) == "900 / 900");
+    // Issue Edit immediately, without waiting for the search debounce.
+    let replace_query = |text: &str| {
+        ui.send(QUERY, EM_SETSEL, 0, -1);
+        ui.send(QUERY, EM_REPLACESEL, 1, wide(text).as_ptr() as isize);
+    };
+    replace_query("Line 899");
+    ui.notify(WM_COMMAND, EDIT as u32);
+    wait("fast edit after search", || unsafe {
+        IsWindowVisible(ui.child(ORIGINAL)) != 0
+    });
+    assert_eq!(ui.text(PHRASE), "900 / 900");
+    assert_eq!(ui.text(ORIGINAL), "Line 899");
+    ui.click(DISCARD);
+    wait("back to filtered transcript", || unsafe {
+        IsWindowVisible(ui.child(QUERY)) != 0
+    });
+    replace_query("missing cue");
+    ui.notify(WM_COMMAND, EDIT as u32);
+    wait("empty search stays in the transcript", || {
+        ui.text(MATCHES) == "0 / 900"
+    });
+    assert_eq!(unsafe { IsWindowVisible(ui.child(ORIGINAL)) }, 0);
+    ui.send(QUERY, EM_SETSEL, 0, -1);
     let q = wide("line");
     ui.send(QUERY, EM_REPLACESEL, 1, q.as_ptr() as isize);
     wait("filtered timeline", || ui.text(MATCHES) == "450 / 900");
@@ -544,6 +631,74 @@ fn files(app: &std::path::Path) {
     ui.click(DISCARD);
     println!("Extracted app: locate and edit across search pages without audio OK");
     ui.exit(&mut child);
+
+    // Correct a detector mistake on one Auto cue. The adjacent Russian
+    // phrase, its manual translation and the original WAV stay unchanged.
+    let mixed = root.join("Conversation.dicktator");
+    let data = r#"{"version":2,"audio":true,"duration_ms":1000,
+    "tracks":[{"name":"Speaker","language":"auto"}],"cues":[
+    {"track":0,"start":100,"end":550,"language":"ru","original":"The weather is nice today.","translated":""},
+    {"track":0,"start":600,"end":950,"language":"ru","original":"Привет","translated":"Hi there!"}]}"#;
+    fs::write(&mixed, data).unwrap();
+    let (mut child, ui) = launch(&mixed);
+    ui.click(EDIT);
+    wait("detected language shown for the first cue", || {
+        ui.text(ORIGINAL).contains("weather") && ui.send(CUE_RU, BM_GETCHECK, 0, 0) == 1
+    });
+    let long = wide(&"я".repeat(9_000));
+    ui.send(TRANS, EM_REPLACESEL, 1, long.as_ptr() as isize);
+    wait("a valid long edit is not clipped", || {
+        ui.send(TRANS, WM_GETTEXTLENGTH, 0, 0) == 9_000
+    });
+    ui.click(RESET_PHRASE);
+    wait("previous text restored", || ui.text(TRANS).is_empty());
+    ui.click(CUE_EN);
+    wait("new translation direction", || {
+        ui.text(TRANS_LABEL).ends_with("RU")
+    });
+    ui.click(NEXT);
+    wait("neighbor still uses Russian", || {
+        ui.text(TRANS) == "Hi there!" && ui.send(CUE_RU, BM_GETCHECK, 0, 0) == 1
+    });
+    ui.click(PREVIOUS);
+    wait("English correction survived navigation", || {
+        ui.text(ORIGINAL).contains("weather") && ui.send(CUE_EN, BM_GETCHECK, 0, 0) == 1
+    });
+    ui.click(SUGGEST);
+    wait("translate in the corrected direction", || {
+        ui.text(TRANS).to_lowercase().contains("погод")
+    });
+    ui.click(SAVE_COPY);
+    wait("saving the corrected language", || {
+        ui.text(MESSAGE)
+            .contains(tr("Копия сохранена", "Copy saved"))
+    });
+    let label = ui.text(MESSAGE);
+    let name = label
+        .strip_prefix(tr("Копия сохранена · ", "Copy saved · "))
+        .unwrap();
+    assert!(name.starts_with("DickTator-") && name.ends_with(".dicktator"));
+    let edited = root.join(name);
+    let exports = edited.with_extension("");
+    for ext in ["txt", "srt", "vtt"] {
+        let en = fs::read_to_string(exports.join(format!("en.{ext}"))).unwrap();
+        let ru = fs::read_to_string(exports.join(format!("ru.{ext}"))).unwrap();
+        assert!(en.contains("weather") && en.contains("Hi there!") && !en.contains("Привет"));
+        assert!(
+            ru.to_lowercase().contains("погод") && ru.contains("Привет") && !ru.contains("weather")
+        );
+    }
+    ui.exit(&mut child);
+    let (mut child, ui) = launch(&edited);
+    ui.click(EDIT);
+    wait("language persisted on reopen", || {
+        ui.text(TRANS).to_lowercase().contains("погод") && ui.send(CUE_EN, BM_GETCHECK, 0, 0) == 1
+    });
+    ui.click(DISCARD);
+    ui.exit(&mut child);
+    assert_eq!(fs::read_to_string(&mixed).unwrap(), data);
+    assert_eq!(fs::read(&wave).unwrap(), pcm);
+    println!("Extracted app: corrected Auto language, translation and bilingual exports OK");
     fs::remove_dir_all(root).unwrap();
     println!("Extracted app: SRT, project launch, translations, manual edits and safe save OK");
 }

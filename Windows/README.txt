@@ -29,10 +29,16 @@ Translations и Licenses. Интернет, установщик и права �
    языках. До старта проверь разрешения и согласие участников.
 3. Во вкладке «Запись» выбери папку. По умолчанию это DickTator в «Музыке».
    Нажми «Записать» и дождись «Идёт запись». Пока видно «Подключаю…»,
-   можно отменить запуск на этой вкладке кнопкой «Стоп» или клавишей Esc.
+   можно прервать запуск на этой вкладке кнопкой «Отмена» или клавишей Esc.
+   Если источник ещё занят после отмены, подожди, пока драйвер его
+   освободит. Проверь устройство и нажми «Записать» ещё раз.
    Для каждой дорожки доступны уровень 25–200% и кнопка
    «Заглушить». Уровень и заглушение можно задать ещё до старта.
-   Они меняют только запись и распознавание. Заглушённый
+   Они меняют только запись и распознавание. При 200% амплитуда удваивается,
+   громкие пики могут исказиться. Для распознавания очень тихого голоса
+   движок может сам усилить звук. Это не меняет показания индикатора
+   или громкость в WAV. После остановки проверь, на каких дорожках
+   не было звука, а на каких не удалось распознать речь. Заглушённый
    источник остаётся подключённым, на дорожке будет тишина. Общая пауза
    вырезает отрезок из всех дорожек. После «Стоп» дождись завершения.
 4. В отдельной папке сеанса появятся WAV для каждого источника, tracks.txt
@@ -46,7 +52,9 @@ Translations и Licenses. Интернет, установщик и права �
    Для стереовхода оба канала сохраняются в одном WAV. Распознавание
    учитывает речь слева и справа. Для переноса копируй папку целиком.
 5. Вкладка «Субтитры» не сохраняет звук. Нажми «Поверх окон» для плавающих
-   титров. Сохрани нужный текст перед новой сессией или выходом.
+   титров. Если источников несколько, у каждого своя колонка с названием,
+   фразой и её переводом. Заглушённые дорожки скрыты. Сохрани нужный
+   текст перед блокировкой, сном, новой сессией или выходом.
 
 Прослушивание и правка
 • Открой session.dicktator на вкладке «Файлы» или перетащи проект в окно.
@@ -73,6 +81,8 @@ Translations и Licenses. Интернет, установщик и права �
   с учётом поиска и дорожки. Позиция звука сохранится. Нажми Ctrl+E,
   чтобы отредактировать найденную фразу.
 • «Правка» открывает редактор. Ctrl+[ и Ctrl+] переключают реплики.
+  Если «Авто» ошиблось, выбери RU или EN у оригинала. Изменится язык
+  только этой фразы. Введённый перевод сохранится.
   «Перевести пустые поля» сохраняет введённые переводы. Чтобы перевести
   фразу заново, очисти её перевод. Ctrl+S сохраняет копию без изменения
   исходных файлов и времени реплик. Новый проект рядом с записью использует
@@ -105,7 +115,8 @@ Translations и Licenses. Интернет, установщик и права �
 • Перед каждой новой фразой дождись «Слушаю». Если видишь
   «Скопируй и повтори», скопируй предыдущую фразу и снова зажми клавишу.
 • Если фокус или доступность поля нельзя подтвердить, скопируй текст вручную
-  в течение 30 секунд. Если видишь «Проверь вставку», сначала проверь поле.
+  в течение 30 секунд. В меню значка в трее в это время есть команда
+  «Скопировать диктовку». Если видишь «Проверь вставку», сначала проверь поле.
   Можно отключить автовставку. Диктовка не сохраняет аудиофайлы.
 • «Доступ к микрофону» открывает системные разрешения. Если клавиша занята,
   выбери другую. Перед переносом программы отключи запуск при входе.
@@ -144,10 +155,15 @@ Choose Compact view to return to dictation.
   entire default playback device. Check consent and disk space before
   starting. The default location is Music\DickTator.
 • Click Record and wait for the status to change to “Recording”. While
-  connecting, click Stop or press Esc on that tab to cancel. Pause removes
-  the interval. Stop finishes the recording.
+  connecting, click Cancel or press Esc on that tab. Pause removes
+  the interval. Stop finishes the recording. If a source is still busy after
+  cancellation, let the driver release it, then click Record again.
   Set gain (25–200%) and mute per source before or during capture. Both affect
-  only recording and recognition.
+  only recording and recognition. At 200% the amplitude doubles and loud
+  peaks can clip. Automatic boost for very quiet speech applies only to
+  recognition. Meters and WAV audio keep their original levels.
+  After stopping, check for tracks with no audio or with
+  sound but no recognized speech.
   Muted tracks stay connected and keep their timing with silence.
   Each session has a new folder with separate hourly WAV tracks, tracks.txt,
   and TXT, SRT and WebVTT files if speech was detected. For translated
@@ -158,7 +174,10 @@ Choose Compact view to return to dictation.
   Stereo microphone channels share one WAV. Speech on either side is used
   for recognition. Copy the entire session folder to move a project.
 • Captions. Live captions do not save audio. Always on top shows a
-  floating caption panel. Save text before starting over or quitting.
+  floating caption panel. With multiple sources, each has its own column
+  with the source name, original speech and translation. Muted tracks stay
+  hidden. Save captions before locking your PC, putting it to sleep,
+  starting over or quitting.
 • Files. Drop or select a media file, choose an audio stream if
   several are available, set its language and press Transcribe.
   WAV, MP3, FLAC and Opus are supported. M4A, MP4, MKV, WebM, Ogg, AIFF and
@@ -188,6 +207,8 @@ Choose Compact view to return to dictation.
   closest cue for the current search and track without moving playback.
   Press Ctrl+E to edit it.
 • Edit opens the editor. Ctrl+[ and Ctrl+] move between phrases.
+  If Auto chose the wrong language, select RU or EN beside the original
+  text. Only this phrase changes. Its existing translation is preserved.
   Choose Fill missing translations to translate empty fields. Clear a
   translation to generate it again. Ctrl+S saves a copy with the same timing.
   A new project next to the recording reuses its WAV files. The folder with
@@ -204,6 +225,7 @@ Choose Compact view to return to dictation.
   loads. If you see “Copy and press again”, copy the previous phrase before
   starting the next one. Turn off automatic insertion for manual copying.
   If the target is uncertain, copy the result within 30 seconds.
+  During that time, Copy dictation is also available in the tray menu.
   Check the editor first to avoid inserting twice.
 • Ctrl+1 through Ctrl+5 switch tabs. Ctrl+Enter starts or stops processing.
   Close or minimize to hide the window in the tray. Click its icon to restore.

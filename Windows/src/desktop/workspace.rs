@@ -6,7 +6,7 @@ use super::{
     files,
     layout::{self, *},
     loopback, paint,
-    project::{Project, timestamp},
+    project::{Captions, Project, timestamp},
     settings, target,
     transcript::Marker,
     ui::Ui,
@@ -38,7 +38,7 @@ fn allowed_during_dictation(id: i32, page: i32) -> bool {
         INPUT..=SECOND_APP | FIRST_LANG..=LAST_LANG | AUTO_LANE..=SOURCE_AUTO
         | MUTE..=LAST_MUTE | TRANSLATE | FLOAT | REMOVE..=LAST_REMOVE | ADD | REFRESH
         | AUDIO_STREAM | SOURCE_RU | SOURCE_EN | AUTO_LANGUAGE | SWAP
-        | TYPED | QUERY | ORIGINAL | TRANS | PAGE_RANGE | SOLO
+        | TYPED | QUERY | ORIGINAL | TRANS | CUE_RU | CUE_EN | PAGE_RANGE | SOLO
         | SEEK | START_SCRUB | CANCEL_SCRUB
         | TRAY_STOP | TRAY_PAUSE | CAP_PAUSE | CAP_STOP | CAP_CLOSE
     )
@@ -53,7 +53,7 @@ struct Rendered {
     status: String,
     progress: String,
     gains: [Option<(usize, u16)>; 3],
-    caption: Option<(String, String, bool)>,
+    caption: Option<Captions>,
 }
 
 impl Rendered {
@@ -199,7 +199,7 @@ impl Workspace {
         let Some(job) = self.jobs.get_mut(i) else {
             return false;
         };
-        if !job.can_stop() || job.session.as_ref().is_none_or(|s| s.studio.is_some()) {
+        if !job.connecting() {
             return false;
         }
         job.stop();
@@ -556,7 +556,13 @@ impl Workspace {
         if job.editor.is_some() {
             match id {
                 ORIGINAL | TRANS => {
-                    if notification == EN_CHANGE && !job.busy() && !job.translating_gaps() {
+                    if notification == EN_MAXTEXT {
+                        job.notice = tr(
+                            "Фраза слишком длинная. Вставлен только фрагмент. Сократи текст и проверь его перед сохранением.",
+                            "Only part of this phrase fit. Shorten it and check the text before saving.",
+                        ).into();
+                        self.render(ui, false);
+                    } else if notification == EN_CHANGE && !job.busy() && !job.translating_gaps() {
                         if let Some(editor) = &mut job.editor {
                             editor.read(ui);
                         }
@@ -565,6 +571,7 @@ impl Workspace {
                     }
                     return;
                 }
+                CUE_RU | CUE_EN if notification != BN_CLICKED => return,
                 PLAY | SOLO | SEEK | START_SCRUB | CANCEL_SCRUB => {}
                 _ => {
                     if job.editor_action(ui, id, capturing) {
@@ -584,6 +591,7 @@ impl Workspace {
                 }
             }
             LOCATE if job.search.expanded && job.reviewable() => {
+                job.apply_query(ui.read(QUERY));
                 let row = job.locate();
                 self.render(ui, true);
                 if let Some(row) = row {
@@ -594,9 +602,20 @@ impl Workspace {
                 return;
             }
             EDIT => {
-                let selected = ui.selected_phrase(&job.result);
-                if job.enter_editor(selected) {
+                // Ctrl+E may arrive before the queued EN_CHANGE or the filter
+                // timer. A selection in the old transcript has no meaning in
+                // the new results. Open their first match, if any.
+                let refreshed = job.search.expanded && job.apply_query(ui.read(QUERY));
+                let selected = if refreshed {
+                    0
+                } else {
+                    ui.selected_phrase(&job.result)
+                };
+                let opened = job.enter_editor(selected);
+                if opened || refreshed {
                     self.render(ui, true);
+                }
+                if opened {
                     ui.focus_text(ORIGINAL);
                 }
                 return;
@@ -781,7 +800,7 @@ impl Workspace {
             }
             ADD if job.three => job.swap_apps(),
             ADD if matches!(job.source[1], Some(Source::Application(_))) => {
-                job.three = true;
+                job.add_application();
                 self.render(ui, true);
                 self.discover(ui, true);
                 return;
@@ -952,17 +971,21 @@ impl Workspace {
             super::CAPTURE_STOP.replace(None);
         }
         let caption = stream.filter(|j| j.floating && j.capturing()).map(|j| {
-            let (a, b, waiting) = j.captions();
+            let panel = j.captions();
             paint::panel::signal(
                 ui.caption,
-                if waiting { Some(&j.signal.wave) } else { None },
+                if panel.waiting {
+                    Some(&j.signal.wave)
+                } else {
+                    None
+                },
                 j.mode == Mode::Record && !j.state.paused,
             );
-            (a, b, j.state.paused)
+            panel
         });
         if caption != self.rendered.caption {
-            if let Some((a, b, paused)) = &caption {
-                ui.captions(a, b, *paused);
+            if let Some(panel) = &caption {
+                ui.captions(panel, self.rendered.caption.as_ref());
             } else {
                 ui.hide_captions();
             }
@@ -970,10 +993,16 @@ impl Workspace {
         }
     }
 
+    pub fn displayed_captions(&self) -> Option<&Captions> {
+        self.rendered.caption.as_ref()
+    }
+
     pub fn restyle(&mut self, ui: &mut Ui) {
         self.read_editor(ui);
         let view = (!self.rendered.text.is_empty()).then(|| ui.transcript_view());
         ui.style();
+        // A DPI or contrast change can alter every caption rectangle.
+        self.rendered.caption = None;
         self.rendered.text.clear();
         self.render(ui, true);
         if let Some(view) = view {
@@ -1169,7 +1198,9 @@ fn controls(ui: &Ui, job: &Project) {
         ui.title(FOLDER, folder);
         ui.title(
             START,
-            if job.running {
+            if job.connecting() {
+                tr("Отмена", "Cancel")
+            } else if job.running {
                 tr("Стоп", "Stop")
             } else if mode == Mode::Record {
                 tr("Записать", "Record")
@@ -1385,7 +1416,7 @@ fn controls(ui: &Ui, job: &Project) {
     ui.title(
         EMPTY,
         if job.running {
-            if job.capturing() && !job.state.paused {
+            if job.capturing() && !job.state.paused && job.has_unmuted_source() {
                 tr("Ожидаю речь…", "Waiting for speech…")
             } else {
                 job.status()
@@ -1420,7 +1451,6 @@ mod tests {
     #[test]
     fn escape_while_connecting_cancels_only_the_visible_stream() {
         use crate::desktop::session::Session;
-        use std::sync::atomic::Ordering;
 
         let ui = Ui::create().unwrap();
         let mut studio = Workspace::new(&ui);
@@ -1432,16 +1462,19 @@ mod tests {
         studio.jobs[i].running = true;
         studio.jobs[i].session = Some(session);
         assert!(!studio.cancel_connecting(&ui));
-        assert!(!stop.load(Ordering::Acquire));
+        assert!(stop.get().is_none());
         studio.compact = false;
         studio.page = LIVE;
         studio.render(&ui, true);
         assert_eq!(studio.status(), Some(tr("Подключаю…", "Connecting…")));
         assert_eq!(ui.read(EMPTY), tr("Подключаю…", "Connecting…"));
+        assert_eq!(ui.read(START), tr("Отмена", "Cancel"));
+        assert!(studio.jobs[i].connecting());
         assert!(studio.cancel_connecting(&ui));
-        assert!(stop.load(Ordering::Acquire));
+        assert!(stop.get().is_some());
         assert_eq!(studio.status(), Some(tr("Завершаю…", "Finishing…")));
         assert_eq!(ui.read(EMPTY), tr("Завершаю…", "Finishing…"));
+        assert!(!studio.jobs[i].connecting());
         assert!(!studio.cancel_connecting(&ui));
         assert!(ready.send(Err("cancelled")).is_ok());
         studio.jobs[i].tick();
@@ -1522,7 +1555,6 @@ mod tests {
     #[test]
     fn text_translation_during_dictation_never_retargets_or_opens_a_capture() {
         use crate::desktop::{CAPTURE_STOP, session::Session};
-        use std::sync::atomic::Ordering;
 
         let ui = Ui::create().unwrap();
         let mut studio = Workspace::new(&ui);
@@ -1550,7 +1582,7 @@ mod tests {
         studio.jobs[i].running = true;
         studio.jobs[i].session = Some(session);
         studio.action(&ui, PROCESS, BN_CLICKED, true);
-        assert!(stop.load(Ordering::Acquire));
+        assert!(stop.get().is_some());
         assert!(!studio.streaming());
         assert!(CAPTURE_STOP.with_borrow(Option::is_none));
         assert_eq!(unsafe { GetFocus() }, focus);

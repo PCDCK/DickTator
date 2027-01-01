@@ -88,15 +88,15 @@ import Foundation
       defer { fifo_destroy(ring) }
       fifo_enable(ring, false)
       for _ in 0..<80 {
-        fifo_push_tap(ring, buffer.audioBufferList, 1)
-        fifo_push_at(ring, buffer.audioBufferList, 64, 2)
+        fifo_push_tap(ring, buffer.audioBufferList, 1, false)
+        fifo_push_at(ring, buffer.audioBufferList, 64, 2, false)
       }
       precondition(fifo_count(ring) == 0 && !fifo_failed(ring))
       fifo_enable(ring, true)
       var samples = [Float](repeating: 0, count: 128)
-      fifo_push_tap(ring, buffer.audioBufferList, 17_000_000_001)
+      fifo_push_tap(ring, buffer.audioBufferList, 17_000_000_001, false)
       var time: UInt64 = 0
-      precondition(!fifo_failed(ring) && fifo_read_pcm(ring, &samples, 64, &time) == 64)
+      precondition(!fifo_failed(ring) && fifo_read_pcm(ring, &samples, 64, &time, nil) == 64)
       precondition(time == 17_000_000_001)
       precondition(samples == (0..<64).flatMap { [Float($0), -Float($0)] })
     }
@@ -141,6 +141,21 @@ import Foundation
     }
     precondition(position == total)
     print("AVAudioEngine offline render OK · \(position) stereo frames")
+  }
+
+  static func checkEmptyInputs(_ assets: URL) throws {
+    let tracks = ["Off", "Quiet", "Signal"].map { StudioTrack(name: $0, language: "auto") }
+    let config = StudioConfig(mode: "live", tracks: tracks, translate: false, initialGain: [0, 100, 100])
+    let session = try StudioSession(config, resources: assets)
+    for (i, level) in [Float(0.3), 0, 0.001].enumerated() {
+      let packet = [Float](repeating: level, count: 320)
+      precondition(session.feed(i, rate: 16000, channels: 1, pcm: packet, count: packet.count))
+    }
+    session.stop()
+    let result = try wait(session)
+    precondition(result.count == 0 && result.folder == nil)
+    precondition(result.meters.map(\.issue) == [.muted, .silent, .unrecognized])
+    print("Live input feedback OK · muted, no signal and signal without words")
   }
 
   static func checkMix(_ assets: URL, _ out: URL, _ tracks: [StudioTrack]) throws {
@@ -207,6 +222,14 @@ import Foundation
     print("Mixer OK · 50%, mute and 200%, second track unchanged")
   }
 
+  static func waitForRelease(_ sources: [StudioSource]) {
+    let limit = DispatchTime.now() + 5
+    while (try? StudioCapture.checkAvailable(sources)) == nil && DispatchTime.now() < limit {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    precondition((try? StudioCapture.checkAvailable(sources)) != nil)
+  }
+
   static func checkDeniedAudio(_ root: URL, _ tracks: [StudioTrack]) {
     final class DeniedInput: StudioInput {
       var stopped = false
@@ -231,6 +254,7 @@ import Foundation
     }
     let until = Date().addingTimeInterval(5)
     while !failed && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    waitForRelease([.system])
     precondition(failed && device.stopped && !FileManager.default.fileExists(atPath: output.path))
     print("System audio denial · no microphone, buffered audio or files")
   }
@@ -241,29 +265,52 @@ import Foundation
       let pipe: StudioPipe
       let buffer: AVAudioPCMBuffer
       var activateDevice: () throws -> Void = {}
-      var stopped = false
+      var beforeAttach: ((StudioSession) -> Void)?
+      var checkDevice: () throws -> Void = {}
+      var closeDevice: () -> Void = {}
+      var prepared = false
+      var stops = 0
+      var stopped: Bool { stops > 0 }
       init(_ index: Int) throws {
-        pipe = try StudioPipe(index: index, rate: 48_000, channels: 1)
+        let channels: AVAudioChannelCount = index == 0 ? 1 : 2
+        pipe = try StudioPipe(index: index, rate: 48_000, channels: channels)
         buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000,
-                                                          channels: 1)!, frameCapacity: 480)!
+                                                          channels: channels)!, frameCapacity: 480)!
         buffer.frameLength = 480
       }
       func packet(_ marker: Float) {
-        buffer.floatChannelData![0].update(repeating: marker, count: 480)
-        pipe.push(buffer.audioBufferList, frames: 480)
+        let samples = buffer.floatChannelData!
+        samples[0].update(repeating: marker, count: 480)
+        if buffer.format.channelCount == 1 {
+          pipe.push(buffer.audioBufferList, frames: 480)
+        } else {
+          // A distinct right channel exposes swaps, duplication and downmixing.
+          for i in 0..<480 { samples[1][i] = i < 240 ? -marker : marker / 2 }
+          pipe.pushTap(buffer.audioBufferList)
+        }
       }
       func prepare() {
+        prepared = true
         for _ in 0..<80 { packet(0.125) }
         precondition(pipe.received == 0)
       }
       func activate() throws { try activateDevice() }
       func attach(_ session: StudioSession) {
+        beforeAttach?(session)
         pipe.attach(session)
         packet(0.25)
-        precondition(pipe.received == 1)
+        precondition(pipe.received == (beforeAttach == nil ? 1 : 0))
       }
-      func check() {}
-      func stop() { pipe.finish(); stopped = true }
+      func check() throws { try checkDevice() }
+      func stop() { closeDevice(); pipe.finish(); stops += 1 }
+    }
+    func response(_ value: @autoclosure () -> Result<StudioSession, Error>?) -> Result<StudioSession, Error> {
+      let limit = DispatchTime.now() + 5
+      while value() == nil && DispatchTime.now() < limit {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      guard let outcome = value() else { fatalError("Timed out opening synthetic devices") }
+      return outcome
     }
     for scenario in ["cancel", "fail", "ready"] {
       let output = folder.appendingPathComponent("group-" + scenario)
@@ -280,28 +327,135 @@ import Foundation
       capture.start(config: config, sources: [.microphone("fixture"), .system], resources: assets) {
         outcome = $0
       }
-      let limit = Date().addingTimeInterval(5)
-      while outcome == nil && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-      guard let outcome else { fatalError("Timed out opening synthetic devices") }
+      let result = response(outcome)
       if scenario != "ready" {
-        guard case .failure = outcome else { fatalError("Unexpected recording during setup") }
+        guard case .failure = result else { fatalError("Unexpected recording during setup") }
+        waitForRelease([.microphone("fixture"), .system])
         precondition(inputs.allSatisfy { $0.stopped && $0.pipe.received == 0 })
         precondition(!FileManager.default.fileExists(atPath: output.path))
         continue
       }
-      let session = try outcome.get()
+      let session = try result.get()
       capture.stop()
       let state = try wait(session)
-      let result = URL(fileURLWithPath: state.folder!)
-      for name in ["track-01.wav", "track-02.wav"] {
-        let wave = try AVAudioFile(forReading: result.appendingPathComponent(name))
+      waitForRelease([.microphone("fixture"), .system])
+      let project = URL(fileURLWithPath: state.folder!)
+      for (name, channels) in [("track-01.wav", 1), ("track-02.wav", 2)] {
+        let wave = try AVAudioFile(forReading: project.appendingPathComponent(name))
+        precondition(Int(wave.processingFormat.channelCount) == channels)
         let buffer = AVAudioPCMBuffer(pcmFormat: wave.processingFormat, frameCapacity: UInt32(wave.length))!
         try wave.read(into: buffer)
-        let pcm = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
-        precondition(pcm.filter { $0 != 0 } == [Float](repeating: 0.25, count: 480))
+        withExtendedLifetime(buffer) {
+          let left = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+          precondition(left.filter { $0 != 0 } == [Float](repeating: 0.25, count: 480))
+          if channels == 2 {
+            let right = UnsafeBufferPointer(start: buffer.floatChannelData![1], count: left.count)
+            precondition(zip(left, right).allSatisfy { ($0.0 == 0) == ($0.1 == 0) })
+            let expected = [Float](repeating: -0.25, count: 240) + [Float](repeating: 0.125, count: 240)
+            precondition(right.filter { $0 != 0 } == expected)
+          }
+        }
       }
     }
     print("Capture setup · no early samples, no files on cancellation or failure, first packets intact")
+    print("Capture channels · mono preserved, distinct left and right markers aligned in stereo WAV")
+
+    // A tap constructor is stuck before prepare(). Its canceled group must
+    // not reserve the unopened microphone or interrupt a new capture on it.
+    let opening = DispatchSemaphore(value: 0), answer = DispatchSemaphore(value: 0)
+    let old = try Device(1), current = try Device(0)
+    let stalled = StudioCapture { source, index in
+      precondition(source == .system && index == 1)
+      opening.signal()
+      precondition(answer.wait(timeout: .now() + 10) == .success)
+      return old
+    }
+    let abandoned = folder.appendingPathComponent("stalled")
+    let config = StudioConfig(mode: "record", tracks: tracks, translate: false, output: abandoned.path)
+    var pending: Result<StudioSession, Error>?
+    stalled.start(config: config, sources: [.microphone("fixture"), .system], resources: assets) {
+      pending = $0
+    }
+    precondition(opening.wait(timeout: .now() + 3) == .success && stalled.cancelPreparation())
+    let active = StudioCapture { _, _ in current }
+    var ready: Result<StudioSession, Error>?
+    let next = StudioConfig(mode: "record", tracks: [tracks[0]], translate: false,
+                            output: folder.appendingPathComponent("independent").path)
+    active.start(config: next, sources: [.microphone("fixture")], resources: assets) { ready = $0 }
+    let session = try response(ready).get()
+    answer.signal()
+    guard case .failure(let error) = response(pending), error as? StudioCaptureIssue == .cancelled else {
+      fatalError("Canceled tap unexpectedly started")
+    }
+    waitForRelease([.system])
+    precondition(old.stopped && !old.prepared && !FileManager.default.fileExists(atPath: abandoned.path))
+    precondition(current.pipe.received == 1 && !current.stopped)
+    try StudioCapture.checkAvailable([.system])
+    active.stop()
+    let state = try wait(session)
+    waitForRelease([.microphone("fixture")])
+    let wave = try AVAudioFile(forReading: URL(fileURLWithPath: state.folder!).appendingPathComponent("track-01.wav"))
+    precondition(state.error.isEmpty && wave.length >= 480)
+    print("Capture retry · independent input recorded while a canceled tap returned late")
+
+    // Stall a device after the first tap is live. Stop must seal every
+    // producer and finish the project before the driver is allowed to return.
+    for stage in ["attach", "check", "stop"] {
+      let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+      let block = {
+        entered.signal()
+        precondition(resume.wait(timeout: .now() + 10) == .success)
+      }
+      let mic = try Device(0), tap = try Device(1)
+      var attaching: StudioSession?
+      switch stage {
+      case "attach": mic.beforeAttach = { attaching = $0; block() }
+      case "check": tap.checkDevice = { block(); throw StudioCaptureIssue.changed }
+      default: mic.closeDevice = block
+      }
+      let capture = StudioCapture { _, index in index == 0 ? mic : tap }
+      let sources: [StudioSource] = [.microphone("fixture"), .system]
+      let config = StudioConfig(mode: "record", tracks: tracks, translate: false,
+                                output: folder.appendingPathComponent("blocked-" + stage).path)
+      var started: Result<StudioSession, Error>?
+      capture.start(config: config, sources: sources, resources: assets) {
+        precondition(started == nil)
+        started = $0
+      }
+      if stage != "stop" { precondition(entered.wait(timeout: .now() + 5) == .success) }
+      let live = try attaching ?? response(started).get()
+      tap.packet(0.375)
+      var completions: [Int] = []
+      capture.stop { completions.append(1) }
+      capture.stop { completions.append(2) }
+      live.inputLink?.changed() // A configuration notification queued before the user stopped.
+      if stage == "stop" { precondition(entered.wait(timeout: .now() + 3) == .success) }
+      for _ in 0..<80 { mic.packet(0.75); tap.packet(0.75) }
+      precondition(tap.pipe.received == 2 && mic.pipe.received == (stage == "attach" ? 0 : 1))
+      let deadline = DispatchTime.now() + 5
+      var end = try live.snapshot()
+      while (!end.done || completions.count < 2) && DispatchTime.now() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        end = try live.snapshot()
+      }
+      precondition(end.done && end.error.isEmpty && completions == [1, 2])
+      let received = try response(started).get()
+      precondition(received === live)
+      precondition((try? StudioCapture.checkAvailable([.system])) == nil)
+      let file = try AVAudioFile(forReading: URL(fileURLWithPath: end.folder!).appendingPathComponent("track-02.wav"))
+      let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: UInt32(file.length))!
+      try file.read(into: pcm)
+      withExtendedLifetime(pcm) {
+        let frames = UnsafeBufferPointer(start: pcm.floatChannelData![0], count: Int(pcm.frameLength))
+        let expected = [Float](repeating: 0.25, count: 480) + [Float](repeating: 0.375, count: 480)
+        precondition(frames.filter { $0 != 0 } == expected)
+      }
+      resume.signal()
+      waitForRelease(sources)
+      precondition(mic.stops == 1 && tap.stops == 1 && tap.pipe.received == 2)
+      if stage == "attach" { precondition(mic.pipe.received == 0) }
+      print("Blocked \(stage) · 960 accepted frames intact, no post-stop packets, one close per device")
+    }
   }
 
   static func main() {
@@ -346,6 +500,7 @@ import Foundation
     checkDeniedAudio(temp, [ru, en])
     try checkDeviceBarrier(assets, temp, [ru, en])
     try checkMix(assets, temp, [ru, en])
+    try checkEmptyInputs(assets)
     for (track, source, key) in [
       (ru, "Сегодня хорошая погода.", "weather"), (en, "The weather is nice today.", "погод")
     ] {
@@ -410,6 +565,7 @@ import Foundation
     if hasSpeech {
       let cues = try session.cues()
       precondition(Set(cues.map(\.track)) == [0, 1])
+      precondition(result.meters.allSatisfy { $0.issue == nil })
       for track in 0...1 {
         let indices = cues.indices.filter { cues[$0].track == track }
         let last = indices.last!
@@ -435,7 +591,7 @@ import Foundation
       precondition(unchanged == original)
       print("Correction saved and playable. Original unchanged.")
     } else {
-      precondition(result.count == 0)
+      precondition(result.count == 0 && result.meters.map(\.issue) == [.silent, .silent])
     }
     print("Studio OK · real models, RU ↔ EN, pause, FIFO, \(mono.length) frames, \(result.count) cues")
   }

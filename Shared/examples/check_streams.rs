@@ -3,8 +3,12 @@
 //! polarity on the right to check the speech mix. Run from the repository root:
 //! cargo run --manifest-path Shared/Cargo.toml --release --example check_streams -- DIR 60
 //! DIR must contain ru.pcm and en.pcm in 16 kHz mono s16le. Use 3660 seconds
-//! to cross the hour boundary. Budget about 1.5 GB per hour.
-use dicktator_core::studio::{Assets, Config, Mode, SpeechModel, Studio, Track};
+//! to cross the hour boundary. Budget about 1.5 GB per hour. Append --auto
+//! to alternate RU and EN every ten seconds on each independent input.
+use dicktator_core::{
+    studio::{AUTO, Assets, Config, Cue, Mode, Playback, SpeechModel, Studio, Track},
+    translation::text_language,
+};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -31,40 +35,136 @@ fn recovery_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn language(first: &'static str, turn: u64) -> &'static str {
+    match (first, turn % 2) {
+        (_, 0) => first,
+        ("ru", _) => "en",
+        _ => "ru",
+    }
+}
+
+// Cues can split or join within a sentence. Check the languages by
+// audio time, including all complete turns on both sides of an hour.
+fn check_turns(cues: &[Cue], track: usize, length: u64) {
+    let first = u64::from(track == 2); // the third input starts muted
+    let mut heard = vec![false; (length / PERIOD) as usize];
+    for cue in cues.iter().filter(|cue| cue.track == track) {
+        let turn = (cue.start + cue.end) / 2 / PERIOD;
+        assert!(turn >= first, "speech during mute on track {}", track + 1);
+        if let Some(present) = heard.get_mut(turn as usize) {
+            let expected = language(SOURCES[track].2, turn);
+            assert_eq!(
+                cue.language.map(|s| s.code()),
+                Some(expected),
+                "track {}, turn {}",
+                track + 1,
+                turn + 1
+            );
+            // The synthetic scripts have no borrowed names or numbers.
+            // Check the actual text even if the acoustic label was right.
+            assert_eq!(
+                text_language(&cue.original),
+                Some(expected),
+                "original on track {}, turn {}",
+                track + 1,
+                turn + 1
+            );
+            assert_eq!(
+                text_language(&cue.translated),
+                Some(language(expected, 1)),
+                "translation on track {}, turn {}",
+                track + 1,
+                turn + 1
+            );
+            *present = true;
+        }
+    }
+    for (turn, present) in heard.iter().enumerate().skip(first as usize) {
+        assert!(
+            present,
+            "missing speech on track {}, turn {}",
+            track + 1,
+            turn + 1
+        );
+    }
+    println!(
+        "Track {} · {} bilingual turns verified",
+        track + 1,
+        heard.len() - first as usize
+    );
+}
+
+// Check the mix and each solo path across every complete rollover.
+// The third synthetic voice starts two seconds after the split.
+fn check_hourly_seeks(project: &Studio, duration_ms: u64) {
+    const FRAMES_PER_MS: usize = Playback::RATE as usize / 1000;
+    const LEAD_MS: u64 = 417;
+    const LEAD: usize = LEAD_MS as usize * FRAMES_PER_MS;
+    const BLOCK_MS: usize = 125;
+    const BLOCK: usize = BLOCK_MS * FRAMES_PER_MS;
+    for split in (HOUR..duration_ms.saturating_sub(4_000)).step_by(HOUR as usize) {
+        for track in std::iter::once(None).chain((0..SOURCES.len()).map(Some)) {
+            let mut sequential = project.playback(split - LEAD_MS, track).unwrap();
+            let mut direct = project.playback(split, track).unwrap();
+            let mut lead = vec![0.; LEAD * Playback::CHANNELS];
+            assert_eq!(sequential.read(&mut lead).unwrap(), LEAD);
+            let mut left = vec![0.; BLOCK * Playback::CHANNELS];
+            let mut right = vec![0.; left.len()];
+            for _ in 0..4_000 / BLOCK_MS {
+                assert_eq!(sequential.read(&mut left).unwrap(), BLOCK);
+                assert_eq!(direct.read(&mut right).unwrap(), BLOCK);
+                assert!(left == right, "seek at {split} ms, track {track:?}");
+            }
+        }
+        println!("Sample-exact seek at {split} ms · mix and all tracks");
+    }
+}
+
 fn main() {
     let folder = PathBuf::from(env::args_os().nth(1).expect("synthetic speech directory"))
         .canonicalize()
         .unwrap();
     let seconds = env::args().nth(2).map_or(60, |s| s.parse::<u64>().unwrap());
     assert!((20..=86_400).contains(&seconds));
+    let auto = match env::args().nth(3).as_deref() {
+        None => false,
+        Some("--auto") => true,
+        _ => panic!("expected --auto after duration"),
+    };
+    let cycle_ms = if auto { 2 * PERIOD } else { PERIOD };
     let mut tracks = Vec::new();
     let mut samples = Vec::new();
     for (i, (rate, channels, lang)) in SOURCES.into_iter().enumerate() {
-        let input = fs::read(folder.join(format!("{lang}.pcm"))).unwrap();
-        let speech: Vec<_> = input
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.)
-            .collect();
-        assert!(!speech.is_empty());
-        let frames = rate as usize * PERIOD as usize / 1000;
-        let shift = rate as usize * i;
-        let mut cycle = vec![0.; frames * channels];
-        for frame in shift..frames {
-            let at = (frame - shift) * 16000 / rate as usize;
-            if at >= speech.len() {
-                break;
+        let mut cycle = Vec::new();
+        for turn in 0..cycle_ms / PERIOD {
+            let voice = language(lang, turn);
+            let input = fs::read(folder.join(format!("{voice}.pcm"))).unwrap();
+            let speech: Vec<_> = input
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.)
+                .collect();
+            assert!(!speech.is_empty());
+            let frames = rate as usize * PERIOD as usize / 1000;
+            let shift = rate as usize * i;
+            let mut block = vec![0.; frames * channels];
+            for frame in shift..frames {
+                let at = (frame - shift) * 16000 / rate as usize;
+                if at >= speech.len() {
+                    break;
+                }
+                block[frame * channels..(frame + 1) * channels].fill(speech[at]);
+                if i == 2 {
+                    block[frame * channels + 1] = -speech[at];
+                }
             }
-            cycle[frame * channels..(frame + 1) * channels].fill(speech[at]);
-            if i == 2 {
-                cycle[frame * channels + 1] = -speech[at];
-            }
+            cycle.extend(block);
         }
         samples.push(cycle);
         tracks.push(Track {
             name: format!("Test {}", i + 1),
-            language: lang.into(),
+            language: if auto { AUTO } else { lang }.into(),
         });
     }
     let session = Studio::start(
@@ -115,7 +215,7 @@ fn main() {
             if i == 2 && ms % PERIOD >= 8000 {
                 continue;
             }
-            let offset = (ms % PERIOD) as usize * rate as usize / 1000 * channels;
+            let offset = (ms % cycle_ms) as usize * rate as usize / 1000 * channels;
             let count = STEP as usize * rate as usize / 1000 * channels;
             assert!(
                 session.feed_timed(
@@ -193,6 +293,9 @@ fn main() {
     for (i, (rate, channels, _)) in SOURCES.into_iter().enumerate() {
         let count = cues.iter().filter(|cue| cue.track == i).count();
         assert!(count > 0);
+        if auto {
+            check_turns(&cues, i, length);
+        }
         let mut frames = 0u64;
         for part in 1..=state.duration_ms.div_ceil(HOUR) {
             let suffix = if part == 1 {
@@ -216,6 +319,7 @@ fn main() {
             i + 1
         );
     }
+    check_hourly_seeks(&reopened, state.duration_ms);
     for start in [
         state.duration_ms.saturating_sub(10_000),
         HOUR - 1500,

@@ -1,6 +1,6 @@
 //! Capture metadata only. Automatic insertion never uses the clipboard and
 //! consumes the target, including on timeout or a partial write.
-use super::{Com, wide};
+use super::{Com, driver::Access, wide};
 use std::{ptr, sync::mpsc, thread, time::Duration};
 use windows::Win32::{
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -107,13 +107,21 @@ struct Check {
 }
 
 impl Check {
-    fn start() -> Self {
+    fn start() -> Option<Self> {
+        // A previous provider can still be blocked after its target was
+        // dropped. Dictation stays available with an explicit manual copy.
+        let lease = Access::Automation.reserve().ok()?;
         let (request, wait) = mpsc::sync_channel(0);
         let (reply, result) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = reply.send(verify_automation(wait).unwrap_or(false));
-        });
-        Self { request, result }
+        thread::Builder::new()
+            .name("check-target".into())
+            .spawn(move || {
+                let approved = verify_automation(wait).unwrap_or(false);
+                drop(lease);
+                let _ = reply.send(approved);
+            })
+            .ok()?;
+        Some(Self { request, result })
     }
 
     fn approved(self) -> bool {
@@ -200,7 +208,7 @@ impl Target {
                 Editor::Native(Selection::native(focus.field)?)
             }
             "" => return None,
-            _ if allow_automation => Editor::Automation(Check::start()),
+            _ if allow_automation => Editor::Automation(Check::start()?),
             _ => return None,
         };
         Some(Self {

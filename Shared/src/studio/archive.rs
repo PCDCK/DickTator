@@ -176,7 +176,9 @@ impl Studio {
             stop: AtomicBool::new(true),
             clock: Mutex::new(Clock {
                 start: None,
+                end: None,
                 before: Duration::ZERO,
+                history: Default::default(),
                 gains: vec![],
             }),
         });
@@ -198,7 +200,10 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::export::{Wave, create_folder};
+    use crate::studio::{
+        Correction,
+        export::{Wave, create_folder},
+    };
     use std::fs;
     fn example() -> (Vec<Track>, Vec<Cue>) {
         (
@@ -312,8 +317,9 @@ mod tests {
         assert_eq!(studio.cues(), cues);
         let copy = studio
             .revise(
-                &[crate::studio::Correction {
+                &[Correction {
                     index: 1,
+                    language: None,
                     original: "Спасибо!".into(),
                     translated: "Thanks!".into(),
                 }],
@@ -353,6 +359,65 @@ mod tests {
             .remove("language");
         fs::write(&file, missing.to_string()).unwrap();
         assert!(Studio::open_project(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn language_only_revision_reroutes_the_auto_cue_in_every_export() {
+        use crate::studio::SpokenLanguage::{English, Russian};
+        let dir = create_folder(&std::env::temp_dir()).unwrap();
+        let (mut tracks, mut cues) = example();
+        tracks.push(Track {
+            name: "Call".into(),
+            language: "auto".into(),
+        });
+        cues.push(Cue {
+            track: 1,
+            start: 40,
+            end: 80,
+            language: Some(English),
+            original: "Спасибо".into(),
+            translated: "Thanks".into(),
+        });
+        // Keep both languages present before and after the correction.
+        cues.push(Cue {
+            track: 1,
+            start: 80,
+            end: 100,
+            language: Some(Russian),
+            original: "Пока".into(),
+            translated: "Bye".into(),
+        });
+        export::save(&dir, Mode::Live, &tracks, &cues, 100).unwrap();
+        let project = Studio::open_project(&dir.join(NAME)).unwrap();
+        let edits: [Correction; 1] = serde_json::from_str(
+            r#"[{"index":1,"language":"ru","original":"Спасибо","translated":"Thanks"}]"#,
+        )
+        .unwrap();
+        let fixed = Correction {
+            index: 0,
+            language: Some(Russian),
+            original: cues[0].original.clone(),
+            translated: cues[0].translated.clone(),
+        };
+        assert!(project.revise(&[fixed], Some(&dir)).is_err());
+        let copy = project.revise(&edits, Some(&dir)).unwrap();
+        assert_eq!(Studio::open_project(&dir.join(NAME)).unwrap().cues(), cues);
+        cues[1].language = Some(Russian);
+        assert_eq!(project.cues(), cues);
+        assert_eq!(project.snapshot().recent, cues);
+        assert_eq!(Studio::open_project(&copy.join(NAME)).unwrap().cues(), cues);
+        assert!(project.revise(&edits, Some(&dir)).is_err());
+        for ext in ["txt", "srt", "vtt"] {
+            for (lang, old, new) in [("ru", "Thanks", "Спасибо"), ("en", "Спасибо", "Thanks")]
+            {
+                let name = format!("{lang}.{ext}");
+                let before = fs::read_to_string(dir.join(&name)).unwrap();
+                let after = fs::read_to_string(copy.join(&name)).unwrap();
+                assert!(before.contains(old), "{name}");
+                assert_eq!(after, before.replace(old, new), "{name}");
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

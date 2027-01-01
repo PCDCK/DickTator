@@ -7,7 +7,7 @@ use super::{
     ui::Ui,
 };
 use crate::interface::tr;
-use dicktator_core::studio::{Correction, Cue, Mode, SuggestionJob};
+use dicktator_core::studio::{Correction, Cue, Mode, SpokenLanguage, SuggestionJob};
 use std::{collections::BTreeMap, sync::mpsc, thread};
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
 
@@ -33,9 +33,42 @@ impl Editor {
         self.set(self.index, original, translated);
     }
 
+    pub fn detected(&self) -> bool {
+        self.cues[self.index].language.is_some()
+    }
+
     fn set(&mut self, index: usize, original: String, translated: String) {
+        // Ordinary typing and "fill missing translations" must retain the
+        // direction selected for this specific cue, even after navigation.
+        let language = self.changes.get(&index).and_then(|c| c.language);
+        self.patch(index, original, translated, language);
+    }
+
+    fn correct_language(&mut self, language: SpokenLanguage) {
+        let i = self.index;
+        let cue = &self.cues[i];
+        let Some(previous) = cue.language else { return };
+        let (original, translated) = self.changes.remove(&i).map_or_else(
+            || (cue.original.clone(), cue.translated.clone()),
+            |c| (c.original, c.translated),
+        );
+        self.patch(
+            i,
+            original,
+            translated,
+            (previous != language).then_some(language),
+        );
+    }
+
+    fn patch(
+        &mut self,
+        index: usize,
+        original: String,
+        translated: String,
+        language: Option<SpokenLanguage>,
+    ) {
         let cue = &self.cues[index];
-        if original == cue.original && translated == cue.translated {
+        if language.is_none() && original == cue.original && translated == cue.translated {
             self.changes.remove(&index);
         } else {
             self.changes.insert(
@@ -44,12 +77,18 @@ impl Editor {
                     index,
                     original,
                     translated,
+                    language,
                 },
             );
         }
     }
 
     pub fn read(&mut self, ui: &Ui) {
+        // A hidden editor can finish translating before its locked fields
+        // are repainted. Only an editable pair can hold newer user input.
+        if !ui.enabled(ORIGINAL) || !ui.enabled(TRANS) {
+            return;
+        }
         let read = |id| ui.read(id).replace("\r\n", "\n");
         self.update(read(ORIGINAL), read(TRANS));
         self.changed(ui);
@@ -70,14 +109,27 @@ impl Editor {
         let locked = job.busy() || self.translation.is_some();
         let cue = &self.cues[i];
         let track = &job.tracks[cue.track];
-        let ru = cue.source_language(track) == "ru";
+        let source = self
+            .changes
+            .get(&i)
+            .and_then(|c| c.language)
+            .or(cue.language);
+        let ru = source.map_or_else(|| track.language == "ru", |l| l == SpokenLanguage::Russian);
+        if self.detected() {
+            ui.check(CUE_RU, ru);
+            ui.check(CUE_EN, !ru);
+            ui.enable(CUE_RU, !locked);
+            ui.enable(CUE_EN, !locked);
+        }
         ui.title(HEADER, tr("Правка фраз", "Edit cues"));
         ui.title(PHRASE, &format!("{} / {}", i + 1, self.cues.len()));
         ui.title(REPLAY, &timestamp(cue.start));
         ui.title(SPEAKER, &track.name);
         ui.title(
             ORIGINAL_LABEL,
-            if ru {
+            if self.detected() {
+                tr("Оригинал", "Original")
+            } else if ru {
                 tr("Оригинал · RU", "Original · RU")
             } else {
                 tr("Оригинал · EN", "Original · EN")
@@ -203,13 +255,13 @@ impl Project {
         let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
             return false;
         };
-        let cues = studio.cues();
-        if cues.is_empty() {
-            return false;
-        }
-        let Some(index) = self.search.original(selection, cues.len()) else {
+        let Some(index) = self.search.original(selection, self.state.count) else {
             return false;
         };
+        let cues = studio.cues();
+        if index >= cues.len() {
+            return false;
+        }
         self.search.expanded = true;
         self.editor = Some(Editor {
             cues,
@@ -245,7 +297,9 @@ impl Project {
         let Some(editor) = &mut self.editor else {
             return false;
         };
-        if matches!(id, PREVIOUS | NEXT | REPLAY | DISCARD) && editor.translation.is_none() {
+        if matches!(id, PREVIOUS | NEXT | REPLAY | DISCARD | CUE_RU | CUE_EN)
+            && editor.translation.is_none()
+        {
             editor.read(ui);
         }
         match id {
@@ -256,6 +310,14 @@ impl Project {
             NEXT if editor.index + 1 < editor.cues.len() => {
                 let index = editor.index + 1;
                 self.go_to(index);
+            }
+            CUE_RU | CUE_EN if editor.detected() => {
+                editor.correct_language(if id == CUE_RU {
+                    SpokenLanguage::Russian
+                } else {
+                    SpokenLanguage::English
+                });
+                self.notice.clear();
             }
             RESET_PHRASE => {
                 editor.changes.remove(&editor.index);
@@ -394,6 +456,79 @@ mod tests {
         job.suspend();
         assert_eq!(job.position, 0);
         assert!(job.search.query.is_empty());
+    }
+
+    #[test]
+    fn returning_from_the_tray_keeps_the_translation_that_finished_while_hidden() {
+        let ui = Ui::create().unwrap();
+        assert!(ui.prepare_studio(FILE) && ui.prepare_review());
+        let mut job = Project::new(Mode::File);
+        job.tracks.push(dicktator_core::studio::Track {
+            name: "Test".into(),
+            language: "en".into(),
+        });
+        let mut editor = Editor {
+            cues: vec![Cue {
+                original: "Hello".into(),
+                ..Cue::default()
+            }],
+            index: 0,
+            changes: BTreeMap::new(),
+            translation: None,
+            progress: String::new(),
+        };
+        editor.render(&ui, &job);
+        // Filling gaps locks both controls. While hidden, the model receives
+        // the result but the native fields are not rendered until restore.
+        ui.enable(ORIGINAL, false);
+        ui.enable(TRANS, false);
+        editor.set(0, "Hello".into(), "Привет".into());
+        assert!(ui.read(TRANS).is_empty());
+
+        // Tray navigation, restyling and session lock snapshot before render.
+        editor.read(&ui);
+        editor.render(&ui, &job);
+        assert_eq!(ui.read(TRANS), "Привет");
+
+        ui.title(TRANS, "Добрый день");
+        editor.read(&ui);
+        assert_eq!(editor.changes[&0].translated, "Добрый день");
+    }
+
+    #[test]
+    fn a_language_correction_follows_the_cue_and_preserves_manual_translations() {
+        use SpokenLanguage::{English, Russian};
+        let mut editor = Editor {
+            cues: vec![
+                Cue {
+                    language: Some(Russian),
+                    original: "Hi".into(),
+                    translated: "Привет".into(),
+                    ..Cue::default()
+                },
+                Cue::default(),
+            ],
+            index: 0,
+            changes: BTreeMap::new(),
+            translation: None,
+            progress: String::new(),
+        };
+        editor.correct_language(English);
+        assert_eq!(editor.changes[&0].translated, "Привет");
+        assert_eq!(editor.changes[&0].language, Some(English));
+        editor.update("Hello".into(), "".into());
+        editor.index = 1;
+        editor.correct_language(Russian);
+        assert!(!editor.changes.contains_key(&1));
+        editor.set(0, "Hello".into(), "Здравствуйте".into());
+        editor.index = 0;
+        assert_eq!(editor.changes[&0].language, Some(English));
+        editor.correct_language(Russian);
+        assert_eq!(editor.changes[&0].language, None);
+        assert_eq!(editor.changes[&0].translated, "Здравствуйте");
+        editor.update("Hi".into(), "Привет".into());
+        assert!(!editor.pending());
+        assert_eq!(editor.cues[0].language, Some(Russian));
     }
 
     #[test]

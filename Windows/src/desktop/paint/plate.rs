@@ -314,6 +314,7 @@ impl Sheet {
             (FIRST_LANG + 2, AUTO_LANE + 1),
             (FIRST_LANG + 4, LAST_AUTO_LANE),
             (SOURCE_RU, SOURCE_AUTO),
+            (CUE_RU, CUE_RU),
         ] {
             if let Some((x, y, _, h)) = g.position(auto).or_else(|| g.position(id))
                 && let Some((last, _, width, _)) = g.position(id + 1)

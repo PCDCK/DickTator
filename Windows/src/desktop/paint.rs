@@ -442,7 +442,7 @@ fn button(id: i32) -> bool {
     matches!(id,
         1 | 111 | 112 | 116 | 118 | 302 | 303 | SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | OPEN_STUDIO | OPEN_COMPACT | RECORD..=DICTATION | FOLDER | START | PAUSE
         | REFRESH | ADD | FIRST_LANG..=FLOAT | COPY_ORIGINAL..=CLEAR_RESULT | CHOOSE | GAIN..=LAST_MUTE
-        | SOURCE_RU..=SWAP | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY | LOCATE
+        | SOURCE_RU..=SWAP | CUE_RU | CUE_EN | AUTO_LANGUAGE | CLEAR_TYPED | PLAY | EXPAND | RESET_QUERY | LOCATE
         | BACK_FIVE..=LAST_WAVE
         | EDIT | PREVIOUS | NEXT | REPLAY | RESET_PHRASE | DISCARD | SAVE_COPY | SUGGEST | SAVE_WAV | WAV_FOLDER
     )
@@ -505,7 +505,7 @@ unsafe extern "system" fn native_control(
         }
         if !colors().contrast
             || controls::icon_button(data as i32)
-            || matches!(data as i32, 202..=204 | 501 | 502)
+            || matches!(data as i32, 202..=204 | 501 | 502 | CAP_COLUMN..=CAP_LAST)
         {
             if data as i32 == SEEK && timeline::pointer(hwnd, msg, l) {
                 return 0;
@@ -561,7 +561,7 @@ unsafe extern "system" fn native_control(
     }
 }
 
-const FONTS: [(i32, i32); 12] = [
+const FONTS: [(i32, i32); 14] = [
     (14, 400),
     (14, 600),
     (16, 600),
@@ -574,53 +574,39 @@ const FONTS: [(i32, i32); 12] = [
     (19, 500),
     (21, 600),
     (15, 400),
+    (16, 500),
+    (18, 600),
 ];
+
+fn create_font((height, weight): (i32, i32), dpi: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -scale(height, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Segoe UI"),
+        )
+    }
+}
 
 pub struct Fonts([HFONT; FONTS.len()]);
 impl Fonts {
-    pub fn popup(&self, overlay: HWND, captions: HWND) {
-        unsafe {
-            for (panel, id, index) in [
-                (overlay, 202, 1),
-                (overlay, 203, 8),
-                (overlay, 204, 11),
-                (overlay, 205, 1),
-                (overlay, 206, 1),
-                (captions, 501, 9),
-                (captions, 502, 10),
-                (captions, CAP_PAUSE, 0),
-                (captions, CAP_STOP, 0),
-                (captions, CAP_CLOSE, 0),
-            ] {
-                let item = GetDlgItem(panel, id);
-                SetWindowSubclass(item, Some(native_control), 1, id as usize);
-                SendMessageW(item, WM_SETFONT, self.0[index] as usize, 1);
-            }
-        }
-    }
     pub fn apply(window: HWND) -> Self {
         release();
         THEME.set(Some(Colors::load(window)));
         let dpi = layout::dpi(window);
         unsafe {
-            let fonts = FONTS.map(|(height, weight)| {
-                CreateFontW(
-                    -scale(height, dpi),
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET as u32,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY as u32,
-                    0,
-                    w!("Segoe UI"),
-                )
-            });
+            let fonts = FONTS.map(|spec| create_font(spec, dpi));
             let result = Self(fonts);
             let mut item = GetWindow(window, GW_CHILD);
             while !item.is_null() {
@@ -675,7 +661,8 @@ impl Fonts {
                 | PROCESS
                 | PLAY
                 | FIRST_LANG..=LAST_LANG
-                | SOURCE_RU..=SOURCE_EN => 1,
+                | SOURCE_RU..=SOURCE_EN
+                | CUE_RU..=CUE_EN => 1,
                 _ => 0,
             };
             if matches!(id, 115 | TYPED | ORIGINAL | TRANS | QUERY) {

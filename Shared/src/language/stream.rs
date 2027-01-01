@@ -1,7 +1,10 @@
 use super::{LanguageModel, Result};
-use crate::{LANGUAGES, Models, studio::MODEL};
+use crate::{LANGUAGES, Models, level::Boundary, studio::MODEL};
 use std::sync::Arc;
 use tinyasr::VadState;
+
+mod replies;
+use replies::Rapid;
 
 // Silero consumes 32 ms frames at 16 kHz. All decisions are on this clock,
 // so a file read, a Windows capture block and a Swift tap behave identically.
@@ -15,15 +18,19 @@ const FIRST_PAUSE: usize = 24 * FRAME;
 const SILENT_LEAD: usize = 4 * crate::SAMPLE_RATE as usize;
 const MIN_EVIDENCE: usize = 6 * FRAME;
 const WINDOW: usize = 38 * FRAME;
+const FIRST_LOOK: usize = 20;
 const STEP: usize = 10 * FRAME;
 const MAX_ONSET: usize = 88;
 const ONSET_PROBES: [usize; 5] = [26, 32, 46, 62, MAX_ONSET];
 
 /// Consecutive original samples of one track. The first position is zero.
-/// Finish the old decoder only on a language change or at end of stream.
+/// Finish the old decoder on a language change, a restart or end of stream.
 pub struct SpeechChunk<'a> {
     pub language: &'static str,
     pub start_sample: u64,
+    /// The louder voice resumed after a confirmed quiet reply. Commit
+    /// the reply even if both speakers use the same language.
+    pub restart: bool,
     pub pcm: &'a [f32],
 }
 
@@ -37,6 +44,30 @@ enum Phase {
     Ended,
 }
 
+// This rule can delay an early pause. It never decides the language.
+// A clear reply, a full pause and end of input can still flush immediately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OnsetPause {
+    Normal,
+    PossibleChange,
+    AfterSilence,
+}
+
+impl OnsetPause {
+    fn after_vote(self, different: bool, score: &Score) -> Self {
+        if !different {
+            Self::Normal
+        } else if self == Self::AfterSilence {
+            // All probes since a long silence favor the other language.
+            Self::AfterSilence
+        } else if score.strong(0.08, 0.80) {
+            Self::PossibleChange
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// TinyLID keeps some probability outside the two allowed languages. A
 /// lopsided ratio of two very small numbers is weak evidence on short clips.
 struct Score {
@@ -48,6 +79,18 @@ struct Score {
 impl Score {
     fn strong(&self, probability: f32, share: f32) -> bool {
         self.probability >= probability && self.share >= share
+    }
+
+    // A brief interjection in a long monologue needs stronger support
+    // than an isolated word or a reply between clearly separated turns.
+    fn accept_short(&self, active: Option<&str>, distinct: bool) -> bool {
+        if distinct {
+            self.strong(0.03, 0.90)
+        } else if active.is_some_and(|lang| lang != self.language) {
+            self.strong(0.35, 0.99)
+        } else {
+            self.strong(0.08, 0.90)
+        }
     }
 
     // Calibrated on FLEURS dev, with the same bounds in both directions.
@@ -73,8 +116,9 @@ impl Score {
                 }
                 Some(_) if changing => {
                     self.strong(0.35, 0.95)
-                        || (frames >= ONSET_PROBES[2] && self.strong(0.20, 0.985))
+                        || (frames >= ONSET_PROBES[2] && self.strong(0.15, 0.95))
                 }
+                None => frames == ONSET_PROBES[0] && self.strong(0.65, 0.999),
                 _ => false,
             }
     }
@@ -94,7 +138,14 @@ pub struct StreamingDetector<'a> {
     quiet: usize,
     silent: usize,
     changing: bool,
+    weak_start: bool,
+    onset_pause: OnsetPause,
+    previous_short: bool,
+    rapid: Rapid,
     pending: Vec<f32>,
+    origin: u64,
+    resumed: bool,
+    previous: Option<&'static str>,
     start_sample: u64,
 }
 
@@ -127,7 +178,14 @@ impl<'a> StreamingDetector<'a> {
             quiet: 0,
             silent: 0,
             changing: false,
+            weak_start: false,
+            onset_pause: OnsetPause::Normal,
+            previous_short: false,
+            rapid: Rapid::Off,
             pending: Vec::new(),
+            origin: 0,
+            resumed: false,
+            previous: None,
             start_sample: 0,
         })
     }
@@ -135,7 +193,67 @@ impl<'a> StreamingDetector<'a> {
     /// No language is reported for initial silence, even when very long
     /// silence is forwarded using the configured fallback to bound memory.
     pub fn active_language(&self) -> Option<&'static str> {
-        self.active
+        self.active.or(self.previous)
+    }
+
+    // Measure only a final quieter reply, never the returning voice. We have
+    // its exact sample count and the number of complete non-voice frames
+    // at the end. Never estimate past a saturated silence counter.
+    pub(crate) fn final_reply_span(&self) -> Option<(u64, u64)> {
+        if self.origin == 0
+            || self.resumed
+            || !matches!(self.phase, Phase::Ended)
+            || self.quiet >= FIRST_PAUSE
+        {
+            return None;
+        }
+        let mut length = self.start_sample;
+        if self.quiet != 0 {
+            length -= length % FRAME as u64;
+            length = length.saturating_sub(self.quiet as u64);
+        }
+        (MIN_EVIDENCE as u64..=FIRST_PAUSE as u64)
+            .contains(&length)
+            .then_some((self.origin, self.origin + length))
+    }
+
+    // A large drop asks for fresh evidence. On return, also commit the
+    // quiet segment so a louder voice cannot erase its final words.
+    pub(crate) fn push_with_reply(
+        &mut self,
+        pcm: &[f32],
+        boundary: Boundary,
+        mut emit: impl FnMut(SpeechChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.begin_level(boundary, &mut emit)?;
+        self.push(pcm, emit)
+    }
+
+    // Finish the old detector before the first sample at the new level.
+    // Studio can still use the quiet reply's own VAD and absolute clock.
+    pub(crate) fn begin_level(
+        &mut self,
+        boundary: Boundary,
+        mut emit: impl FnMut(SpeechChunk<'_>) -> Result<()>,
+    ) -> Result<Option<(u64, u64)>> {
+        if boundary == Boundary::Continuous || matches!(self.phase, Phase::Ended) {
+            return Ok(None);
+        }
+        self.drain(Some(boundary), &mut emit)?;
+        let mut next = Self::new(self.models, Arc::clone(&self.lid), self.current())?;
+        // Short-word probes use a local origin. Captions and saved
+        // projects require sample positions on the original timeline.
+        next.origin = self.origin + self.start_sample;
+        next.previous = self.active_language();
+        next.resumed = boundary == Boundary::Resumed;
+        next.pending = std::mem::take(&mut self.pending);
+        let reply = if next.resumed {
+            self.final_reply_span()
+        } else {
+            None
+        };
+        *self = next;
+        Ok(reply)
     }
 
     /// Consume 16 kHz mono PCM in arbitrary block sizes. A callback error
@@ -153,7 +271,9 @@ impl<'a> StreamingDetector<'a> {
             self.pending.extend_from_slice(&pcm[..n]);
             pcm = &pcm[n..];
             if self.pending.len().is_multiple_of(FRAME) {
-                self.advance(&mut emit)?;
+                let frame = &self.pending[self.pending.len() - FRAME..];
+                let probability = self.models.voice_activity().chunk(&mut self.vad, frame);
+                self.advance(probability, &mut emit)?;
             }
         }
         Ok(())
@@ -161,16 +281,35 @@ impl<'a> StreamingDetector<'a> {
 
     /// Drain the short tail, including the last incomplete Silero frame.
     pub fn finish(&mut self, mut emit: impl FnMut(SpeechChunk<'_>) -> Result<()>) -> Result<()> {
+        self.drain(None, &mut emit)
+    }
+
+    // A gain change can flush this detector while the caller is still
+    // recording. Only a real end of stream can confirm a final short turn.
+    fn drain(&mut self, next: Option<Boundary>, emit: &mut Emit<'_>) -> Result<()> {
         if !matches!(self.phase, Phase::Ended) {
-            self.resolve(0, &mut emit)?;
+            if let Rapid::Ready { language, .. } = self.rapid {
+                self.active = Some(language);
+                self.send(self.pending.len(), language, emit)?;
+            } else if let Some((split, first, second)) = self.final_pair() {
+                self.send(split, first, emit)?;
+                self.active = Some(second);
+                self.send(self.pending.len(), second, emit)?;
+            } else if next == Some(Boundary::Resumed)
+                && let Some(language) = self.quiet_reply()
+            {
+                self.active = Some(language);
+                self.send(self.pending.len(), language, emit)?;
+            } else {
+                self.resolve(0, next.is_none(), emit)?;
+            }
             self.phase = Phase::Ended;
         }
         Ok(())
     }
 
-    fn hear_frame(&mut self) -> bool {
+    fn hear_frame(&mut self, p: f32) -> bool {
         let frame = &self.pending[self.pending.len() - FRAME..];
-        let p = self.models.voice_activity().chunk(&mut self.vad, frame);
         // Two frames below -80 dBFS can mark even a very short digital gap.
         // Silence can update the VAD, but is never evidence for a language.
         let silent = frame.iter().all(|x| x.abs() < 0.0001);
@@ -180,6 +319,14 @@ impl<'a> StreamingDetector<'a> {
             0
         };
         let voice = !silent && (p > 0.5 || (!matches!(self.phase, Phase::Quiet) && p > 0.35));
+        // After a long pause, the first syllable may only reach Silero's
+        // continuation threshold. Give the onset up to two more steps to
+        // arrive before sending these samples to the previous decoder.
+        if !matches!(self.phase, Phase::Quiet) || voice || self.silent >= 4 * FRAME {
+            self.weak_start = false;
+        } else if self.active.is_some() && self.quiet >= FIRST_PAUSE && !silent && p > 0.35 {
+            self.weak_start = true;
+        }
         self.quiet = if voice {
             0
         } else {
@@ -228,10 +375,10 @@ impl<'a> StreamingDetector<'a> {
         let ready = match self.phase {
             Phase::Speech => true,
             Phase::Onset(start) => {
-                let evidence = if self.changing {
-                    STABLE_SPEECH
-                } else {
-                    ONSET_PROBES[0] * FRAME
+                let evidence = match self.onset_pause {
+                    OnsetPause::Normal => ONSET_PROBES[0] * FRAME,
+                    OnsetPause::PossibleChange => STABLE_SPEECH,
+                    OnsetPause::AfterSilence => return false,
                 };
                 n >= start + self.quiet + evidence
             }
@@ -242,16 +389,80 @@ impl<'a> StreamingDetector<'a> {
         ready && self.pending[n - FRAME..].iter().map(|x| x * x).sum::<f32>() < FRAME as f32 * 1e-5
     }
 
-    fn advance(&mut self, emit: &mut Emit<'_>) -> Result<()> {
+    // Give the first word a chance at 640 ms. Both the unmodified
+    // distribution and the one including related languages must agree.
+    fn early_language(&self, audio: &[f32]) -> Option<&'static str> {
+        let raw = self.models.language_probabilities(&self.lid, audio);
+        let direct = self.pair(&raw);
+        if !direct.strong(0.35, 0.99) {
+            return None;
+        }
+        let grouped = self.pair(&self.lid.restrict(&raw, &LANGUAGES));
+        (direct.language == grouped.language && grouped.strong(0.35, 0.95))
+            .then_some(direct.language)
+    }
+
+    // A long trailing silence can let an onset vote or the pause itself
+    // commit two opening replies as one. Use the same evidence as finish()
+    // immediately before a decision, without polling on every quiet frame.
+    fn split_opening(&mut self, emit: &mut Emit<'_>) -> Result<Option<&'static str>> {
+        if self.active.is_none()
+            && self.silent >= FRAME
+            && let Some((split, first, second)) = self.final_pair()
+        {
+            self.send(split, first, emit)?;
+            self.active = Some(first);
+            self.rapid = Rapid::First;
+            return Ok(Some(second));
+        }
+        Ok(None)
+    }
+
+    fn advance(&mut self, probability: f32, emit: &mut Emit<'_>) -> Result<()> {
         let n = self.pending.len();
-        let voice = self.hear_frame();
+        let quiet = self.quiet;
+        let voice = self.hear_frame(probability);
+        if let Rapid::Ready { length, language } = self.rapid {
+            self.rapid = Rapid::Follow;
+            self.active = Some(language);
+            return self.send(length, language, emit);
+        }
+        let quick = if let Some((start, end, language)) = self.intervening_reply() {
+            if start > 0 {
+                self.send(start, self.current(), emit)?;
+            }
+            Some((end - start, language))
+        } else {
+            self.quick_reply()
+        };
+        if let Some((through, language)) = quick {
+            self.active = Some(language);
+            self.phase = Phase::Onset(0);
+            self.onset_pause = OnsetPause::Normal;
+            self.previous_short = true;
+            self.changing = false;
+            self.quiet = 0;
+            self.silent = 0;
+            return self.send(through, language, emit);
+        }
         let pause = self.quiet >= FIRST_PAUSE
             || (matches!(self.phase, Phase::Speech) && self.quiet >= PAUSE)
             || self.turn_pause();
-        let early = !pause && self.digital_boundary();
+        let short = if pause { None } else { self.short_boundary() };
+        let early = short.is_some() || (!pause && self.digital_boundary());
         match self.phase {
-            Phase::Quiet if voice => self.phase = Phase::Onset(n.saturating_sub(PAD)),
+            Phase::Quiet if voice => {
+                self.onset_pause = if self.active.is_some() && quiet >= FIRST_PAUSE {
+                    OnsetPause::AfterSilence
+                } else {
+                    OnsetPause::Normal
+                };
+                self.phase = Phase::Onset(n.saturating_sub(PAD));
+            }
             Phase::Quiet => {
+                if self.silent >= 4 * FRAME {
+                    self.rapid = Rapid::Off;
+                }
                 // Avoid creating a throwaway decoder for leading silence.
                 // Once started, stream silence in the same steps as speech.
                 let lead = if self.start_sample == 0 {
@@ -259,17 +470,36 @@ impl<'a> StreamingDetector<'a> {
                 } else {
                     STEP
                 };
-                if n >= PAD + lead {
+                let extra = if self.weak_start { 2 * STEP } else { 0 };
+                if n >= PAD + lead + extra {
+                    self.weak_start = false;
+                    self.previous_short = false;
+                    self.rapid = Rapid::Off;
                     self.send(n - PAD, self.current(), emit)?;
                 }
             }
             _ if pause || early => {
+                let short = self.split_opening(emit)?.or(short);
+                self.rapid = match (short, self.active, self.rapid) {
+                    (None, _, _) => Rapid::Off,
+                    (Some(_), None, _) => Rapid::First,
+                    (Some(new), Some(old), Rapid::First) if new != old => Rapid::Follow,
+                    _ => self.rapid,
+                };
+                self.previous_short = short.is_some();
+                if let Some(language) = short {
+                    self.active = Some(language);
+                }
                 let keep = (self.quiet / (2 * FRAME) * FRAME).min(PAD);
-                if early {
-                    // digital_boundary already checked this window.
-                    self.send(n.saturating_sub(keep), self.current(), emit)?;
+                if early || short.is_some() {
+                    // The detected boundary already established its language.
+                    self.send(
+                        self.pending.len().saturating_sub(keep),
+                        self.current(),
+                        emit,
+                    )?;
                 } else {
-                    self.resolve(keep, emit)?;
+                    self.resolve(keep, false, emit)?;
                 }
                 self.phase = Phase::Quiet;
                 self.changing = false;
@@ -278,20 +508,33 @@ impl<'a> StreamingDetector<'a> {
                 }
             }
             Phase::Onset(start) => {
+                let prior = self.active;
                 let frames = (n - start) / FRAME;
-                if ONSET_PROBES.contains(&frames) {
+                if self.active.is_none() && frames == FIRST_LOOK && self.quiet == 0 {
+                    let Some(lang) = self.early_language(&self.pending[start..]) else {
+                        return Ok(());
+                    };
+                    self.active = Some(lang);
+                } else if ONSET_PROBES.contains(&frames) {
                     let score = self.score(&self.pending[start..]);
                     if score.accept_onset(frames, self.active, self.changing) {
-                        self.active = Some(score.language);
+                        self.active = Some(self.split_opening(emit)?.unwrap_or(score.language));
                     } else if frames < MAX_ONSET {
-                        self.changing = self.active.is_some_and(|lang| score.language != lang)
-                            && score.strong(0.20, 0.80);
+                        let different = self.active.is_some_and(|lang| score.language != lang);
+                        self.onset_pause = self.onset_pause.after_vote(different, &score);
+                        self.changing = different && score.strong(0.20, 0.80);
                         return Ok(());
                     }
-                    self.changing = false;
-                    self.send(n, self.current(), emit)?;
-                    self.phase = Phase::Speech;
+                } else {
+                    return Ok(());
                 }
+                self.changing = false;
+                self.previous_short = false;
+                self.send(self.pending.len(), self.current(), emit)?;
+                if prior != self.active || !matches!(self.rapid, Rapid::Follow) {
+                    self.rapid = Rapid::Off;
+                }
+                self.phase = Phase::Speech;
             }
             Phase::Speech => self.monitor(emit)?,
             Phase::Ended => unreachable!(),
@@ -347,12 +590,20 @@ impl<'a> StreamingDetector<'a> {
         Ok(())
     }
 
-    fn resolve(&mut self, keep: usize, emit: &mut Emit<'_>) -> Result<()> {
+    fn resolve(&mut self, keep: usize, stopped: bool, emit: &mut Emit<'_>) -> Result<()> {
         // The previous onset decision may already have sent part of this pause.
         let n = self.pending.len().saturating_sub(keep);
         let end = self.pending.len().saturating_sub(self.quiet);
+        let released = stopped && self.clean_ending();
         match self.phase {
             Phase::Onset(start) if end >= start + MIN_EVIDENCE => {
+                let distinct = self.previous_short
+                    || (keep == 0 && self.active.is_none())
+                    || (released && self.isolated_onset(start, end));
+                if let Some(lang) = self.short_language(start, end, distinct) {
+                    self.active = Some(lang);
+                    return self.send(n, lang, emit);
+                }
                 let duration = end - start;
                 let score = self.score(&self.pending[start..end]);
                 if score.enough(duration / FRAME)
@@ -364,6 +615,8 @@ impl<'a> StreamingDetector<'a> {
                         && score.strong(0.20, 0.985))
                 {
                     self.active = Some(score.language);
+                } else if keep == 0 && self.active.is_none() {
+                    self.active = self.isolated_word(start, end);
                 }
             }
             Phase::Speech if end >= 24 * FRAME => {
@@ -373,6 +626,11 @@ impl<'a> StreamingDetector<'a> {
                 }
             }
             _ => {}
+        }
+        if let Some((cut, language)) = self.late_reply(end, released) {
+            self.send(cut, self.current(), emit)?;
+            self.active = Some(language);
+            return self.send(n - cut, language, emit);
         }
         // A weak first syllable followed by a hesitation can still be
         // decoded together with the next word. Stop always drains it now.
@@ -392,7 +650,10 @@ impl<'a> StreamingDetector<'a> {
 
     fn score(&self, audio: &[f32]) -> Score {
         let raw = self.models.language_probabilities(&self.lid, audio);
-        let probabilities = self.lid.restrict(&raw, &LANGUAGES);
+        self.pair(&self.lid.restrict(&raw, &LANGUAGES))
+    }
+
+    fn pair(&self, probabilities: &[f32]) -> Score {
         let [a, b] = self.indices.map(|i| probabilities[i]);
         let probability = a.max(b);
         Score {
@@ -427,7 +688,8 @@ impl<'a> StreamingDetector<'a> {
         if n != 0 {
             if let Err(err) = emit(SpeechChunk {
                 language,
-                start_sample: self.start_sample,
+                start_sample: self.origin + self.start_sample,
+                restart: self.resumed && self.start_sample == 0,
                 pcm: &self.pending[..n],
             }) {
                 self.phase = Phase::Ended;
@@ -519,6 +781,161 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the verified speech models"]
+    fn a_quiet_reply_gets_a_fresh_probe_on_the_same_timeline() {
+        let model = crate::studio::SpeechModel::Files("../.build/Models".into())
+            .load_with_threads(1)
+            .unwrap();
+        let lid = crate::language::DetectorModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let mut detector = StreamingDetector::new(&model, lid, "ru").unwrap();
+        // The previous speaker overrode the fallback. Silence after a
+        // possible change of speaker cannot force a switch back.
+        detector.active = Some("en");
+        let mut intervals = vec![];
+        let mut emit = |chunk: SpeechChunk<'_>| {
+            intervals.push((chunk.start_sample, chunk.pcm.len(), chunk.language));
+            Ok(())
+        };
+        detector.push(&[0.; 233], &mut emit).unwrap();
+        for size in [609, 37] {
+            detector
+                .push_with_reply(&vec![0.; size], Boundary::QuietReply, &mut emit)
+                .unwrap();
+            assert_eq!(detector.active_language(), Some("en"));
+            assert!(detector.active.is_none());
+            assert_eq!(detector.start_sample, 0);
+        }
+        detector.finish(&mut emit).unwrap();
+        assert_eq!(
+            intervals,
+            [(0, 233, "en"), (233, 609, "en"), (842, 37, "en")]
+        );
+        assert!(
+            detector
+                .push_with_reply(&[0.], Boundary::QuietReply, |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(detector.final_reply_span(), None);
+    }
+
+    #[test]
+    #[ignore = "requires the verified speech models"]
+    fn only_the_first_packet_of_the_returning_voice_starts_a_new_decoder() {
+        let model = crate::studio::SpeechModel::Files("../.build/Models".into())
+            .load_with_threads(1)
+            .unwrap();
+        let lid = crate::language::DetectorModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let mut detector = StreamingDetector::new(&model, lid, "ru").unwrap();
+        detector.active = Some("en");
+        let mut sent = 0;
+        let mut restarts = Vec::new();
+        let mut emit = |piece: SpeechChunk<'_>| {
+            assert_eq!(piece.start_sample, sent);
+            assert_eq!(piece.language, "en");
+            assert!(!piece.pcm.is_empty());
+            if piece.restart {
+                restarts.push(sent);
+            }
+            sent += piece.pcm.len() as u64;
+            Ok(())
+        };
+        detector.push(&[0.; 503], &mut emit).unwrap();
+        detector
+            .push_with_reply(&[0.; 5337], Boundary::QuietReply, &mut emit)
+            .unwrap();
+        detector
+            .push_with_reply(&[0.; 13], Boundary::Resumed, &mut emit)
+            .unwrap();
+        detector
+            .push(&vec![0.; SILENT_LEAD + 2 * STEP], &mut emit)
+            .unwrap();
+        detector.finish(&mut emit).unwrap();
+        detector
+            .finish(|_| panic!("second finish replayed the boundary"))
+            .unwrap();
+        assert_eq!(sent, (503 + 5337 + 13 + SILENT_LEAD + 2 * STEP) as u64);
+        assert_eq!(restarts, [503 + 5337]);
+        assert_eq!(detector.final_reply_span(), None);
+    }
+
+    #[test]
+    #[ignore = "requires the verified speech models"]
+    fn resume_reports_the_quiet_span_before_replacing_its_clock() {
+        let models = crate::studio::SpeechModel::Files("../.build/Models".into())
+            .load_with_threads(1)
+            .unwrap();
+        let lid = crate::language::DetectorModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let mut d = StreamingDetector::new(&models, lid, "ru").unwrap();
+        d.origin = 997;
+        d.active = Some("ru");
+        d.start_sample = 8 * FRAME as u64;
+        d.pending = vec![0.; 2 * FRAME + 17];
+        d.quiet = 2 * FRAME;
+        let mut sent = vec![];
+        let mut emit = |s: SpeechChunk<'_>| {
+            sent.push((s.start_sample, s.pcm.len(), s.restart, s.language));
+            Ok(())
+        };
+        let reply = d.begin_level(Boundary::Resumed, &mut emit).unwrap();
+        let end = 997 + 8 * FRAME as u64;
+        assert_eq!(reply, Some((997, end)));
+        d.push(&[0.25; 13], &mut emit).unwrap();
+        d.finish(&mut emit).unwrap();
+        d.finish(|_| panic!("duplicate stop")).unwrap();
+        assert_eq!(
+            sent,
+            [
+                (end, 2 * FRAME + 17, false, "ru"),
+                (end + 2 * FRAME as u64 + 17, 13, true, "ru"),
+            ]
+        );
+        assert_eq!(d.final_reply_span(), None);
+    }
+
+    #[test]
+    #[ignore = "requires the verified speech models"]
+    fn reply_bounds_ignore_complete_quiet_frames_and_an_incomplete_tail() {
+        let models = crate::studio::SpeechModel::Files("../.build/Models".into())
+            .load_with_threads(1)
+            .unwrap();
+        let lid = crate::language::DetectorModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let mut d = StreamingDetector::new(&models, lid, "ru").unwrap();
+        let prefix = 997;
+        d.start_sample = MIN_EVIDENCE as u64 + 2 * FRAME as u64 + 31;
+        d.quiet = 2 * FRAME;
+        d.phase = Phase::Ended;
+        assert_eq!(d.final_reply_span(), None);
+        d.origin = prefix;
+        assert_eq!(
+            d.final_reply_span(),
+            Some((prefix, prefix + MIN_EVIDENCE as u64))
+        );
+        d.resumed = true;
+        assert_eq!(d.final_reply_span(), None);
+        d.resumed = false;
+        d.quiet = 0;
+        assert_eq!(
+            d.final_reply_span(),
+            Some((prefix, prefix + d.start_sample))
+        );
+        d.phase = Phase::Speech;
+        assert_eq!(d.final_reply_span(), None);
+        d.phase = Phase::Ended;
+        d.start_sample = (FIRST_PAUSE + MIN_EVIDENCE) as u64;
+        assert_eq!(d.final_reply_span(), None);
+        d.quiet = FIRST_PAUSE;
+        assert_eq!(d.final_reply_span(), None);
+    }
+
+    #[test]
     fn low_absolute_confidence_cannot_force_a_language() {
         let weak = Score {
             language: "en",
@@ -534,6 +951,44 @@ mod tests {
             assert!(!weak.enough(frames));
             assert!(!ambiguous.enough(frames));
         }
+    }
+
+    #[test]
+    fn ambiguous_short_reply_cannot_change_a_long_monologue() {
+        let uncertain = Score {
+            language: "en",
+            probability: 0.08,
+            share: 0.76,
+        };
+        assert!(!uncertain.accept_short(None, true));
+        let clear = Score {
+            language: "en",
+            probability: 0.12,
+            share: 0.98,
+        };
+        assert!(clear.accept_short(None, true));
+        assert!(clear.accept_short(Some("ru"), true));
+        assert!(!clear.accept_short(Some("ru"), false));
+
+        let continuation = Score {
+            language: "en",
+            probability: 0.31,
+            share: 0.995,
+        };
+        assert!(!continuation.accept_short(Some("ru"), false));
+        assert!(continuation.accept_short(Some("en"), false));
+    }
+
+    #[test]
+    fn early_confidence_only_relaxes_the_initial_vote() {
+        let strong = Score {
+            language: "en",
+            probability: 0.70,
+            share: 0.9995,
+        };
+        assert!(strong.accept_onset(ONSET_PROBES[0], None, false));
+        assert!(!strong.accept_onset(ONSET_PROBES[0], Some("ru"), false));
+        assert!(!strong.accept_onset(ONSET_PROBES[0], Some("en"), false));
     }
 
     #[test]
@@ -554,6 +1009,88 @@ mod tests {
         assert!(!next.accept_onset(ONSET_PROBES[1], Some("ru"), true));
         assert!(!next.accept_onset(ONSET_PROBES[2], Some("ru"), false));
         assert!(next.accept_onset(ONSET_PROBES[2], Some("ru"), true));
+    }
+
+    #[test]
+    fn a_tentative_change_can_extend_the_pause_but_cannot_select_a_language() {
+        let tentative = Score {
+            language: "en",
+            probability: 0.17,
+            share: 0.96,
+        };
+        let pause = OnsetPause::Normal.after_vote(true, &tentative);
+        assert_eq!(pause, OnsetPause::PossibleChange);
+        assert_eq!(pause.after_vote(false, &tentative), OnsetPause::Normal);
+        let long = OnsetPause::AfterSilence.after_vote(true, &tentative);
+        assert_eq!(long, OnsetPause::AfterSilence);
+        assert_eq!(long.after_vote(false, &tentative), OnsetPause::Normal);
+
+        assert!(!tentative.accept_onset(ONSET_PROBES[2], Some("ru"), false));
+        assert!(!tentative.accept_onset(ONSET_PROBES[1], Some("ru"), true));
+        assert!(tentative.accept_onset(ONSET_PROBES[2], Some("ru"), true));
+        assert!(
+            !Score {
+                share: 0.94,
+                ..tentative
+            }
+            .accept_onset(ONSET_PROBES[2], Some("ru"), true)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the verified speech models"]
+    fn a_soft_start_waits_for_voice_but_cannot_hold_the_stream_indefinitely() {
+        let model = crate::studio::SpeechModel::Files("../.build/Models".into())
+            .load_with_threads(1)
+            .unwrap();
+        let lid = crate::language::DetectorModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        for confirms in [false, true] {
+            let mut d = StreamingDetector::new(&model, Arc::clone(&lid), "en").unwrap();
+            d.start_sample = FRAME as u64;
+            d.active = Some("ru");
+            d.quiet = FIRST_PAUSE;
+            // A weak frame at the usual release point is not voice.
+            // Supply VAD probabilities directly so the test also covers
+            // the exact upper bound without depending on a recording.
+            let mut sent = vec![];
+            let mut emit = |chunk: SpeechChunk<'_>| {
+                assert_eq!(chunk.start_sample as usize, FRAME + sent.len());
+                assert_eq!(chunk.language, "ru");
+                sent.extend_from_slice(chunk.pcm);
+                Ok(())
+            };
+            let mut original = vec![];
+            let limit = PAD + 3 * STEP;
+            for n in (FRAME..=limit).step_by(FRAME) {
+                let frame = [0.0002 * (n / FRAME) as f32; FRAME];
+                d.pending.extend_from_slice(&frame);
+                original.extend_from_slice(&frame);
+                let probability = if n == PAD + STEP {
+                    0.36
+                } else if n == limit && confirms {
+                    0.51
+                } else {
+                    0.
+                };
+                d.advance(probability, &mut emit).unwrap();
+                if n < limit {
+                    assert!(matches!(d.phase, Phase::Quiet));
+                    assert_eq!(d.pending.len(), n);
+                }
+            }
+            if confirms {
+                assert!(matches!(d.phase, Phase::Onset(_)));
+                assert_eq!(d.onset_pause, OnsetPause::AfterSilence);
+                assert_eq!(d.pending.len(), limit);
+            } else {
+                assert!(matches!(d.phase, Phase::Quiet));
+                assert_eq!(d.pending.len(), PAD);
+            }
+            d.finish(&mut emit).unwrap();
+            assert_eq!(sent, original);
+        }
     }
 
     #[test]

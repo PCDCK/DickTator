@@ -53,6 +53,7 @@ private final class Meter: ObservableObject {
   @Published var phase: PulseStatus = .connecting
   @Published var language = ""
   @Published var text = ""
+  var lastDraft: String?
   var retry = false
   var manual: Bool { phase == .manual || phase == .verify }
   var copy: () -> Void = {}
@@ -142,7 +143,11 @@ private struct OverlayView: View {
           }
         }
       }.frame(height: 26)
-      if !meter.text.isEmpty {
+      if meter.lastDraft == "" {
+        Capsule().fill(palette.secondary.opacity(0.25))
+          .frame(width: 54, height: 5).frame(height: 18)
+          .accessibilityHidden(true)
+      } else if !meter.text.isEmpty {
         if meter.manual {
           ScrollView { Text(meter.text).frame(maxWidth: .infinity, alignment: .leading) }
             .scrollBounceBehavior(.basedOnSize)
@@ -155,7 +160,7 @@ private struct OverlayView: View {
     .foregroundStyle(palette.ink)
     .font(.system(size: 15)).lineSpacing(2)
     .padding(.horizontal, 17).padding(.vertical, 11)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(palette.field.opacity(reduceTransparency ? 1 : 0.82), in: shape)
     .studioGlass(23)
     .overlay {
@@ -170,7 +175,6 @@ final class OverlayController {
   private let panel: NSPanel
   private var screen: NSScreen?
   private var animationID = UUID()
-  private var lastDraft: String?
 
   init(liveMaterials: Bool = true) {
     panel = NSPanel(
@@ -217,8 +221,15 @@ final class OverlayController {
       let code = language.shortName
       if meter.language != code { meter.language = code }
     }
-    guard let text, lastDraft != text else { return }
-    lastDraft = text
+    guard let text, meter.lastDraft != text else { return }
+    // An explicit empty partial retracts the words. Clear them immediately
+    // but keep the panel at its current size until the next real draft.
+    if text.isEmpty && meter.text.isEmpty { return }
+    meter.lastDraft = text
+    if text.isEmpty {
+      meter.text = ""
+      return
+    }
     let visible = (screen ?? NSScreen.main)?.visibleFrame.width ?? 450
     let width = min(visible - 30, 420) - 46
     let suffix = DraftLayout.suffix(text, width: width)
@@ -228,7 +239,6 @@ final class OverlayController {
   }
   func processing() {
     meter.phase = .processing
-    layout()
   }
   func manual(
     _ text: String, language: Language?, uncertain: Bool, retry: Bool = false,
@@ -261,7 +271,7 @@ final class OverlayController {
   }
   private func reset() {
     animationID = UUID()
-    lastDraft = nil
+    meter.lastDraft = nil
     meter.retry = false
     meter.levels = [0, 0, 0]
     meter.phase = .connecting

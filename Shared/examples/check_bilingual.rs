@@ -64,6 +64,55 @@ fn decode(mut decoder: Dictation<'_>, pcm: &[f32], expected: &[&str]) -> Result<
     Ok(normalized(&text))
 }
 
+// Stop exactly when TinyASR emits a full-context draft. Clearing an
+// already empty phrase list invalidates its last pass without changing
+// the recognition request. Both sessions must still commit the same
+// words, spacing, punctuation, timestamps and end-of-utterance events.
+fn check_finish(models: &tinyasr::Models, language: &str, pcm: &[f32]) -> Result<()> {
+    use tinyasr::{Event, Options, Session};
+
+    for low_cpu in [false, true] {
+        let session = || {
+            Session::new(
+                models,
+                language,
+                Options {
+                    clock: Some(Box::new(|| 0.)),
+                    low_cpu,
+                    ..Options::default()
+                },
+            )
+        };
+        let mut cached = session()?;
+        let mut fresh = session()?;
+        let prime = [0.; RATE / 5];
+        assert!(cached.push(&prime) == fresh.push(&prime));
+        let mut checked = false;
+        for block in pcm.as_chunks::<{ RATE / 25 }>().0 {
+            let events = cached.push(block);
+            assert!(events == fresh.push(block));
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::Partial { open, .. } if !open.is_empty()))
+            {
+                fresh.set_context_phrases(&[], 0.);
+                let last = cached.finish();
+                assert!(last == fresh.finish(), "final events for {language}");
+                assert!(
+                    last.iter()
+                        .any(|e| matches!(e, Event::Commit(w) if !w.is_empty()))
+                );
+                assert!(cached.finish().is_empty() && fresh.finish().is_empty());
+                assert!(cached.push(block).is_empty() && fresh.push(block).is_empty());
+                checked = true;
+                break;
+            }
+        }
+        assert!(checked, "No open words to test for {language}");
+    }
+    Ok(())
+}
+
 fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Result<()> {
     let asr = SpeechModel::Files(models.into()).load()?;
     let lid = DetectorModel::Files(models.into()).load()?;
@@ -71,12 +120,34 @@ fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Res
     assert!(decode(auto("en")?, &vec![0.; RATE], &[])?.is_empty());
     let mut manual = Vec::new();
     for (i, language) in LANGUAGES.into_iter().enumerate() {
+        check_finish(&asr, language, &clips[i])?;
         let fixed = Dictation::Manual(Decoder::new(&asr, language)?);
         let reference = decode(fixed, &clips[i], &[language])?;
         assert!(reference.contains(["привет", "hello"][i]));
         // A guessed first language cannot pass using this fallback.
         let detected = decode(auto(LANGUAGES[1 - i])?, &clips[i], &[language])?;
         assert_eq!(detected, reference, "automatic vs explicit {language}");
+
+        // A caller can be barely audible on the other side of a meeting.
+        // Keep this synthetic signal below −60 dBFS. Check the onset and
+        // last word in both modes, with the wrong fallback in Auto.
+        let peak = clips[i].iter().copied().map(f32::abs).fold(0., f32::max);
+        let quiet: Vec<_> = clips[i].iter().map(|s| s * (0.00065 / peak)).collect();
+        let soft = decode(auto(LANGUAGES[1 - i])?, &quiet, &[language])?;
+        let fixed = Dictation::Manual(Decoder::new(&asr, language)?);
+        assert_eq!(
+            soft,
+            decode(fixed, &quiet, &[language])?,
+            "quiet {language}"
+        );
+        assert_eq!(
+            soft.split_whitespace().next(),
+            reference.split_whitespace().next()
+        );
+        assert_eq!(
+            soft.split_whitespace().last(),
+            reference.split_whitespace().last()
+        );
         manual.push(reference);
     }
     for i in 0..2 {
@@ -89,19 +160,21 @@ fn dictation(models: &Path, clips: &[Vec<f32>; 2], lanes: &[Vec<f32>; 3]) -> Res
         // Move the splice through the 32 ms VAD frame. The English decoder
         // once received the entire first word of a Russian reply depending
         // on which side of the frame the speaker finished on.
-        for offset_ms in [0, 8, 16, 24, 32] {
-            let mut direct = vec![0.; offset_ms * RATE / 1_000];
+        // 32 and 376 samples cover two particularly sensitive alignments
+        // of an intra-word dip in level and the language switch.
+        for lead in [0, 32, 128, 256, 376, 384, 512] {
+            let mut direct = vec![0.; lead];
             direct.extend_from_slice(&clips[i]);
             direct.extend_from_slice(&clips[1 - i]);
             let detected = decode(auto(order[1])?, &direct, &order)?;
             assert_eq!(
                 detected, expected,
-                "direct dictation {order:?}, {offset_ms} ms lead"
+                "direct dictation {order:?}, {lead} samples lead"
             );
         }
     }
     println!(
-        "Dictation OK · silence, manual vs Auto, RU→EN and EN→RU with and without added silence"
+        "Dictation OK · silence, quiet speech, manual vs Auto, RU→EN and EN→RU with and without added silence"
     );
     Ok(())
 }
@@ -297,17 +370,19 @@ fn check_exports(dir: &Path, cues: &[Cue], tracks: &[Track]) -> Result<()> {
 fn editor(project: &Studio, tracks: &[Track], root: &Path, manifest: &Path) -> Result<()> {
     let before = project.cues();
     let original = fs::read(manifest)?;
-    // Remove one translation in each direction on the *same* auto track.
+    // Correct both language labels on the same auto track and clear their
+    // translations. Suggestions must use the draft languages in both directions.
     // All other translations must be left alone, even on adjacent rows.
     let mut edits = [
-        (RU, "Сегодня хорошая погода."),
-        (EN, "The weather is nice today."),
+        (EN, RU, "Сегодня хорошая погода."),
+        (RU, EN, "The weather is nice today."),
     ]
-    .map(|(language, text)| Correction {
+    .map(|(detected, language, text)| Correction {
         index: before
             .iter()
-            .position(|c| c.track == 0 && c.language == Some(language))
+            .position(|c| c.track == 0 && c.language == Some(detected))
             .unwrap(),
+        language: Some(language),
         original: text.into(),
         translated: String::new(),
     });
@@ -344,6 +419,7 @@ fn editor(project: &Studio, tracks: &[Track], root: &Path, manifest: &Path) -> R
         );
         edit.translated.clone_from(&answer.translated);
         let row = &mut expected[edit.index];
+        row.language = edit.language;
         row.original.clone_from(&edit.original);
         row.translated.clone_from(&edit.translated);
     }

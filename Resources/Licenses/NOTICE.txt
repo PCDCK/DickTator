@@ -10,7 +10,10 @@ standard full-context pass (file.rs, session.rs) and to pack integer TZF
 rows directly at load time (model.rs, kernels.rs). Language identification
 shares the existing voice activity model and worker pool (lib.rs). TinyLID
 uses the same direct packing for compatible INT4 layers (lid/mod.rs).
-Model weights are unchanged.
+The recognizer shares acoustic feature tables (fbank.rs, model.rs),
+limits silent history, reuses matching full passes and reconciles
+streaming and final results for short turns (session.rs). Independent
+tracks can use dedicated workers (lib.rs). Model weights are unchanged.
 https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
 Spoken language identification uses the TinyLID model (tinylid.bin).

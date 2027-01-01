@@ -1,6 +1,6 @@
-//! Non-destructive corrections. Only the two text fields are editable.
+//! Non-destructive corrections to text and automatically detected languages.
 //! Timecodes, track IDs and the original audio files never change.
-use super::{Cue, Mode, Result, Studio, archive, export};
+use super::{Cue, Mode, Result, SpokenLanguage, Studio, archive, export};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -12,6 +12,9 @@ use std::{
 pub struct Correction {
     /// Offset in the complete finished transcript, independent of filtering.
     pub index: usize,
+    /// Omit to preserve the current language. Only auto tracks allow an override.
+    #[serde(default)]
+    pub language: Option<SpokenLanguage>,
     pub original: String,
     pub translated: String,
 }
@@ -41,12 +44,18 @@ pub(super) fn apply(cues: &mut [Cue], edits: &[Correction]) -> Result<bool> {
         if !seen.insert(edit.index) {
             return Err(INVALID);
         }
+        if edit.language.is_some() && cue.language.is_none() {
+            return Err("Язык фразы можно изменить только на дорожке с автоопределением.");
+        }
+        let language = edit.language.or(cue.language);
         let original = line(&edit.original)?;
         let translated = line(&edit.translated)?;
         if original.is_empty() {
             return Err(INVALID);
         }
-        changed |= original != cue.original || translated != cue.translated;
+        changed |=
+            language != cue.language || original != cue.original || translated != cue.translated;
+        cue.language = language;
         cue.original = original;
         cue.translated = translated;
     }
@@ -156,10 +165,29 @@ mod tests {
     fn edit() -> Correction {
         Correction {
             index: 1,
+            language: None,
             original: "First\nline".into(),
             translated: "Первая строка".into(),
         }
     }
+
+    #[test]
+    fn text_only_drafts_keep_the_detected_language() {
+        let mut draft = serde_json::json!({"index": 0, "original": "Hello", "translated": ""});
+        let mut cues = [Cue {
+            language: Some(SpokenLanguage::English),
+            ..Cue::default()
+        }];
+        let legacy = serde_json::from_value(draft.clone()).unwrap();
+        assert!(apply(&mut cues, &[legacy]).unwrap());
+        assert_eq!(cues[0].language, Some(SpokenLanguage::English));
+        draft["language"] = serde_json::Value::Null;
+        let no_override = serde_json::from_value(draft.clone()).unwrap();
+        assert!(!apply(&mut cues, &[no_override]).unwrap());
+        draft["language"] = serde_json::json!("auto");
+        assert!(serde_json::from_value::<Correction>(draft).is_err());
+    }
+
     #[test]
     fn revisions_keep_the_original_and_reuse_audio() {
         let (root, project) = project(true);
@@ -170,6 +198,7 @@ mod tests {
             edit(),
             Correction {
                 index: 14,
+                language: None,
                 original: "One < Two".into(),
                 translated: "".into(),
             },
@@ -197,6 +226,7 @@ mod tests {
         assert!(!folder.join("track-01.wav").exists());
         let another = Correction {
             index: 3,
+            language: None,
             original: "Second version".into(),
             translated: "".into(),
         };
@@ -216,6 +246,11 @@ mod tests {
         for invalid in [
             Correction {
                 index: 15,
+                ..edit()
+            },
+            Correction {
+                index: 2,
+                language: Some(SpokenLanguage::English),
                 ..edit()
             },
             Correction {

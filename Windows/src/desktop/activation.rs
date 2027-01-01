@@ -133,12 +133,27 @@ fn forward(window: HWND, path: &Path) -> bool {
     }
 }
 
+// Message boxes also use this class and title. A notice left by an earlier
+// launch must not hide the real window from a new Open With request.
+fn main_window() -> HWND {
+    let mut after = null_mut();
+    loop {
+        unsafe {
+            let window = FindWindowExW(null_mut(), after, w!("#32770"), w!("DickTator"));
+            if window.is_null() || !GetDlgItem(window, TITLE).is_null() {
+                return window;
+            }
+            after = window;
+        }
+    }
+}
+
 pub fn activate(file: Option<PathBuf>) {
     // A second launch can race window creation after the mutex is acquired.
     for _ in 0..40 {
         unsafe {
-            let window = FindWindowW(w!("#32770"), w!("DickTator"));
-            if !window.is_null() && !GetDlgItem(window, TITLE).is_null() {
+            let window = main_window();
+            if !window.is_null() {
                 ShowWindow(window, SW_RESTORE);
                 SetForegroundWindow(window);
                 if file.as_deref().is_some_and(|path| !forward(window, path)) {

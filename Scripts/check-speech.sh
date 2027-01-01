@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 seconds="${1:-25}"
-if [[ $# -gt 1 || ! "$seconds" =~ ^[1-9][0-9]{1,4}$ ]] || ((seconds < 20 || seconds > 86400)); then
-    echo 'Usage: ./Scripts/check-speech.sh [seconds from 20 to 86400]' >&2
+if [[ $# -gt 2 || ($# -eq 2 && "$2" != --auto) || ! "$seconds" =~ ^[1-9][0-9]{1,4}$ ]] || ((seconds < 20 || seconds > 86400)); then
+    echo 'Usage: ./Scripts/check-speech.sh [seconds from 20 to 86400] [--auto]' >&2
     exit 2
 fi
 if [[ ! -f Vendor/lib/libdicktator_core.a ]]; then
@@ -59,4 +59,4 @@ else
     echo 'Skipping multitrack MKV and MP4 checks. Install ffmpeg to include them.'
 fi
 DICKTATOR_TEST_SPEECH="$fixtures" ./Scripts/check-ui.sh
-Shared/target/release/examples/check_streams "$fixtures" "$seconds"
+Shared/target/release/examples/check_streams "$fixtures" "$seconds" "${@:2}"

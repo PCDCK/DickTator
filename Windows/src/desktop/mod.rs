@@ -3,6 +3,7 @@ mod activation;
 mod audio;
 mod dictation;
 mod discovery;
+mod driver;
 mod editor;
 mod engine;
 mod files;
@@ -44,8 +45,8 @@ thread_local! {
     static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static HOLDS: Cell<u8> = const { Cell::new(0) };
-    static DICTATION_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
-    static CAPTURE_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
+    static DICTATION_STOP: RefCell<Option<Arc<engine::Cancel>>> = const { RefCell::new(None) };
+    static CAPTURE_STOP: RefCell<Option<Arc<std::sync::OnceLock<Instant>>>> = const { RefCell::new(None) };
     static PLAYBACK_STOP: RefCell<Option<StopFlag>> = const { RefCell::new(None) };
 }
 
@@ -53,7 +54,7 @@ fn interrupt() {
     INTERRUPTED.set(true);
     DICTATION_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
-            stop.store(true, Ordering::Release);
+            stop.cancel();
         }
     });
 }
@@ -80,7 +81,7 @@ fn suspend(reason: Hold) {
     });
     CAPTURE_STOP.with_borrow(|flag| {
         if let Some(stop) = flag {
-            stop.store(true, Ordering::Release);
+            stop.get_or_init(Instant::now);
         }
     });
 }
@@ -144,6 +145,50 @@ fn down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(key as i32) < 0 }
 }
 
+// A repeated Enter may arrive after Ctrl has been released. Passing that
+// repeat to IsDialogMessageW can hide Studio (IDOK), stop a new recording
+// or insert a newline. A fresh keydown resets the latch even if focus
+// changed and we never received the previous keyup.
+#[derive(Default)]
+struct ProcessingShortcut {
+    held: bool,
+}
+
+impl ProcessingShortcut {
+    fn swallow_enter(&mut self, repeated: bool, shortcut: bool, field: i32) -> bool {
+        if !repeated {
+            self.held = shortcut;
+        }
+        // Search is live. Enter in its single-line edit must not trigger IDOK.
+        repeated && (self.held || shortcut) || !shortcut && field == layout::QUERY
+    }
+}
+
+#[test]
+fn releasing_ctrl_first_keeps_the_repeated_enter_out_of_the_dialog() {
+    let mut key = ProcessingShortcut::default();
+    assert!(!key.swallow_enter(false, true, TYPED));
+    assert!(key.swallow_enter(true, true, TYPED));
+    assert!(key.swallow_enter(true, false, IDOK));
+    // A new, unmodified Enter still works in a multiline field.
+    assert!(!key.swallow_enter(false, false, TYPED));
+    assert!(!key.swallow_enter(true, false, TYPED));
+    // Pressing Ctrl during an ordinary key repeat must not start capture.
+    assert!(key.swallow_enter(true, true, TYPED));
+    assert!(!key.swallow_enter(false, true, TYPED));
+}
+
+#[test]
+fn enter_stays_in_search_but_buttons_and_multiline_edits_keep_their_keys() {
+    let mut key = ProcessingShortcut::default();
+    assert!(key.swallow_enter(false, false, layout::QUERY));
+    assert!(key.swallow_enter(true, false, layout::QUERY));
+    assert!(!key.swallow_enter(false, true, layout::QUERY));
+    for id in [IDOK, HIDE, TEST, TYPED, layout::ORIGINAL, layout::TRANS] {
+        assert!(!key.swallow_enter(false, false, id));
+    }
+}
+
 enum Phase {
     Loading,
     Ready,
@@ -155,6 +200,42 @@ enum Phase {
     Failed,
 }
 
+impl Phase {
+    // TrackPopupMenu runs a nested message loop. A lock or the expiration
+    // deadline can precede delivery of our next ordinary timer tick.
+    fn copyable(&self, now: Instant) -> Option<(&str, Instant)> {
+        match self {
+            Self::Notice {
+                copy: Some(text),
+                until,
+            } if now < *until && !concealed() => Some((text, *until)),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn a_copy_command_cannot_outlive_its_notice_or_cross_a_session_transition() {
+    let now = Instant::now();
+    let until = now + std::time::Duration::from_secs(30);
+    let phase = Phase::Notice {
+        copy: Some("Test".into()),
+        until,
+    };
+    assert_eq!(phase.copyable(now), Some(("Test", until)));
+    assert_eq!(phase.copyable(until), None);
+    assert_eq!(Phase::Notice { copy: None, until }.copyable(now), None);
+    for reason in [Hold::Lock, Hold::Sleep, Hold::Disconnect] {
+        suspend(reason);
+        assert_eq!(phase.copyable(now), None);
+        resume(reason);
+        // The outer dispatch has not yet cleared the old notice.
+        assert_eq!(phase.copyable(now), None);
+        SUSPENDED.set(false);
+        INTERRUPTED.set(false);
+    }
+}
+
 struct App {
     ui: Ui,
     studio: Workspace,
@@ -164,6 +245,7 @@ struct App {
     phase: Phase,
     pending: Option<PendingPress>,
     completed: Option<u64>,
+    processing_enter: ProcessingShortcut,
     registered: bool,
     tray: bool,
     tray_display: Option<(String, Option<bool>)>,
@@ -186,13 +268,15 @@ impl App {
             phase: Phase::Loading,
             pending: None,
             completed: None,
+            processing_enter: ProcessingShortcut::default(),
             registered: false,
             tray: false,
             tray_display: None,
             timer_ms: Cell::new(0),
         };
-        app.register();
+        app.update_hotkey();
         app.update_tray();
+        app.resting_status();
         app.engine.notify(app.ui.main);
         // The model may have won the race with UI creation. The timer is a
         // fallback for a missed wakeup or failed worker, never a startup delay.
@@ -203,16 +287,26 @@ impl App {
         app
     }
 
-    fn register(&mut self) {
+    fn update_hotkey(&mut self) {
         unsafe {
             UnregisterHotKey(self.ui.main, TALK);
-            self.registered = RegisterHotKey(
-                self.ui.main,
-                TALK,
-                MOD_NOREPEAT,
-                KEYS[self.prefs.key].1 as u32,
-            ) != 0;
+            self.registered = !matches!(self.phase, Phase::Failed)
+                && RegisterHotKey(
+                    self.ui.main,
+                    TALK,
+                    MOD_NOREPEAT,
+                    KEYS[self.prefs.key].1 as u32,
+                ) != 0;
         }
+    }
+
+    fn model_failed(&mut self) {
+        self.phase = Phase::Failed;
+        // A failed worker cannot accept another gesture. Release the
+        // global shortcut so it remains available to other applications.
+        self.update_hotkey();
+        self.reset();
+        self.ui.show();
     }
 
     fn update_tray(&mut self) {
@@ -220,6 +314,10 @@ impl App {
             tr("DickTator · Диктовка", "DickTator · Dictation").to_string()
         } else if let Some(status) = self.studio.status() {
             format!("DickTator · {status}")
+        } else if matches!(self.phase, Phase::Failed) {
+            tr("DickTator · Ошибка модели", "DickTator · Model error").to_string()
+        } else if !self.registered {
+            tr("DickTator · Клавиша занята", "DickTator · Key in use").to_string()
         } else {
             format!(
                 "DickTator · {} · {}",
@@ -247,7 +345,7 @@ impl App {
             self.resting_status();
         }
         if !self.tray {
-            self.ui.show();
+            self.ui.ensure_taskbar();
         }
     }
 
@@ -287,28 +385,10 @@ impl App {
     fn resting_status(&self) {
         use paint::Indicator::*;
         let (text, indicator) = match self.phase {
-            Phase::Failed => (
-                tr(
-                    "Ошибка модели. Загрузи сборку заново.",
-                    "Model error. Download the app again.",
-                ),
-                Attention,
-            ),
+            Phase::Failed => return self.ui.model_error(),
             Phase::Loading => (tr("Подготовка модели…", "Loading model…"), Busy),
-            _ if !self.registered => (
-                tr(
-                    "Клавиша занята. Выбери другую.",
-                    "Key in use. Choose another.",
-                ),
-                Attention,
-            ),
-            _ if !self.tray => (
-                tr(
-                    "Трей недоступен. Окно останется на панели задач.",
-                    "Tray unavailable. Using the taskbar.",
-                ),
-                Attention,
-            ),
+            _ if !self.registered => (tr("Клавиша занята", "Key in use"), Attention),
+            _ if !self.tray => (tr("Трей недоступен", "Tray unavailable"), Attention),
             _ if self.studio.streaming() => (
                 self.studio.status().unwrap_or(tr("Запись", "Recording")),
                 if self.studio.paused() {
@@ -320,7 +400,10 @@ impl App {
             _ => (tr("Можно диктовать", "Ready to dictate"), Ready),
         };
         self.ui.status(text, indicator);
-        self.ui.dictation_hint(&self.prefs, self.studio.streaming());
+        self.ui.dictation_hint(
+            self.registered.then_some(KEYS[self.prefs.key].0),
+            self.studio.streaming(),
+        );
     }
 
     fn reset(&mut self) {
@@ -360,14 +443,13 @@ impl App {
             self.phase = Phase::Ready;
             self.ready_after_work(None);
         } else {
-            self.phase = Phase::Failed;
-            self.reset();
-            self.ui.show();
+            self.model_failed();
         }
     }
 
     fn tick(&mut self) {
         self.expire_pending_press();
+        self.recording_events(None);
         if self.studio.timer_needed() {
             let status = self.studio.status();
             self.studio.tick(&self.ui);
@@ -401,7 +483,6 @@ impl App {
                     self.timer(0);
                 }
             }
-            Phase::Active(_) => self.recording_events(),
             _ => {}
         }
     }
@@ -440,10 +521,7 @@ impl App {
             }
             DISMISS => self.reset(),
             COPY => {
-                if let Phase::Notice {
-                    copy: Some(text), ..
-                } = &self.phase
-                {
+                if let Some((text, _)) = self.phase.copyable(Instant::now()) {
                     if target::copy(self.ui.overlay, text) {
                         self.reset();
                     } else {
@@ -454,6 +532,9 @@ impl App {
                     }
                 }
             }
+            // Studio has no visible default Done button. Only an explicit
+            // close/minimize or Escape should hide it.
+            IDOK if !layout::get().screen.compact => {}
             IDCANCEL if self.studio.cancel_connecting(&self.ui) => self.update_studio(),
             HIDE | IDOK | IDCANCEL => {
                 if self.pending.is_some() || matches!(self.phase, Phase::Active(_)) {
@@ -469,7 +550,7 @@ impl App {
             RECORD..=layout::TRAY_PAUSE
             | layout::AUTO_LANGUAGE..=layout::SOURCE_AUTO
             | CAP_PAUSE..=CAP_CLOSE
-            | layout::EDIT..=layout::LOCATE => {
+            | layout::EDIT..=layout::CUE_EN => {
                 let dictating = matches!(self.phase, Phase::Active(_));
                 self.studio.action(&self.ui, id, notification, dictating);
                 self.update_studio();
@@ -493,13 +574,15 @@ impl App {
             STARTUP => {
                 if !settings::set_startup(self.ui.checked(STARTUP)) {
                     self.ui.check(STARTUP, settings::startup());
-                    self.ui.status(
-                        tr(
-                            "Не удалось изменить автозапуск",
-                            "Unable to change launch at sign-in",
-                        ),
-                        paint::Indicator::Attention,
-                    );
+                    if !matches!(self.phase, Phase::Failed) {
+                        self.ui.warning(
+                            tr("Автозапуск", "Launch at sign-in"),
+                            tr(
+                                "Не удалось изменить автозапуск в Windows.",
+                                "Could not change launch at sign-in in Windows.",
+                            ),
+                        );
+                    }
                 }
             }
             MIC if notification == CBN_DROPDOWN => self.studio.discover(&self.ui, false),
@@ -512,7 +595,7 @@ impl App {
                     KEY => {
                         if let Some(i) = self.ui.selection(KEY).filter(|&i| i < KEYS.len()) {
                             self.prefs.key = i;
-                            self.register();
+                            self.update_hotkey();
                         }
                     }
                     MIC => {
@@ -526,15 +609,14 @@ impl App {
                 }
                 self.ui.settings(&self.prefs);
                 self.update_tray();
-                if self.prefs.save() {
-                    self.resting_status();
-                } else {
-                    self.ui.status(
+                self.resting_status();
+                if !self.prefs.save() && !matches!(self.phase, Phase::Failed) {
+                    self.ui.warning(
+                        tr("Не сохранено", "Not saved"),
                         tr(
-                            "Настройки действуют до перезапуска",
-                            "Settings apply until restart",
+                            "Настройки действуют до перезапуска.",
+                            "These settings apply until you restart DickTator.",
                         ),
-                        paint::Indicator::Attention,
                     );
                 }
             }
@@ -605,7 +687,19 @@ impl App {
                 );
                 return true;
             }
-            if !down(VK_CONTROL) {
+            // Use the modifiers of this queued key event, even if the
+            // physical key has already been released on a busy machine.
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            if msg.wParam == VK_RETURN as usize
+                && self.processing_enter.swallow_enter(
+                    msg.lParam & (1 << 30) != 0,
+                    ctrl && self.studio.page != DICTATION,
+                    unsafe { GetDlgCtrlID(msg.hwnd) },
+                )
+            {
+                return true;
+            }
+            if !ctrl {
                 return false;
             }
             if layout::get().screen.paged && matches!(msg.wParam as u16, VK_PRIOR | VK_NEXT) {
@@ -679,6 +773,7 @@ impl App {
             }
             discovery::READY => self.studio.devices_ready(&mut self.ui, &self.prefs.device),
             engine::LOADED => self.poll_engine(),
+            engine::HUD if msg.hwnd == self.ui.main => self.recording_events(Some(msg.wParam)),
             RESET => {}
             WM_DROPFILES | activation::OPEN_FILE => {
                 let file = if msg.message == WM_DROPFILES {
@@ -695,17 +790,27 @@ impl App {
             WM_TIMER if msg.wParam == TIMER => self.tick(),
             TRAY if !matches!(self.phase, Phase::Active(_)) => match msg.lParam as u32 {
                 WM_LBUTTONUP => self.action(SHOW, 0),
-                WM_RBUTTONUP => self.action(
-                    self.ui.menu(
+                WM_RBUTTONUP => {
+                    let id = self.ui.menu(
                         self.prefs.language,
                         self.studio.can_stop(),
                         self.studio.paused(),
                         self.studio.can_pause(),
-                    ),
-                    0,
-                ),
+                        self.phase.copyable(Instant::now()).map(|(_, until)| until),
+                    );
+                    if !concealed() {
+                        if matches!(self.phase, Phase::Notice { until, .. } if Instant::now() >= until)
+                        {
+                            self.reset();
+                        }
+                        self.action(id, 0);
+                    }
+                }
                 _ => {}
             },
+            REFIT_PANEL => self
+                .ui
+                .refit_panel(msg.hwnd, self.studio.displayed_captions()),
             RESTYLE => {
                 self.studio.restyle(&mut self.ui);
             }
@@ -756,7 +861,7 @@ fn run_loop() -> Result<(), ()> {
         if let Some(file) = launch_file() {
             app.open_file(file);
         }
-        if !tray_only || !app.tray || !app.registered {
+        if !tray_only || !app.registered {
             app.ui.show();
         }
         let mut msg = MSG::default();
@@ -778,8 +883,10 @@ pub fn run() -> ExitCode {
     unsafe {
         let instance = CreateMutexW(null_mut(), 0, w!("Local\\DickTator.offline"));
         if !instance.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            activation::activate(launch_file());
+            // A forwarding copy can keep an error dialog open after the
+            // original exits. Only the primary should keep the name alive.
             CloseHandle(instance);
+            activation::activate(launch_file());
             return ExitCode::SUCCESS;
         }
         let ok = !instance.is_null() && run_loop().is_ok();

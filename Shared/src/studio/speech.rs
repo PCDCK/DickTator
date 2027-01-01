@@ -1,4 +1,5 @@
 mod router;
+mod timing;
 use super::{Assets, Config, Control, Cue, Mode, Result, audio, export, record};
 use crate::{Decoder, PRIME_MS, PRIMING, SAMPLE_RATE, append, suffix, translation::Translator};
 use router::{Direction, Recognize, Stream};
@@ -10,13 +11,31 @@ use std::{
 use tinyasr::{DEFAULT_BEAM, Event, Models, Transcription, Word};
 
 const INFERENCE: &str = "Не удалось начать распознавание";
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(400);
+
+// Allow two preview intervals of lag, measured against active capture
+// time. ASR uses the decoder position to limit speculative full passes.
+// Translation uses the input position: the detector normally holds back
+// more than 800 ms even with no queueing. Final cues always translate.
+fn preview_current(elapsed: Duration, offset_ms: u64, samples: u64) -> bool {
+    let through = Duration::from_millis(offset_ms + ms(samples));
+    elapsed.saturating_sub(through) <= PREVIEW_INTERVAL * 2
+}
+
+// Normally a final caption expires 6.5 s after speech ended. A slow
+// translation can arrive after that. Give it at least 3 s of active
+// capture time, unless a newer phrase on this track supersedes it.
+fn late_caption(end_ms: u64, now: Duration) -> Option<u64> {
+    let until = (now.as_millis() as u64).saturating_add(3000);
+    (until > end_ms.saturating_add(6500)).then_some(until)
+}
 
 struct Lane<'a> {
     decoder: Decoder<'a>,
     samples: u64,
     cues: Phrases<'a>,
     last_draft: Option<Instant>,
-    needs_preview: bool,
+    preview: Option<&'a Direction<'a>>,
 }
 
 /// File and live decoders publish the same timed, searchable phrases.
@@ -28,6 +47,7 @@ struct Phrases<'a> {
     offset_ms: u64,
     language: Option<super::SpokenLanguage>,
     last_word: Option<Word>,
+    correction: Option<(super::SpokenLanguage, u64)>,
     last_end: u64,
 }
 
@@ -41,18 +61,35 @@ impl<'a> Phrases<'a> {
             offset_ms: 0,
             language: None,
             last_word: None,
+            correction: None,
             last_end: 0,
         }
     }
 
     // An explicit selection bypasses script inference entirely. Only the
     // language assigned to this phrase and its translation can change.
-    fn source<'b>(
+    fn evidence<'b>(
         &self,
+        start: f32,
         parts: impl IntoIterator<Item = &'b str>,
     ) -> Option<super::SpokenLanguage> {
-        self.language
-            .map(|selected| crate::language::phrase_language(parts).unwrap_or(selected))
+        self.language?;
+        // TinyASR aligns neighbouring words on a 40 ms grid. Carry the
+        // correction across a split commit only within that word gap.
+        let begin_ms = ((start * 1000.).round() as u64).saturating_sub(self.lead_ms);
+        let previous = self
+            .correction
+            .and_then(|(lang, end)| (begin_ms <= end.saturating_add(120)).then_some(lang));
+        crate::language::phrase_with_context(parts, previous)
+    }
+
+    fn after_feed(&self, detected: Option<super::SpokenLanguage>) -> Option<super::SpokenLanguage> {
+        if detected == self.language
+            && let Some((corrected, _)) = self.correction
+        {
+            return Some(corrected);
+        }
+        detected
     }
 
     fn direction(&self, source: Option<super::SpokenLanguage>) -> Option<&'a Direction<'a>> {
@@ -84,7 +121,12 @@ impl<'a> Phrases<'a> {
             if cues.is_empty() {
                 continue;
             }
-            let source = self.source(cues.iter().map(|c| c.original.as_str()));
+            let source = self
+                .evidence(sentence[0].start, cues.iter().map(|c| c.original.as_str()))
+                .or(self.language);
+            self.correction = source
+                .filter(|_| source != self.language)
+                .map(|lang| (lang, self.last_end));
             if let Some(direction) = self.direction(source) {
                 let engine = direction.model()?;
                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
@@ -190,13 +232,26 @@ fn interval(first: &Word, last: &Word, previous: u64, limit: u64, lead_ms: u64) 
 }
 
 impl Lane<'_> {
-    fn reset_draft(&mut self, control: &Control) {
+    fn publish(&mut self, control: &Control, words: &[Word], limit: u64) -> Result<()> {
+        let previous = self.cues.last_end;
+        self.cues.commit(control, words, limit)?;
+        self.reset_draft(control, self.cues.last_end != previous);
+        Ok(())
+    }
+
+    fn reset_draft(&mut self, control: &Control, published: bool) {
+        // Read the clock before taking the state lock. A pause must
+        // suspend this deadline along with the rest of the recording.
+        let now = published.then(|| control.time().duration());
         self.last_draft = None;
-        self.needs_preview = false;
+        self.preview = None;
         let mut state = control.lock();
         let meter = &mut state.view.meters[self.cues.index];
         meter.draft.clear();
         meter.translated.clear();
+        if let Some(now) = now {
+            meter.caption_until_ms = late_caption(self.cues.offset_ms + self.cues.last_end, now);
+        }
     }
 
     fn update(&mut self, control: &Control, events: Vec<Event>) -> Result<()> {
@@ -209,8 +264,7 @@ impl Lane<'_> {
             match event {
                 Event::Eou { .. } => {}
                 Event::Commit(words) => {
-                    self.cues.commit(control, &words, limit)?;
-                    self.reset_draft(control);
+                    self.publish(control, &words, limit)?;
                 }
                 Event::Replace(words) => {
                     // Replace only this language segment, preserving earlier turns.
@@ -220,31 +274,33 @@ impl Lane<'_> {
                             cue.track != self.cues.index || cue.start < self.cues.offset_ms
                         });
                         state.view.count = state.cues.len();
+                        state.view.meters[self.cues.index].caption_until_ms = None;
                         state.view.recent.retain(|cue| {
                             cue.track != self.cues.index || cue.start < self.cues.offset_ms
                         });
                     }
                     self.cues.last_end = 0;
                     self.cues.last_word = None;
-                    self.cues.commit(control, &words, limit)?;
-                    self.reset_draft(control);
+                    self.cues.correction = None;
+                    self.publish(control, &words, limit)?;
                 }
                 Event::Partial { open, tail } => {
                     let mut draft = String::new();
                     append(&mut draft, &open);
                     append(&mut draft, &tail);
                     let next = suffix(&draft, 300).to_owned();
-                    let evidence = self
-                        .cues
-                        .language
-                        .and_then(|_| crate::language::phrase_language([next.as_str()]));
+                    let evidence = open
+                        .first()
+                        .or(tail.first())
+                        .and_then(|first| self.cues.evidence(first.start, [next.as_str()]));
+                    let direction = self.cues.direction(evidence.or(self.cues.language));
                     let mut state = control.lock();
                     let meter = &mut state.view.meters[self.cues.index];
                     if meter.draft != next {
                         // A correction can even flip a negation. Never show the
                         // previous translation underneath the new draft.
                         meter.translated.clear();
-                        self.needs_preview = !next.is_empty() && self.cues.translator.is_some();
+                        self.preview = direction.filter(|_| !next.is_empty());
                         if evidence.is_some() {
                             meter.language = evidence;
                         }
@@ -264,40 +320,49 @@ impl<'a> Recognize<'a> for Lane<'a> {
             samples: 0,
             cues,
             last_draft: None,
-            needs_preview: false,
+            preview: None,
         })
     }
 
     fn feed(&mut self, control: &Control, pcm: &[f32]) -> Result<()> {
+        let elapsed = control.time().duration();
         for chunk in pcm.chunks(1600) {
             self.samples += chunk.len() as u64;
-            let events = self.decoder.session.push(chunk);
+            let behind = !preview_current(elapsed, self.cues.offset_ms, self.samples);
+            let events = self.decoder.session.push_with_backlog(chunk, behind);
             self.update(control, events)?;
         }
-        // Retry a deferred draft even when the next block is silence.
-        if self.needs_preview
+        Ok(())
+    }
+
+    fn preview(&mut self, control: &Control, received: u64) -> Result<()> {
+        // Only the latest draft survives this input block. A language
+        // switch has already committed the previous decoder's words.
+        if let Some(engine) = self.preview
+            && !control.stopped()
             && self
                 .last_draft
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+                .is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+            && preview_current(control.time().duration(), 0, received)
         {
-            self.needs_preview = false;
+            self.preview = None;
             self.last_draft = Some(Instant::now());
             let draft = control.lock().view.meters[self.cues.index].draft.clone();
-            let source = self.cues.source([draft.as_str()]);
-            let Some(engine) = self.cues.direction(source) else {
-                return Ok(());
-            };
             let preview = engine.model()?.translate(&draft);
             control.lock().view.meters[self.cues.index].translated = preview;
         }
         Ok(())
     }
 
+    fn phrases(&self) -> &Phrases<'a> {
+        &self.cues
+    }
+
     fn end(mut self, control: &Control) -> Result<()> {
         let events = self.decoder.session.finish();
         self.update(control, events)?;
         if self.cues.language.is_some() {
-            self.reset_draft(control);
+            self.reset_draft(control, false);
         }
         Ok(())
     }
@@ -307,7 +372,7 @@ pub(super) fn run(
     config: &Config,
     assets: Assets,
     control: &Control,
-    rx: mpsc::Receiver<record::Packet>,
+    rx: mpsc::Receiver<record::Input>,
     recovery: &mut super::recovery::Recovery,
 ) -> Result<()> {
     let (send, speech) = mpsc::sync_channel(1024);
@@ -382,16 +447,13 @@ fn infer(
         let lane = Stream::<Offline>::new(config, 0, &models, translations, detector.as_ref())?;
         return transcribe(config, control, lane);
     }
-    let mut lanes = Vec::with_capacity(config.tracks.len());
-    for index in 0..config.tracks.len() {
-        lanes.push(Stream::<Lane>::new(
-            config,
-            index,
-            &models,
-            translations,
-            detector.as_ref(),
-        )?);
+    let count = config.tracks.len();
+    let create =
+        |index| Stream::<Lane>::new(config, index, &models, translations, detector.as_ref());
+    if config.mode.streams() && (2..=super::SpeechModel::threads()).contains(&count) {
+        return live_tracks(control, speech, count, create);
     }
+    let mut lanes = (0..count).map(create).collect::<Result<Vec<_>>>()?;
     control.lock().view.loading = false;
     for block in speech {
         lanes[block.track].push(control, &block.pcm)?;
@@ -400,6 +462,60 @@ fn infer(
         lane.finish(control)?;
     }
     Ok(())
+}
+
+// Each track has one worker and a bounded queue. A long decode can overlap
+// with the other tracks without blocking active capture or WAV writes.
+// The dispatcher transfers ownership of each buffer without copying it.
+fn live_tracks<'a>(
+    control: &Control,
+    speech: mpsc::Receiver<record::Block>,
+    count: usize,
+    create: impl Fn(usize) -> Result<Stream<'a, Lane<'a>>> + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let loading = AtomicUsize::new(count);
+    thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(count);
+        let mut inputs = Vec::with_capacity(count);
+        for index in 0..count {
+            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(8);
+            let loading = &loading;
+            let create = &create;
+            let job = thread::Builder::new()
+                .name(format!("studio-live-{index}"))
+                .spawn_scoped(scope, move || {
+                    let result = Models::on_current_thread(|| {
+                        let mut lane = create(index)?;
+                        if loading.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            control.lock().view.loading = false;
+                        }
+                        for pcm in rx {
+                            lane.push(control, &pcm)?;
+                        }
+                        lane.finish(control)
+                    });
+                    if result.is_err() {
+                        control.stop();
+                    }
+                    result
+                })
+                .map_err(|_| INFERENCE)?;
+            inputs.push(tx);
+            jobs.push(job);
+        }
+        for block in speech {
+            if inputs[block.track].send(block.pcm).is_err() {
+                break; // the failed worker owns the original error
+            }
+        }
+        drop(inputs);
+        let mut result = Ok(());
+        for job in jobs {
+            result = result.and(job.join().unwrap_or(Err(INFERENCE)));
+        }
+        result
+    })
 }
 
 fn ms(samples: u64) -> u64 {
@@ -468,6 +584,10 @@ impl<'a> Recognize<'a> for Offline<'a> {
             }
         }
         Ok(())
+    }
+
+    fn phrases(&self) -> &Phrases<'a> {
+        &self.phrases
     }
 
     fn end(mut self, control: &Control) -> Result<()> {
@@ -549,31 +669,161 @@ mod tests {
         let en = Direction::new(path, "en");
         let mut cues = Phrases::new(0, Some(&ru));
         let speech = ["Hello, how are you?"];
-        assert_eq!(cues.source(speech), None);
+        assert_eq!(cues.evidence(0., speech), None);
         assert!(std::ptr::eq(cues.direction(None).unwrap(), &ru));
 
         cues.language = Some(Russian);
         cues.alternate = Some(&en);
-        let source = cues.source(speech);
+        let source = cues.evidence(0., speech).or(cues.language);
         assert_eq!(source, Some(English));
         assert!(std::ptr::eq(cues.direction(source).unwrap(), &en));
         assert_eq!(cues.language, Some(Russian));
-        assert_eq!(cues.source(["London"]), Some(Russian));
-        assert_eq!(
-            cues.source(["Проверим связь", "hello world"]),
-            Some(Russian)
-        );
+        assert_eq!(cues.evidence(0., ["London"]), None);
+        assert_eq!(cues.evidence(0., ["Проверим связь", "hello world"]), None);
         assert!(std::ptr::eq(
-            cues.direction(cues.source(["Всё в порядке."])).unwrap(),
+            cues.direction(cues.evidence(0., ["Всё в порядке."]).or(cues.language))
+                .unwrap(),
             &ru
         ));
 
         // An auto project still records the corrected language with translation off.
         let mut no_translation = Phrases::new(0, None);
         no_translation.language = Some(English);
-        let source = no_translation.source(["Сегодня", "отличная погода."]);
+        let source = no_translation.evidence(0., ["Сегодня", "отличная погода."]);
         assert_eq!(source, Some(Russian));
         assert!(no_translation.direction(source).is_none());
+    }
+
+    #[test]
+    fn a_short_tail_keeps_the_language_only_at_a_matching_word_boundary() {
+        use super::super::SpokenLanguage::{English, Russian};
+        for (chosen, actual, tail, different) in [
+            (Russian, English, "today.", "Нет."),
+            (English, Russian, "сегодня.", "No."),
+        ] {
+            let mut cues = Phrases::new(0, None);
+            cues.language = Some(chosen);
+            cues.last_end = 9800;
+            cues.offset_ms = 40000;
+            assert_eq!(cues.evidence(10., [tail]), None);
+            cues.correction = Some((actual, cues.last_end));
+            assert_eq!(cues.evidence(10., [tail]), Some(actual));
+            assert_eq!(cues.evidence(10.12, [tail]), Some(actual));
+            for word in [
+                different,
+                "42",
+                "https://example.org",
+                "Windows",
+                "API",
+                "test или нет",
+            ] {
+                assert_eq!(cues.evidence(10., [word]), None);
+            }
+            assert_eq!(cues.evidence(10.16, [tail]), None);
+            cues.language = None;
+            assert_eq!(cues.evidence(10., [tail]), None);
+        }
+    }
+
+    #[test]
+    fn a_split_commit_updates_only_its_own_track_and_keeps_real_replies() {
+        use super::super::{
+            Clock, Meter,
+            SpokenLanguage::{English, Russian},
+        };
+        let control = Control {
+            restore_waveform: std::sync::Once::new(),
+            state: Default::default(),
+            waveform: Default::default(),
+            media: Default::default(),
+            stop: Default::default(),
+            clock: std::sync::Mutex::new(Clock {
+                start: None,
+                end: None,
+                before: Duration::ZERO,
+                history: Default::default(),
+                gains: Vec::new(),
+            }),
+        };
+        control.lock().view.meters = vec![Meter::default(); 2];
+        let mut a = Phrases::new(0, None);
+        let mut b = Phrases::new(1, None);
+        a.language = Some(Russian);
+        b.language = Some(Russian);
+        a.offset_ms = 5000;
+        let word = |text: &str, start: f32, end: f32| Word {
+            text: text.to_owned(),
+            start,
+            end,
+            join: false,
+        };
+        a.commit(
+            &control,
+            &[
+                word("The", 0.2, 0.4),
+                word("weather", 0.4, 0.9),
+                word("is", 0.9, 1.),
+                word("nice", 1., 1.2),
+            ],
+            2000,
+        )
+        .unwrap();
+        // The acoustic badge is updated just after a feed callback.
+        assert_eq!(a.after_feed(Some(Russian)), Some(English));
+        assert_eq!(b.after_feed(Some(Russian)), Some(Russian));
+        assert_eq!(a.after_feed(None), None);
+        let tail = word("today.", 1.2, 1.6);
+        a.commit(&control, std::slice::from_ref(&tail), 2000)
+            .unwrap();
+        b.commit(&control, &[tail], 2000).unwrap();
+        {
+            let state = control.lock();
+            assert_eq!(state.cues[1].language, Some(English));
+            assert_eq!((state.cues[1].start, state.cues[1].end), (6000, 6400));
+            assert_eq!(state.cues[2].language, Some(Russian));
+            assert_eq!(state.view.meters[0].language, Some(English));
+            assert_eq!(state.view.meters[1].language, Some(Russian));
+        }
+        a.commit(&control, &[word("Да.", 1.6, 1.92)], 2000).unwrap();
+        let state = control.lock();
+        assert_eq!(a.after_feed(Some(Russian)), Some(Russian));
+        assert_eq!(state.cues[3].language, Some(Russian));
+        assert_eq!(state.cues[3].original, "Да.");
+        assert_eq!(state.view.meters[0].language, Some(Russian));
+    }
+
+    #[test]
+    fn a_delayed_translation_does_not_expire_before_it_can_be_read() {
+        let deadline = |now| late_caption(8_000, Duration::from_millis(now));
+        assert_eq!(deadline(7_980), None);
+        assert_eq!(deadline(11_500), None);
+        assert_eq!(deadline(11_501), Some(14_501));
+        assert_eq!(deadline(18_000), Some(21_000));
+    }
+
+    #[test]
+    fn preview_tracks_the_absolute_audio_clock_across_language_switches() {
+        let now = Duration::from_millis(30_000);
+        assert!(!preview_current(now, 28_000, 16_000));
+        assert!(preview_current(now, 28_200, 16_000));
+        assert!(preview_current(now, 29_000, 16_000));
+        assert!(preview_current(now, 30_000, 16_000));
+    }
+
+    #[test]
+    fn detector_lookahead_is_not_translation_backlog() {
+        // A lane has accepted ten seconds of audio. Its new decoder
+        // starts at 7 s, and the detector is holding 28 Silero frames.
+        let now = Duration::from_secs(10);
+        let received = 10 * SAMPLE_RATE as u64;
+        let decoded = 3 * SAMPLE_RATE as u64 - 28 * 512;
+        assert!(!preview_current(now, 7000, decoded));
+        assert!(preview_current(now, 0, received));
+        assert!(!preview_current(
+            now + Duration::from_millis(801),
+            0,
+            received
+        ));
     }
 
     #[test]

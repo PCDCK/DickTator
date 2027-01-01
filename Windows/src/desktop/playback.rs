@@ -1,11 +1,12 @@
 //! Local playback through the shared-mode render endpoint. Only the worker
 //! owns COM objects. A new seek drops the previous job before taking output.
-use super::{Com, audio::enumerator};
+use super::{Com, audio::enumerator, driver::Watch};
 use crate::interface::tr;
 use dicktator_core::studio::{Playback, Studio};
 use std::{
+    cell::RefCell,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -23,39 +24,90 @@ fn output_error() -> &'static str {
 }
 static SPEAKERS: Mutex<()> = Mutex::new(());
 
+// A blocked render endpoint must not accumulate waiting threads or seeks.
+// Keep only the last replacement. The worker retires as soon as it's empty.
+#[derive(Default)]
+struct Pending {
+    closed: bool,
+    next: Option<Box<dyn FnOnce() + Send>>,
+}
+
+fn schedule(play: impl FnOnce() + Send + 'static) -> Result<()> {
+    thread_local! {
+        static WORKER: RefCell<Weak<Mutex<Pending>>> = const { RefCell::new(Weak::new()) };
+    }
+    WORKER.with_borrow_mut(|worker| {
+        // The lock is held only between renders. If caught in that handoff,
+        // start a new worker. The previous request has already been cancelled.
+        if let Some(queue) = worker.upgrade()
+            && let Ok(mut pending) = queue.try_lock()
+            && !pending.closed
+        {
+            pending.next = Some(Box::new(play));
+            return Ok(());
+        }
+        let queue = Arc::new(Mutex::new(Pending::default()));
+        *worker = Arc::downgrade(&queue);
+        thread::Builder::new()
+            .name("studio-play".into())
+            .spawn(move || {
+                play();
+                loop {
+                    let mut pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(next) = pending.next.take() else {
+                        pending.closed = true;
+                        break;
+                    };
+                    drop(pending);
+                    next();
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| output_error())
+    })
+}
+
 pub struct Player {
     pub stop: Arc<AtomicBool>,
     position: Arc<AtomicU64>,
     done: mpsc::Receiver<Result<()>>,
+    driver: Arc<Watch>,
 }
 
 impl Player {
-    pub fn start(studio: Arc<Studio>, offset: u64, track: Option<usize>) -> Result<Self> {
+    pub fn start(studio: &Arc<Studio>, offset: u64, track: Option<usize>) -> Result<Self> {
         let (tx, done) = mpsc::channel();
         let position = Arc::new(AtomicU64::new(offset));
         let progress = position.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        thread::Builder::new()
-            .name("studio-play".into())
-            .spawn(move || {
-                if flag.load(Ordering::Acquire) {
-                    return;
+        let driver = Arc::new(Watch::new());
+        let watch = driver.clone();
+        // A seek queued behind a stuck endpoint must not retain a closed project.
+        let studio = Arc::downgrade(studio);
+        schedule(move || {
+            if flag.load(Ordering::Acquire) || !watch.opening() {
+                return;
+            }
+            let Some(studio) = studio.upgrade() else {
+                return;
+            };
+            let source = studio.playback(offset, track);
+            drop(studio);
+            let result = source.and_then(|source| {
+                let _guard = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner());
+                if flag.load(Ordering::Acquire) || !watch.opening() {
+                    return Ok(());
                 }
-                let result = studio.playback(offset, track).and_then(|source| {
-                    let _guard = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner());
-                    if flag.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    render(source, offset, &progress, &flag)
-                });
-                let _ = tx.send(result);
-            })
-            .map_err(|_| output_error())?;
+                render(source, offset, &progress, &flag, &watch)
+            });
+            let _ = tx.send(watch.finish().map_err(|_| output_error()).and(result));
+        })?;
         Ok(Self {
             stop,
             position,
             done,
+            driver,
         })
     }
 
@@ -66,7 +118,7 @@ impl Player {
     pub fn finished(&self) -> Option<Result<()>> {
         match self.done.try_recv() {
             Ok(value) => Some(value),
-            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Empty) => self.driver.poll(false).map(|_| Err(output_error())),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(output_error())),
         }
     }
@@ -83,6 +135,7 @@ fn render(
     offset: u64,
     progress: &AtomicU64,
     stop: &AtomicBool,
+    watch: &Watch,
 ) -> Result<()> {
     let _com = Com::worker().map_err(|_| output_error())?;
     // The shared engine converts to the endpoint's native format. No
@@ -125,6 +178,10 @@ fn render(
         let mut previous = 0;
         while !stop.load(Ordering::Acquire) {
             let buffered = client.GetCurrentPadding().map_err(|_| output_error())?;
+            watch.progress().map_err(|_| output_error())?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let played = frames.saturating_sub(u64::from(buffered));
             if played != previous {
                 progress.store(
@@ -153,15 +210,26 @@ fn render(
                     .GetBuffer(n as u32)
                     .map_err(|_| output_error())?
                     .cast::<i16>();
+                if stop.load(Ordering::Acquire) || watch.progress().is_err() {
+                    sink.ReleaseBuffer(n as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                        .map_err(|_| output_error())?;
+                    break;
+                }
                 for (i, value) in audio[..n * Playback::CHANNELS].iter().enumerate() {
                     raw.add(i).write_unaligned((value * 32768.).round() as i16);
                 }
                 sink.ReleaseBuffer(n as u32, 0)
                     .map_err(|_| output_error())?;
                 if frames == 0 {
+                    if stop.load(Ordering::Acquire) || watch.progress().is_err() {
+                        break;
+                    }
                     client.Start().map_err(|_| output_error())?;
                 }
                 frames += n as u64;
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
             }
             thread::sleep(Duration::from_millis(8));
         }
@@ -170,4 +238,31 @@ fn render(
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_blocked_output_retains_only_the_latest_seek() {
+    let (resume, wait) = mpsc::channel();
+    let (report, played) = mpsc::channel();
+    let first = report.clone();
+    schedule(move || {
+        first.send((thread::current().id(), 0)).unwrap();
+        let _ = wait.recv();
+    })
+    .unwrap();
+    let (worker, _) = played.recv_timeout(Duration::from_secs(3)).unwrap();
+    for offset in 1..=100 {
+        let report = report.clone();
+        schedule(move || report.send((thread::current().id(), offset)).unwrap()).unwrap();
+    }
+    drop(report);
+    resume.send(()).unwrap();
+    assert_eq!(
+        played.recv_timeout(Duration::from_secs(3)),
+        Ok((worker, 100))
+    );
+    assert_eq!(
+        played.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

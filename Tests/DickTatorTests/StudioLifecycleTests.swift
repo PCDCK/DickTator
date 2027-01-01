@@ -13,6 +13,30 @@ final class StudioLifecycleTests: XCTestCase {
     try MainActor.assumeIsolated { try test(prefs) }
   }
 
+  func testCaptureNoticesNameMissingTracksAndRespectIntentionalMute() throws {
+    let tracks = ["Mic", "Call", "Player"].map { StudioTrack(name: $0, language: "auto") }
+    let raw = #"{"level":0,"active":true,"draft":"","translated":"","issue":"unrecognized"}"#
+    let missing = try JSONDecoder().decode(StudioSnapshot.Meter.self, from: Data(raw.utf8))
+    var result = StudioSnapshot()
+    result.count = 1
+    result.meters = [.init(active: true), missing, .init(issue: .silent)]
+    let expected = tr("Речь не распознана · Call  /  Без звука · Player",
+                      "No speech recognized · Call  /  No audio · Player")
+    XCTAssertEqual(result.completionNotice(for: tracks, streams: true), expected)
+    XCTAssertNil(result.completionNotice(for: tracks, streams: false))
+    result.meters[1].issue = nil
+    result.meters[2].issue = .muted
+    XCTAssertNil(result.completionNotice(for: tracks, streams: true))
+    result.count = 0
+    result.meters = Array(repeating: .init(issue: .muted), count: 3)
+    XCTAssertEqual(result.completionNotice(for: tracks, streams: true),
+                   tr("Все дорожки заглушены.", "All tracks were muted."))
+    result.meters[0] = missing
+    XCTAssertEqual(result.completionNotice(for: tracks, streams: true),
+                   tr("Речь не распознана. Проверь язык и уровень звука.",
+                      "No speech recognized. Check the language and input level."))
+  }
+
   func testLaunchFilesPreservePathsAndIgnoreProcessFlags() {
     let file = URL(filePath: "/tmp/Файл 1.srt", directoryHint: .notDirectory)
     XCTAssertEqual(LaunchFiles.parse([file.path]), [file])
@@ -72,6 +96,128 @@ final class StudioLifecycleTests: XCTestCase {
         XCTAssertEqual(job.lanes.map(\.language), [.russian, .english])
         XCTAssertNil(try job.parameters().0.fallbackLanguage)
       }
+    }
+  }
+
+  func testRecordingAndCaptionsRememberOnlyTheirOwnConnectedInputs() throws {
+    try withPreferences { prefs in
+      prefs.set("ru", forKey: "studio.mic")
+      prefs.set("en", forKey: "studio.app")
+      let record = StudioJob(.record, preferences: prefs)
+      let live = StudioJob(.live, preferences: prefs)
+      record.setSource(.system, index: 1)
+      record.lanes[1].language = .automatic
+      live.lanes[0].language = .english
+      record.rememberInputLanguages()
+      live.rememberInputLanguages()
+
+      XCTAssertEqual(StudioJob(.record, preferences: prefs).lanes.map(\.language),
+                     [.russian, .automatic])
+      XCTAssertEqual(StudioJob(.live, preferences: prefs).lanes.map(\.language),
+                     [.english, .english])
+      XCTAssertNil(prefs.object(forKey: "studio.live.app"))
+      XCTAssertEqual(prefs.string(forKey: "studio.app"), "en")
+      XCTAssertEqual(prefs.string(forKey: "studio.mic"), "ru")
+    }
+  }
+
+  func testCaptionColumnsKeepConcurrentDraftsAndFinalsTogether() throws {
+    try withPreferences { prefs in
+      let job = StudioJob(.live, preferences: prefs)
+      let player = OutputProcess(id: 1, pid: 11, name: "Player")
+      let call = OutputProcess(id: 2, pid: 22, name: "Call with a long application name")
+      job.lanes[1].source = .application(player)
+      job.lanes.append(.init(microphone: false, source: .application(call), language: .automatic))
+      job.tracks = ["Mic", player.title, call.title].map { StudioTrack(name: $0, language: "auto") }
+      let long = String(repeating: "We'll meet after the break. ", count: 9)
+      job.snapshot.durationMs = 10000
+      job.snapshot.meters = [
+        .init(draft: "Я согласен", translated: "I agree"),
+        .init(draft: long),
+        .init(),
+      ]
+      job.snapshot.recent = [
+        .init(track: 2, start: 6000, end: 7100, original: "Да.", translated: "Yes."),
+        .init(track: 2, start: 7500, end: 8200, original: "Когда?", translated: "When?"),
+        .init(track: 1, start: 8100, end: 9200, original: "One.", translated: "Один."),
+      ]
+      let captions = StudioCaptions(job: job)
+      let first = captions.presentation.columns
+      XCTAssertEqual(first, [
+        .init(id: 0, title: "1 · Mic", source: "Я согласен", translated: "I agree"),
+        .init(id: 1, title: "2 · Player", source: long, translated: ""),
+        .init(id: 2, title: "3 · \(call.name)", source: "Когда?", translated: "When?"),
+      ])
+      job.snapshot.meters[0].level = 91
+      XCTAssertEqual(captions.presentation.columns, first)
+      job.snapshot.meters[0].translated = ""
+      job.snapshot.meters[1].translated = "Встретимся после перерыва."
+      XCTAssertEqual(captions.presentation.columns.map(\.translated),
+                     ["", "Встретимся после перерыва.", "When?"])
+      job.snapshot.meters[1].draft = ""
+      job.mix(index: 0, percent: 100, muted: true)
+      XCTAssertEqual(captions.presentation.columns, [
+        .init(id: 1, title: "2 · Player", source: "One.", translated: "Один."),
+        .init(id: 2, title: "3 · \(call.name)", source: "Когда?", translated: "When?"),
+      ])
+    }
+  }
+
+  func testCaptionExpiryAndMuteUseConnectedTrackNumbers() throws {
+    try withPreferences { prefs in
+      let job = StudioJob(.record, preferences: prefs)
+      job.lanes[0].source = nil
+      job.lanes[1].source = .application(.init(id: 1, pid: 11, name: "Call"))
+      job.lanes.append(.init(microphone: false, source: .application(
+        .init(id: 2, pid: 22, name: "Player")), language: .automatic))
+      job.tracks = ["Call", "Player"].map { StudioTrack(name: $0, language: "auto") }
+      job.snapshot.durationMs = 10000
+      job.snapshot.recent = [
+        .init(track: 1, start: 9800, end: 10010, original: "Two", translated: "Два"),
+        .init(track: 0, start: 2000, end: 3501, original: "Один", translated: "One"),
+      ]
+      let captions = StudioCaptions(job: job)
+      XCTAssertEqual(captions.presentation.columns.map(\.source), ["Один", "Two"])
+      job.mix(index: 2, percent: 100, muted: true)
+      XCTAssertEqual(captions.presentation.columns.map(\.id), [0])
+      job.mix(index: 2, percent: 100, muted: false)
+      job.snapshot.durationMs += 1
+      XCTAssertEqual(captions.presentation.columns, [
+        .init(id: 1, title: "2 · Player", source: "Two", translated: "Два")
+      ])
+      job.snapshot.durationMs = 16510
+      XCTAssertTrue(captions.presentation.waiting)
+      // A translation delivered late on track 0 only extends that column.
+      let decoder = JSONDecoder()
+      decoder.keyDecodingStrategy = .convertFromSnakeCase
+      let json = #"{"active":true,"level":0,"draft":"","translated":"","caption_until_ms":19510}"#
+      job.snapshot.meters = [try decoder.decode(StudioSnapshot.Meter.self, from: Data(json.utf8)), .init()]
+      XCTAssertEqual(captions.presentation.columns.map(\.translated), ["One"])
+      job.snapshot.durationMs = 19510
+      XCTAssertTrue(captions.presentation.waiting)
+    }
+  }
+
+  func testSingleCaptionStaysUnlabelledAndPauseOverridesMute() throws {
+    try withPreferences { prefs in
+      let job = StudioJob(.live, preferences: prefs)
+      job.tracks = [.init(name: "Mic", language: "auto")]
+      let captions = StudioCaptions(job: job)
+      XCTAssertTrue(captions.presentation.waiting)
+      XCTAssertEqual(captions.presentation.columns.first?.source, tr("Ожидаю речь…", "Waiting for speech…"))
+      job.snapshot.loading = true
+      XCTAssertEqual(captions.presentation.columns.first?.source, tr("Подготовка…", "Preparing…"))
+      job.snapshot.loading = false
+      job.snapshot.meters = [.init(draft: "Hello", translated: "Привет")]
+      XCTAssertEqual(captions.presentation.columns, [
+        .init(id: 0, title: nil, source: "Hello", translated: "Привет")
+      ])
+      job.mix(index: 0, percent: 100, muted: true)
+      XCTAssertFalse(captions.presentation.waiting)
+      XCTAssertEqual(captions.presentation.columns.first?.source, tr("Все дорожки заглушены", "All tracks muted"))
+      job.snapshot.paused = true
+      XCTAssertEqual(captions.presentation.columns.first?.source, tr("Пауза", "Paused"))
+      XCTAssertEqual(captions.presentation.columns.first?.translated, "")
     }
   }
 
@@ -159,6 +305,50 @@ final class StudioLifecycleTests: XCTestCase {
       XCTAssertEqual(text.languageOptions, [.russian, .english])
       XCTAssertEqual(try text.parameters().0.tracks.first?.language, "ru")
       XCTAssertNil(try text.parameters().0.fallbackLanguage)
+    }
+  }
+
+  func testEditingDetectedLanguageDoesNotDropTextOrChangeTheWholeTrack() throws {
+    try withPreferences { prefs in
+      let json = """
+      [{"track":0,"start":0,"end":600,"original":"Hi","translated":"Привет","language":"ru"},
+       {"track":0,"start":600,"end":800,"original":"Да","translated":"Yes","language":"ru"},
+       {"track":1,"start":0,"end":700,"original":"Old","translated":""}]
+      """
+      let job = StudioJob(.file, preferences: prefs)
+      job.history = try JSONDecoder().decode([StudioSnapshot.Cue].self, from: Data(json.utf8))
+      job.tracks = [.init(name: "Call", language: "auto"), .init(name: "Fixed", language: "en")]
+      job.snapshot.done = true
+      job.snapshot.count = job.history.count
+      job.edit(at: 0)
+      job.correctLanguage(.automatic, at: 0)
+      XCTAssertTrue(job.corrections.isEmpty)
+      job.correctLanguage(.english, at: 0)
+      let draft = try XCTUnwrap(job.corrections[0])
+      let payload = try JSONEncoder().encode(draft)
+      XCTAssertEqual(try JSONDecoder().decode(StudioCorrection.self, from: payload).language, "en")
+      XCTAssertEqual(draft.translated, "Привет")
+      XCTAssertEqual(job.history[0].language, "ru")
+      XCTAssertEqual(job.tracks[0].language, "auto")
+      job.update(\.translated, value: "Здравствуйте")
+      job.edit(at: 1)
+      job.correctLanguage(.english, at: 0) // Stale control from a different phrase.
+      XCTAssertNil(job.draft?.language)
+      job.edit(at: 0)
+      XCTAssertEqual(job.draft?.language, "en")
+      XCTAssertEqual(job.draft?.translated, "Здравствуйте")
+      job.correctLanguage(.russian, at: 0)
+      XCTAssertNil(job.draft?.language)
+      XCTAssertEqual(job.corrections.count, 1)
+      job.update(\.translated, value: "Привет")
+      XCTAssertTrue(job.corrections.isEmpty)
+      job.correctLanguage(.english, at: 0)
+      job.resetPhrase()
+      XCTAssertTrue(job.corrections.isEmpty)
+      job.edit(at: 2)
+      job.correctLanguage(.russian, at: 2)
+      XCTAssertTrue(job.corrections.isEmpty)
+      job.endEditing()
     }
   }
 
@@ -284,6 +474,106 @@ final class StudioLifecycleTests: XCTestCase {
     }
   }
 
+  func testAudioReservationsUseDriverIdentityAndLimitPendingTapGroups() throws {
+    let devices = StudioDeviceReservations()
+    let first = StudioCapture(), second = StudioCapture(), third = StudioCapture()
+    let dictation = AudioCaptureService()
+    func app(_ id: UInt32, _ pid: Int32, _ name: String = "Player") -> StudioSource {
+      .application(OutputProcess(id: id, pid: pid, name: name))
+    }
+    try devices.reserve(app(1, 11), for: first)
+    XCTAssertThrowsError(try devices.reserve(app(1, 11, "Renamed"), for: second))
+    XCTAssertNoThrow(try devices.check([app(2, 11), app(1, 22)]))
+    try devices.reserve(app(2, 22), for: second)
+    XCTAssertThrowsError(try devices.reserve(app(3, 33), for: third))
+    // The second group can still connect both of its selected apps.
+    try devices.reserve(app(3, 33), for: second)
+    try devices.reserve(.microphone("usb-a"), for: dictation)
+    XCTAssertThrowsError(try devices.check([.microphone("")]))
+    XCTAssertNoThrow(try devices.check([.microphone("usb-b")]))
+    devices.releaseLast(for: dictation)
+    try devices.reserve(.microphone(""), for: third)
+    XCTAssertThrowsError(try devices.reserve(.microphone("usb-b"), for: dictation))
+    devices.releaseLast(for: first)
+    devices.releaseLast(for: second)
+    XCTAssertThrowsError(try devices.check([app(2, 22)]))
+    XCTAssertNoThrow(try devices.check([app(3, 33)]))
+    devices.releaseLast(for: second)
+    devices.releaseLast(for: third)
+    XCTAssertNoThrow(try devices.check([app(2, 22), .microphone("")]))
+  }
+
+  func testHiddenConnectionTimesOutAndRemainsReservedUntilDriverCloses() throws {
+    final class LateInput: StudioInput {
+      let opening = DispatchSemaphore(value: 0)
+      let answer = DispatchSemaphore(value: 0)
+      let closing = DispatchSemaphore(value: 0)
+      let close = DispatchSemaphore(value: 0)
+      var stops = 0
+      func prepare() { XCTFail("Prepared expired input") }
+      func activate() { XCTFail("Activated expired input") }
+      func attach(_ session: StudioSession) { XCTFail("Attached expired input") }
+      func check() {}
+      func stop() {
+        stops += 1
+        closing.signal()
+        XCTAssertEqual(close.wait(timeout: .now() + 5), .success)
+      }
+    }
+    try withPreferences { prefs in
+      let input = LateInput()
+      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: folder) }
+      var attempts = 0
+      let job = StudioJob(.record, preferences: prefs, resources: folder, connectionTimeout: .milliseconds(500)) {
+        attempts += 1
+        return StudioCapture { _, _ in
+          input.opening.signal()
+          XCTAssertEqual(input.answer.wait(timeout: .now() + 5), .success)
+          return input
+        }
+      }
+      job.output = folder
+      job.setSource(nil, index: 0)
+      job.setSource(.system, index: 1)
+      job.start()
+      XCTAssertEqual(input.opening.wait(timeout: .now() + 3), .success)
+      job.setPresented(false)
+      let deadline = DispatchTime.now() + 3
+      while job.running && DispatchTime.now() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertFalse(job.running)
+      XCTAssertFalse(job.capturing)
+      XCTAssertFalse(job.snapshot.loading)
+      XCTAssertEqual(job.feedback, tr("Не удалось вовремя подключить звук. Проверь доступ в настройках macOS.",
+                                      "Audio connection timed out. Check audio access in macOS settings."))
+      XCTAssertNoThrow(try StudioCapture.checkAvailable([.microphone("fixture")]))
+      job.setPresented(true)
+      job.start()
+      XCTAssertFalse(job.running)
+      XCTAssertEqual(job.feedback, tr("Источник звука ещё занят. Повтори попытку чуть позже.",
+                                      "Audio is still busy. Try again in a moment."))
+      input.answer.signal()
+      XCTAssertEqual(input.closing.wait(timeout: .now() + 3), .success)
+      job.start()
+      XCTAssertFalse(job.running)
+      XCTAssertEqual(attempts, 1)
+      job.suspend()
+      input.close.signal()
+      let released = DispatchTime.now() + 3
+      while (try? StudioCapture.checkAvailable([.system])) == nil && DispatchTime.now() < released {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+      }
+      XCTAssertNoThrow(try StudioCapture.checkAvailable([.system]))
+      job.resume()
+      XCTAssertEqual(input.stops, 1)
+      XCTAssertNil(job.feedback)
+      XCTAssertFalse(job.running)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+  }
+
   func testDelayedDeviceCannotStartAfterCancelLockOrDriverFailure() throws {
     final class Delayed: StudioInput {
       let opening = DispatchSemaphore(value: 0)
@@ -302,12 +592,14 @@ final class StudioLifecycleTests: XCTestCase {
       func stop() { stopped.signal() }
     }
     try withPreferences { prefs in
-      for scenario in ["escape", "stop", "lock", "failure"] {
+      for scenario in ["escape", "stop", "lock", "failure", "expired"] {
         let input = Delayed()
         input.fail = scenario == "failure"
         let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: output) }
-        let job = StudioJob(.record, preferences: prefs, resources: output) {
+        let expired = scenario == "expired"
+        let job = StudioJob(.record, preferences: prefs, resources: output,
+                            connectionTimeout: expired ? .milliseconds(500) : .seconds(20)) {
           StudioCapture { _, _ in input }
         }
         job.setSource(nil, index: 0)
@@ -328,19 +620,25 @@ final class StudioLifecycleTests: XCTestCase {
         case "escape": job.cancelVisiblePreparation()
         case "stop": job.stop()
         case "lock": job.suspend()
+        case "expired":
+          // Hold the main queue past the deadline. The driver must reject
+          // its own late success before the UI timer gets a chance to run.
+          XCTAssertEqual(input.stopped.wait(timeout: .now() + .milliseconds(510)), .timedOut)
         default: break
         }
-        if !input.fail { XCTAssertFalse(job.running) }
+        if !input.fail && !expired { XCTAssertFalse(job.running) }
         input.ready.signal()
         XCTAssertEqual(input.stopped.wait(timeout: .now() + 3), .success)
         let deadline = Date().addingTimeInterval(3)
-        while job.running && Date() < deadline {
+        while (job.running || (try? StudioCapture.checkAvailable([.system])) == nil) && Date() < deadline {
           RunLoop.main.run(until: Date().addingTimeInterval(0.005))
         }
         XCTAssertFalse(input.attached)
         XCTAssertFalse(job.running)
         XCTAssertFalse(job.snapshot.loading)
-        XCTAssertEqual(!job.error.isEmpty, input.fail)
+        XCTAssertEqual(!job.error.isEmpty, input.fail || expired)
+        if expired { XCTAssertEqual(job.feedback, StudioCaptureIssue.timeout.message) }
+        XCTAssertNoThrow(try StudioCapture.checkAvailable([.system]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
       }
     }

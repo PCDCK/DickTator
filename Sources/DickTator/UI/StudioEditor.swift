@@ -16,7 +16,9 @@ struct StudioEditor: View {
   private enum Field { case original, translation }
 
   var body: some View {
-    let source = job.sourceLanguage(for: cue)
+    let editableLanguage = track.language == Language.automatic.rawValue && cue.language != nil
+    let source = job.corrections[index]?.language.flatMap(Language.init(rawValue:))
+      ?? job.sourceLanguage(for: cue)
     let target: Language = source == .russian ? .english : .russian
     let showLanguage = Language.explicit.contains(source)
     VStack(alignment: .leading, spacing: 0) {
@@ -48,10 +50,11 @@ struct StudioEditor: View {
                 .foregroundStyle(p.secondary)
             }
             .buttonStyle(StudioPress()).disabled(job.translationProgress != nil)
-            .help(tr("Вернуть исходный текст и перевод этой фразы", "Restore this phrase and its translation"))
+            .help(tr("Вернуть исходный язык, текст и перевод фразы", "Restore the original language, text and translation"))
           }
         }.frame(height: 24)
-        field(tr("Оригинал", "Original") + (showLanguage ? " · " + source.shortName : ""), key: \.original)
+        field(tr("Оригинал", "Original") + (showLanguage && !editableLanguage ? " · " + source.shortName : ""),
+              key: \.original, language: editableLanguage ? source : nil)
         field(tr("Перевод", "Translation") + (showLanguage ? " · " + target.shortName : ""), key: \.translated)
       }
       .padding(.horizontal, 17).padding(.top, 8)
@@ -110,7 +113,8 @@ struct StudioEditor: View {
     .accessibilityLabel(action).help(action + (previous ? " · ⌘[" : " · ⌘]"))
   }
 
-  private func field(_ title: String, key: WritableKeyPath<StudioCorrection, String>) -> some View {
+  private func field(_ title: String, key: WritableKeyPath<StudioCorrection, String>,
+                     language: Language? = nil) -> some View {
     let text = Binding(
       get: { job.draft?[keyPath: key] ?? "" },
       set: { job.update(key, value: $0) })
@@ -120,6 +124,13 @@ struct StudioEditor: View {
     return VStack(alignment: .leading, spacing: 7) {
       HStack {
         Text(title).foregroundStyle(field == .original ? p.ink : p.mint)
+        if let language {
+          StudioLanguage(language: Binding(
+            get: { language }, set: { job.correctLanguage($0, at: index) }
+          ), options: Language.explicit)
+          .disabled(job.translationProgress != nil)
+          .accessibilityLabel(tr("Язык этой фразы", "Language of this phrase"))
+        }
         if field == .translation {
           Spacer()
           let fill = tr("Перевести пустые поля", "Fill missing translations")

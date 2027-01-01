@@ -44,7 +44,10 @@ enum ProcessAudioCheck {
     guard size > 0, pcm.count >= size else { return 0 }
     let omega = 2 * Double.pi * Double(hz) / rate
     var result = 0.0
-    for start in stride(from: 0, through: pcm.count - size, by: size) {
+    // Include the final samples if a player quits between windows.
+    // Keep the same length and frequency resolution at both ends.
+    for offset in stride(from: 0, to: pcm.count, by: size) {
+      let start = min(offset, pcm.count - size)
       var real = 0.0, imag = 0.0
       for i in 0..<size {
         let value = Double(pcm[start + i])
@@ -66,7 +69,11 @@ enum ProcessAudioCheck {
       precondition(peak(i == 0 ? b : a, rate: Double(rate), hz: f) < 0.00001)
       precondition(abs(peak(mix, rate: Double(rate), hz: f) - 0.012) < 0.00001)
     }
-    print("Offline process signal analysis OK · 520 Hz and 1380 Hz")
+    // Only the last 50 ms contain the other player. No regular 100 ms
+    // window reaches this fragment without the extra end-aligned pass.
+    let tail = a + b.prefix(rate / 20)
+    precondition(abs(peak(Array(tail), rate: Double(rate), hz: frequencies[1]) - 0.006) < 0.00001)
+    print("Offline process signal analysis OK · 520 Hz and 1380 Hz + trailing 50 ms")
   }
 
   static func playTone() throws {

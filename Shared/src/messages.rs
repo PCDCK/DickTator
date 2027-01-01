@@ -111,6 +111,9 @@ pub fn english_message(message: &str) -> Option<&'static str> {
         "Проверь правки. У каждой фразы должен быть оригинал." => {
             "Check your edits. Each cue needs its original text."
         }
+        "Язык фразы можно изменить только на дорожке с автоопределением." => {
+            "The cue language can only be changed on a track with automatic language detection."
+        }
         "Проверь таймкоды и разделение реплик в SRT или WebVTT." => {
             "Check the timestamps and cue breaks in the SRT or WebVTT file."
         }

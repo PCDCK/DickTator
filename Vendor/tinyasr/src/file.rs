@@ -358,6 +358,11 @@ impl Transcription<'_> {
                     aligned(self.m.asr.full(&x, self.lang, self.beam, false, cg), &map)
                 }
             };
+            if ws.is_empty() && self.ctx == 0 {
+                let recovered = crate::session::retry_short(self.audio_slice(a, b), self.vf_slice(a, b), a as i64,
+                    |padded| self.m.asr.full(padded, self.lang, self.beam, false, cg));
+                ws = words(&self.m.asr.pieces, &recovered, 0.0);
+            }
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }

@@ -346,7 +346,9 @@ struct StudioDesk: View {
         if let value = job.snapshot.progress {
           Text("\(value)%").monospacedDigit().foregroundStyle(p.secondary)
         } else { ProgressView().controlSize(.small) }
-        Button(tr("Отмена", "Cancel"), action: job.stop).buttonStyle(PulseButton()).disabled(job.stopping)
+        Button(tr("Отмена", "Cancel"), action: job.stop)
+          .buttonStyle(PulseButton()).disabled(job.stopping)
+          .keyboardShortcut(.return, modifiers: .command)
       }
     } else {
       Button(job.actionTitle, action: job.start)
@@ -368,7 +370,13 @@ struct StudioLanguage: View {
 
   private func hint(_ option: Language) -> String {
     if option == .automatic {
-      return tr("Определять русский и английский по речи", "Detect Russian and English speech automatically")
+      return tr("Определять русский и английский по ходу разговора",
+                "Detect Russian and English as the conversation switches languages")
+    }
+    if options.contains(.automatic) {
+      return option == .russian
+        ? tr("Распознавать речь только на русском", "Keep speech recognition in Russian")
+        : tr("Распознавать речь только на английском", "Keep speech recognition in English")
     }
     return subject + " · " + option.name
   }

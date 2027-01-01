@@ -1,11 +1,9 @@
 //! Native controls are laid out in 96-dpi logical pixels. The same geometry
 //! also drives the painted surfaces and the minimum window size.
+mod metrics;
+pub(super) use metrics::window_dpi;
 use std::{cell::Cell, ptr::null_mut};
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    UI::{HiDpi::*, WindowsAndMessaging::*},
-};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub const OPEN_STUDIO: i32 = 304;
 pub const OPEN_COMPACT: i32 = 305;
@@ -83,6 +81,9 @@ pub const CAP_PAUSE: i32 = 503;
 pub const CAP_STOP: i32 = 504;
 pub const CAP_CLOSE: i32 = 505;
 pub const CAP_SIGNAL: i32 = 506;
+// Each column has three accessible labels, in reading order.
+pub const CAP_COLUMN: i32 = 600;
+pub const CAP_LAST: i32 = CAP_COLUMN + 3 * 3 - 1;
 pub const EDIT: i32 = 510;
 pub const EDIT_COUNT: i32 = 511;
 pub const PREVIOUS: i32 = 512;
@@ -107,6 +108,8 @@ pub const LAST_WAVE: i32 = 532;
 pub const START_SCRUB: i32 = 533;
 pub const CANCEL_SCRUB: i32 = 534;
 pub const LOCATE: i32 = 535;
+pub const CUE_RU: i32 = 536;
+pub const CUE_EN: i32 = 537;
 
 pub const RAIL: i32 = 202;
 pub const LEFT: i32 = RAIL + 24;
@@ -130,6 +133,7 @@ pub struct Screen {
     pub wave_rows: i32,
     pub expanded: bool,
     pub editing: bool,
+    pub detected_cue: bool,
     pub paged: bool,
     pub archive: bool,
     pub subtitle: bool,
@@ -156,6 +160,7 @@ impl Default for Screen {
             wave_rows: 0,
             expanded: false,
             editing: false,
+            detected_cue: false,
             paged: false,
             archive: false,
             subtitle: false,
@@ -239,7 +244,7 @@ pub fn work_area(window: HWND) -> RECT {
 
 pub fn dpi(window: HWND) -> i32 {
     let work = work_area(window);
-    let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
+    let dpi = window_dpi(window) as i32;
     // Leave space for non-client chrome on smaller displays and at high scale.
     let (min_width, min_height) = get().screen.minimum();
     dpi.min((work.right - work.left - 18) * 96 / min_width)
@@ -255,12 +260,11 @@ pub fn frame(window: HWND, w: i32, h: i32) -> (i32, i32) {
             bottom: scale(h, d),
             ..Default::default()
         };
-        AdjustWindowRectExForDpi(
+        metrics::adjust(
             &mut rect,
             GetWindowLongW(window, GWL_STYLE) as u32,
-            0,
             GetWindowLongW(window, GWL_EXSTYLE) as u32,
-            GetDpiForWindow(window),
+            window_dpi(window),
         );
         (rect.right - rect.left, rect.bottom - rect.top)
     }
@@ -497,7 +501,15 @@ impl Geometry {
             REPLAY if t.editing => (x + 12, editor, 87, 30),
             SPEAKER if t.editing => (x + 108, editor, w - 325, 30),
             RESET_PHRASE if t.editing => (r - 211, editor, 197, 30),
-            ORIGINAL_LABEL if t.editing => (x + 17, editor + 34, w - 34, 24),
+            ORIGINAL_LABEL if t.editing => (
+                x + 17,
+                editor + 34,
+                if t.detected_cue { 84 } else { w - 34 },
+                24,
+            ),
+            CUE_RU | CUE_EN if t.editing && t.detected_cue => {
+                (x + 106 + (id - CUE_RU) * 40, editor + 34, 39, 24)
+            }
             TRANS_LABEL if t.editing => (x + 17, editor + 34 + section, w - 236, 24),
             SUGGEST if t.editing => (r - 211, editor + 31 + section, 197, 30),
             ORIGINAL | TRANS if t.editing => (
@@ -714,7 +726,7 @@ mod tests {
             };
             assert!(g.position(OPEN_STUDIO).is_some() && g.position(OPEN_COMPACT).is_none());
             assert!(g.position(115).is_some() && g.position(1).is_some());
-            assert!((RECORD..=LOCATE).all(|id| g.position(id).is_none()));
+            assert!((RECORD..=CUE_EN).all(|id| g.position(id).is_none()));
             let mut rects = Vec::new();
             for id in 1..=SPEECH_LABEL {
                 if let Some((x, y, w, h)) = g.position(id) {
@@ -799,6 +811,7 @@ mod tests {
                                 multi: true,
                                 expanded: expanded && matches!(page, RECORD | LIVE | FILE),
                                 editing: editing && matches!(page, RECORD | LIVE | FILE),
+                                detected_cue: editing && three,
                                 paged: !busy
                                     && !editing
                                     && three
@@ -810,7 +823,7 @@ mod tests {
                             },
                         };
                         let mut rects = Vec::new();
-                        for id in 1..=LOCATE {
+                        for id in 1..=CUE_EN {
                             if let Some((x, y, w, h)) = g.position(id) {
                                 let h = if matches!(
                                     id,

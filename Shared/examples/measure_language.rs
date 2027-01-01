@@ -1,5 +1,7 @@
 //! Offline, balanced RU/EN FLEURS evaluation. Run from the repository root:
 //! cargo run --release --manifest-path Shared/Cargo.toml --example measure_language -- DIR test 64
+//! For aligned perturbations, append --reference CLEAN_DIR. Speech spans come
+//! from same-length, same-name clean WAVs. Only DIR is sent to the detector.
 //! DIR/{ru,en}/{dev,test} contains rows.tsv and its unpacked WAVs. Only totals
 //! are printed. The opposite fallback prevents a guess from passing as a detection.
 use dicktator_core::{
@@ -18,8 +20,12 @@ use std::{
 };
 use tinyasr::VadState;
 
+#[path = "measure/wav.rs"]
+mod wav;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "measure_language <fleurs-directory> <dev|test> [pairs]";
+const USAGE: &str =
+    "measure_language <fleurs-directory> <dev|test> [pairs] [--reference CLEAN_DIR]";
 const FRAME: usize = 512;
 
 fn files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -48,28 +54,26 @@ struct Clip {
 }
 
 impl Clip {
-    fn read(models: &Models, path: &Path) -> Result<Self> {
-        let file = hound::WavReader::open(path)?;
-        let spec = file.spec();
-        if spec.channels != 1 || spec.sample_rate != 16_000 {
-            return Err("Expected 16 kHz mono".into());
-        }
-        let audio = match spec.sample_format {
-            hound::SampleFormat::Float => file
-                .into_samples::<f32>()
-                .collect::<hound::Result<Vec<_>>>()?,
-            hound::SampleFormat::Int => file
-                .into_samples::<i16>()
-                .map(|s| s.map(|v| f32::from(v) / 32768.0))
-                .collect::<hound::Result<Vec<_>>>()?,
+    fn read(models: &Models, path: &Path, reference: Option<&Path>) -> Result<Self> {
+        let audio = wav::read(path)?;
+        let aligned = if let Some(dir) = reference {
+            let file = dir.join(path.file_name().ok_or(USAGE)?);
+            if !fs::symlink_metadata(&file)?.is_file() {
+                return Err("Expected an unpacked reference WAV".into());
+            }
+            let clean = wav::read(&file)?;
+            if clean.len() != audio.len() {
+                return Err("Reference WAV length mismatch".into());
+            }
+            Some(clean)
+        } else {
+            None
         };
-        if audio.iter().any(|s| !s.is_finite()) {
-            return Err("Non-finite PCM".into());
-        }
+        let timing = aligned.as_ref().unwrap_or(&audio);
         let mut state = VadState::new();
         let mut start = None;
         let mut end = 0;
-        for (i, frame) in audio.as_chunks::<FRAME>().0.iter().enumerate() {
+        for (i, frame) in timing.as_chunks::<FRAME>().0.iter().enumerate() {
             let p = models.voice_activity().chunk(&mut state, frame);
             if p > 0.5 {
                 start.get_or_insert(i * FRAME);
@@ -244,7 +248,7 @@ impl Stats {
 }
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
     let root = PathBuf::from(args.next().ok_or(USAGE)?);
     let split = args
         .next()
@@ -253,10 +257,17 @@ fn main() -> Result<()> {
     let [ru, en] = LANGUAGES.map(|lang| files(&root.join(lang).join(&split)));
     let corpus = [ru?, en?];
     let available = corpus[0].len().min(corpus[1].len());
-    let count = match args.next() {
+    let count = match args.next_if(|s| s != "--reference") {
         Some(n) => n.to_str().ok_or(USAGE)?.parse::<usize>()?,
         None => available,
     };
+    let reference = match args.next() {
+        Some(flag) if flag == "--reference" => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+        Some(_) => return Err(USAGE.into()),
+        None => None,
+    };
+    let [ref_ru, ref_en] =
+        LANGUAGES.map(|lang| reference.as_ref().map(|dir| dir.join(lang).join(&split)));
     if count == 0 || count > available || args.next().is_some() {
         return Err(USAGE.into());
     }
@@ -265,13 +276,13 @@ fn main() -> Result<()> {
     let lid = DetectorModel::Files(".build/Models".into()).load()?;
     println!(
         "{}",
-        json!({"pairs": count, "tinylid_load_us": start.elapsed().as_micros()})
+        json!({"pairs": count, "tinylid_load_us": start.elapsed().as_micros(), "reference_timing": reference.is_some()})
     );
     let mut results = BTreeMap::<String, Stats>::new();
     for index in 0..count {
         let clips = [
-            Clip::read(&models, &corpus[0][index])?,
-            Clip::read(&models, &corpus[1][index])?,
+            Clip::read(&models, &corpus[0][index], ref_ru.as_deref())?,
+            Clip::read(&models, &corpus[1][index], ref_en.as_deref())?,
         ];
         for (first, clip) in clips.iter().enumerate() {
             let mut evaluate = |test, pcm: &[f32], spans: &[Range<usize>]| {

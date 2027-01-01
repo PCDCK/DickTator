@@ -7,7 +7,7 @@ use tiny_skia::{LineCap, Stroke, StrokeDash};
 pub(super) fn label(id: i32) -> bool {
     matches!(
         id,
-        202..=204 | 501 | 502 | 102..=104
+        202..=204 | 501 | 502 | CAP_COLUMN..=CAP_LAST | 102..=104
             | SPEECH_LABEL
             | 107
             | 109
@@ -285,7 +285,9 @@ fn button_item(b: &mut Brush, id: i32, text: &mut Caption, p: Colors, enabled: b
         | AUTO_LANE..=SOURCE_AUTO
         | FIRST_LANG..=LAST_LANG
         | SOURCE_RU
-        | SOURCE_EN => {
+        | SOURCE_EN
+        | CUE_RU
+        | CUE_EN => {
             let fill = mix(p.accent, p.ink, state.down * 0.12);
             if hot > 0. {
                 b.panel(area, mid, &ink(p.ink, (hot * 22.) as u8));
@@ -507,7 +509,8 @@ pub(super) fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
     let mut area = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut area);
-        if area.right <= 0 || area.bottom <= 0 || g.dpi == 0 {
+        let popup = matches!(id, 202..=206 | 501..=CAP_CLOSE | CAP_COLUMN..=CAP_LAST);
+        if area.right <= 0 || area.bottom <= 0 || (!popup && g.dpi == 0) {
             return;
         }
         let saved = SaveDC(dc);
@@ -520,7 +523,7 @@ pub(super) fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
         let title = &title[..len];
         let enabled = IsWindowEnabled(hwnd) != 0;
         let mut text = Caption::new(area, if enabled { p.accent } else { p.dim });
-        if matches!(id, 202..=204 | 501 | 502) {
+        if matches!(id, 202..=204 | 501 | 502 | CAP_COLUMN..=CAP_LAST) {
             panel::label(hwnd, id, dc, area, title);
             RestoreDC(dc, saved);
             return;
@@ -580,7 +583,7 @@ pub(super) fn draw_control(hwnd: HWND, dc: HDC, id: i32) {
                         || checked
                             && matches!(
                                 id,
-                                302 | 303 | SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | FIRST_LANG..=LAST_LANG | SOURCE_RU | SOURCE_EN
+                                302 | 303 | SPEECH_AUTO | AUTO_LANE..=SOURCE_AUTO | FIRST_LANG..=LAST_LANG | SOURCE_RU | SOURCE_EN | CUE_RU | CUE_EN
                             )
                     {
                         p.on_accent

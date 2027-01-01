@@ -49,6 +49,15 @@ impl DetectorModel {
 pub(crate) fn phrase_language<'a>(
     pieces: impl IntoIterator<Item = &'a str>,
 ) -> Option<crate::studio::SpokenLanguage> {
+    phrase_with_context(pieces, None)
+}
+
+/// TinyASR can commit the last word separately. A short continuation in
+/// the same script may keep an existing correction. It cannot start one.
+pub(crate) fn phrase_with_context<'a>(
+    pieces: impl IntoIterator<Item = &'a str>,
+    continuing: Option<crate::studio::SpokenLanguage>,
+) -> Option<crate::studio::SpokenLanguage> {
     use crate::studio::SpokenLanguage::{English, Russian};
     let mut language = None;
     let (mut words, mut letters, mut prose) = (0, 0, false);
@@ -76,7 +85,7 @@ pub(crate) fn phrase_language<'a>(
             words += usize::from(count > 0);
         }
     }
-    language.filter(|_| words >= 3 && letters >= 12 && prose)
+    language.filter(|&lang| prose && ((words >= 3 && letters >= 12) || continuing == Some(lang)))
 }
 
 #[cfg(test)]

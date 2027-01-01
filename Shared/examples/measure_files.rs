@@ -1,9 +1,20 @@
-//! Offline FLEURS evaluation of the same file path used by both clients.
+//! Offline FLEURS evaluation of file import, live captions and dictation.
 //! No network, transcripts, filenames or per-clip results in the report.
 //! --auto uses the opposite fallback so a correct transcript cannot come
-//! from supplying the expected language to the detector.
+//! from supplying the expected language to the detector. --dictation
+//! compares both choices on identical PCM blocks. --dialogues tests
+//! automatic language changes between two consecutive speakers.
+#[path = "measure/dialogues.rs"]
+mod dialogues;
+#[path = "measure/dictation.rs"]
+mod dictation;
+#[path = "measure/live.rs"]
+mod live;
+#[path = "measure/wav.rs"]
+mod wav;
+
 use dicktator_core::studio::{
-    AUTO, Assets, Config, Mode, SpeechModel, SpokenLanguage, Studio, Track,
+    AUTO, Assets, Config, Cue, Mode, SpeechModel, SpokenLanguage, Studio, Track,
 };
 use serde_json::json;
 use std::{
@@ -127,6 +138,49 @@ impl ChrF {
     }
 }
 
+fn transcribe(
+    path: &Path,
+    selection: &str,
+    fallback: Option<SpokenLanguage>,
+    translate: bool,
+) -> Result<(u64, Vec<Cue>)> {
+    let config = Config {
+        mode: Mode::File,
+        tracks: vec![Track {
+            name: "FLEURS".into(),
+            language: selection.into(),
+        }],
+        translate,
+        input: Some(path.to_owned()),
+        audio_track: None,
+        fallback_language: fallback,
+        initial_gain: vec![],
+        text: String::new(),
+        output: None,
+    };
+    let assets = Assets {
+        speech: SpeechModel::Files(".build/Models".into()),
+        translations: "Vendor/Models".into(),
+    };
+    let start = Instant::now();
+    let job = Studio::start(config, assets)?;
+    let state = loop {
+        let view = job.snapshot();
+        if view.done {
+            break view;
+        }
+        if start.elapsed() > Duration::from_secs(120) {
+            job.stop();
+            return Err("Timed out processing a clip".into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    if !state.error.is_empty() {
+        return Err(state.error.into());
+    }
+    Ok((state.duration_ms, job.cues()))
+}
+
 fn evaluate(
     source: &[Clip],
     target: &[Clip],
@@ -155,41 +209,9 @@ fn evaluate(
     let mut prompts = HashSet::new();
     let mut score = ChrF::default();
     for clip in source {
-        let config = Config {
-            mode: Mode::File,
-            tracks: vec![Track {
-                name: "FLEURS".into(),
-                language: selection.into(),
-            }],
-            translate,
-            input: Some(clip.path.clone()),
-            audio_track: None,
-            fallback_language: auto.then_some(opposite),
-            initial_gain: vec![],
-            text: String::new(),
-            output: None,
-        };
-        let assets = Assets {
-            speech: SpeechModel::Files(".build/Models".into()),
-            translations: "Vendor/Models".into(),
-        };
         let start = Instant::now();
-        let job = Studio::start(config, assets)?;
-        let state = loop {
-            let view = job.snapshot();
-            if view.done {
-                break view;
-            }
-            if start.elapsed() > Duration::from_secs(120) {
-                job.stop();
-                return Err("Timed out processing a clip".into());
-            }
-            thread::sleep(Duration::from_millis(1));
-        };
-        if !state.error.is_empty() {
-            return Err(state.error.into());
-        }
-        let cues = job.cues();
+        let (duration_ms, cues) =
+            transcribe(&clip.path, selection, auto.then_some(opposite), translate)?;
         if auto
             && cues
                 .iter()
@@ -200,14 +222,14 @@ fn evaluate(
         let mut original = String::new();
         let mut translated = String::new();
         for cue in cues {
-            invalid += usize::from(cue.start >= cue.end || cue.end > state.duration_ms);
+            invalid += usize::from(cue.start >= cue.end || cue.end > duration_ms);
             original.push_str(&cue.original);
             original.push(' ');
             translated.push_str(&cue.translated);
             translated.push(' ');
         }
         elapsed.push(start.elapsed().as_secs_f64() * 1000.);
-        audio_ms += state.duration_ms;
+        audio_ms += duration_ms;
         let expected = tokens(&clip.normalized);
         let actual = tokens(&original);
         empty += usize::from(actual.is_empty());
@@ -260,21 +282,46 @@ fn main() -> Result<()> {
         .map(|v| v.parse::<usize>())
         .transpose()?
         .unwrap_or(usize::MAX);
-    let (mut translate, mut auto) = (true, false);
+    let mut dialogues = false;
+    let (mut translate, mut auto, mut dictation, mut live) = (true, false, false, false);
     for flag in args {
         match flag.as_str() {
             "--asr-only" if translate => translate = false,
             "--auto" if !auto => auto = true,
-            _ => return Err("Expected --asr-only and/or --auto once each".into()),
+            "--dialogues" if !dialogues => dialogues = true,
+            "--dictation" if !dictation => dictation = true,
+            "--live" if !live => live = true,
+            _ => {
+                return Err(
+                    "Expected --asr-only, --auto, --dialogues, --dictation or --live once each"
+                        .into(),
+                );
+            }
         }
     }
-    if !matches!(split.as_str(), "dev" | "test") || limit == 0 {
+    if !matches!(split.as_str(), "dev" | "test")
+        || limit == 0
+        || dictation && (auto || !translate || live)
+        || live && (limit != usize::MAX || auto)
+        || dialogues && (dictation || live || auto)
+    {
         return Err(
-            "Usage: measure_files ROOT dev|test [COUNT_PER_LANGUAGE] [--asr-only] [--auto]".into(),
+            "Usage: measure_files ROOT dev|test [--live [--asr-only] | [COUNT_PER_LANGUAGE] [--dictation | [--asr-only] [--auto | --dialogues]]]".into(),
         );
     }
     let ru = corpus(&base.join("ru").join(&split))?;
     let en = corpus(&base.join("en").join(&split))?;
+    if dialogues {
+        let count = if limit == usize::MAX { 64 } else { limit };
+        return dialogues::check(&ru, &en, count, translate);
+    }
+    if live {
+        return live::check(&ru, &en, translate);
+    }
+    if dictation {
+        dictation::compare(&ru[..limit.min(ru.len())], "ru")?;
+        return dictation::compare(&en[..limit.min(en.len())], "en");
+    }
     evaluate(&ru[..limit.min(ru.len())], &en, "ru", translate, auto)?;
     evaluate(&en[..limit.min(en.len())], &ru, "en", translate, auto)
 }

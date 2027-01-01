@@ -34,7 +34,8 @@ char *studio_english_message(const char *message);
 typedef struct studio_handle studio_handle;
 studio_handle *studio_start(const char *config, const char *resources, char **error);
 bool studio_feed(const studio_handle *, size_t track, uint32_t rate, size_t channels,
-                 const float *pcm, size_t count, uint64_t first_age_ns);
+                 const float *pcm, size_t count, uint64_t first_age_ns, bool estimated);
+void studio_confirm_idle(const studio_handle *, size_t track, uint64_t age_ns);
 char *studio_snapshot(const studio_handle *);
 // Returns NULL while scanning, then an array of peak rows in track order.
 char *studio_waveform(const studio_handle *);
@@ -57,6 +58,8 @@ char *studio_suggestions_poll(studio_suggestions *);
 void studio_suggestions_free(studio_suggestions *);
 bool studio_set_gain(const studio_handle *, size_t track, uint16_t percent);
 void studio_pause(const studio_handle *, bool paused);
+// After sealing all inputs, freeze time once. Drain queued PCM before studio_stop.
+void studio_freeze_input_clock(const studio_handle *);
 void studio_stop(const studio_handle *, const char *error);
 void studio_free(studio_handle *);
 void studio_string_free(char *value);

@@ -34,6 +34,8 @@ struct StudioLane: Identifiable, Equatable {
 
 @MainActor final class StudioJob: ObservableObject {
   private static let subtitleKey = "studio.file.subtitleLanguage"
+  // The additional app lane is created on demand and always starts in Auto.
+  private static let inputSlots = ["mic", "app"]
   let page: StudioPage
   let preferences: UserDefaults
   private var lastMicrophoneUID = ""
@@ -220,6 +222,8 @@ struct StudioLane: Identifiable, Equatable {
 
   private var capture: StudioCapture?
   private let makeCapture: () -> StudioCapture
+  private let connectionTimeout: DispatchTimeInterval
+  private var connectionTimer: DispatchWorkItem?
   private var player: StudioPlayback?
   private var session: StudioSession?
   private var wav: StudioAudioExport?
@@ -257,9 +261,11 @@ struct StudioLane: Identifiable, Equatable {
   var hasSuspendedEdits: Bool { suspendedEdit != nil }
 
   init(_ page: StudioPage, preferences: UserDefaults = .standard,
-       resources: URL? = Bundle.main.resourceURL, makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
+       resources: URL? = Bundle.main.resourceURL, connectionTimeout: DispatchTimeInterval = .seconds(20),
+       makeCapture: @escaping () -> StudioCapture = { StudioCapture() }) {
     self.page = page
     self.makeCapture = makeCapture
+    self.connectionTimeout = connectionTimeout
     self.preferences = preferences
     self.resources = resources
     func saved(_ key: String) -> Language? {
@@ -269,12 +275,15 @@ struct StudioLane: Identifiable, Equatable {
     speechLanguage = previous
     let direction = page == .file ? saved(Self.subtitleKey) ?? previous : previous
     textLanguage = direction == .automatic ? .russian : direction
-    let microphone = page.streams ? saved("studio.mic") ?? .automatic : .automatic
-    let application = page.streams ? saved("studio.app") ?? .automatic : .automatic
-    lanes = [
-      StudioLane(microphone: true, source: .microphone(""), language: microphone),
-      StudioLane(microphone: false, source: nil, language: application),
-    ]
+    lanes = Self.inputSlots.map { slot in
+      let microphone = slot == "mic"
+      // Older versions shared both values between recording and captions.
+      let language = page.streams
+        ? saved("studio.\(page.rawValue).\(slot)") ?? saved("studio.\(slot)") ?? .automatic
+        : .automatic
+      return StudioLane(microphone: microphone, source: microphone ? .microphone("") : nil,
+                        language: language)
+    }
     translate = page == .text || (preferences.object(forKey: "studio.\(page.rawValue).translate") as? Bool ?? true)
     floating = page == .live
     if let stored = preferences.url(forKey: "studio.folder") {
@@ -502,6 +511,13 @@ struct StudioLane: Identifiable, Equatable {
     return (config, sources)
   }
 
+  func rememberInputLanguages() {
+    guard page.streams else { return }
+    for (slot, lane) in zip(Self.inputSlots, lanes) where lane.source != nil {
+      preferences.set(lane.language.rawValue, forKey: "studio.\(page.rawValue).\(slot)")
+    }
+  }
+
   func start() {
     guard !hasSuspendedEdits, !running, !saving, editing == nil else { return }
     guard canStart() else {
@@ -514,6 +530,7 @@ struct StudioLane: Identifiable, Equatable {
       guard let resources else {
         throw StudioError(tr("Не удалось найти ресурсы приложения.", "Couldn’t find the app’s resources."))
       }
+      if page.streams { try StudioCapture.checkAvailable(sources) }
       cancelRefresh()
       if sources.contains(where: \.mic) && !PermissionManager.microphone {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
@@ -532,19 +549,18 @@ struct StudioLane: Identifiable, Equatable {
         preferences.set(language.rawValue, forKey: key)
       }
       preferences.set(translate, forKey: "studio.\(page.rawValue).translate")
-      if page.streams {
-        preferences.set(lanes[0].language.rawValue, forKey: "studio.mic")
-        preferences.set(lanes[1].language.rawValue, forKey: "studio.app")
-      }
+      rememberInputLanguages()
       clear()
       tracks = config.tracks
       running = true
       snapshot.loading = true
       let capture = makeCapture()
       self.capture = capture
+      let deadline = connectionDeadline(for: capture)
       stateChanged()
-      capture.start(config: config, sources: sources, resources: resources) { [weak self] result in
+      capture.start(config: config, sources: sources, resources: resources, deadline: deadline) { [weak self] result in
         guard let self, self.capture === capture else { return }
+        self.cancelConnectionTimer()
         switch result {
         case .failure(let error):
           self.snapshot.loading = false
@@ -560,6 +576,25 @@ struct StudioLane: Identifiable, Equatable {
     } catch {
       self.error = StudioCaptureIssue.reason(error)
     }
+  }
+
+  // Only physical startup is timed. A microphone permission dialog precedes
+  // this step, and the deadline is independent of the Studio window's lifetime.
+  private func connectionDeadline(for capture: StudioCapture) -> DispatchTime? {
+    guard page.streams else { return nil }
+    let deadline = DispatchTime.now() + connectionTimeout
+    let timer = DispatchWorkItem { [weak self, weak capture] in
+      guard let self, let capture, self.capture === capture else { return }
+      self.cancelPreparation(reason: .timeout)
+    }
+    connectionTimer = timer
+    DispatchQueue.main.asyncAfter(deadline: deadline, execute: timer)
+    return deadline
+  }
+
+  private func cancelConnectionTimer() {
+    connectionTimer?.cancel()
+    connectionTimer = nil
   }
 
   func requestMicrophone(for sources: [StudioSource], authorize: @escaping @MainActor () async -> Bool) {
@@ -641,19 +676,14 @@ struct StudioLane: Identifiable, Equatable {
       if state.restored?.recovery == true && error.isEmpty {
         message = tr("Запись восстановлена. Последние фразы могут отсутствовать.",
                      "Recording recovered. The last few phrases may be missing.")
-      } else if state.count == 0 && error.isEmpty && state.error.isEmpty {
-        message = state.meters.contains(where: \.active) || page == .file
-          ? tr("Речь не распознана. Проверь язык и уровень звука.",
-               "No speech detected. Check the language and audio level.")
-          : tr("Нет звука. Проверь источник и разрешения.", "No audio. Check the source and permissions.")
-      } else if page.streams && state.meters.contains(where: { !$0.active }) && error.isEmpty {
-        let quiet = zip(tracks, state.meters).filter { !$0.1.active }.map { $0.0.name }
-        message = tr("Без звука", "No audio") + " · " + quiet.joined(separator: ", ")
+      } else if error.isEmpty && state.error.isEmpty,
+                let notice = state.completionNotice(for: tracks, streams: page.streams) {
+        message = notice
       }
       finished(readHistory: state.count > 0)
     } catch {
       self.error = tr("Не удалось получить результат.", "Couldn’t load the result.")
-      session.stop()
+      // Use the capture boundary even if the snapshot could not be decoded.
       finished()
     }
   }
@@ -670,7 +700,8 @@ struct StudioLane: Identifiable, Equatable {
   func cancelVisiblePreparation() -> Bool {
     presented && cancelPreparation()
   }
-  private func cancelPreparation() -> Bool {
+  @discardableResult
+  private func cancelPreparation(reason: StudioCaptureIssue? = nil) -> Bool {
     guard preparingAudio else { return false }
     if consent != nil {
       consent = nil
@@ -679,9 +710,11 @@ struct StudioLane: Identifiable, Equatable {
       return true
     }
     guard capture?.cancelPreparation() == true else { return false }
+    cancelConnectionTimer()
     capture = nil
     running = false
     clear()
+    if let reason { error = reason.rawValue }
     stateChanged()
     return true
   }
@@ -733,6 +766,10 @@ struct StudioLane: Identifiable, Equatable {
   }
   func suspend() {
     guard !hasSuspendedEdits else { return }
+    // Seal live PCM before touching playback, editors or window state. Let
+    // any export already writing a user-requested copy finish privately.
+    suppressResults = running || saving
+    stop()
     cancelRefresh()
     if let session, let editing, !corrections.isEmpty {
       suspendedEdit = SuspendedEdit(
@@ -748,10 +785,6 @@ struct StudioLane: Identifiable, Equatable {
     input = ""
     cancelProbe()
     file = nil
-    // An export may already be writing a user-requested copy. Let it finish,
-    // but do not repopulate the view with its path or text when it returns.
-    suppressResults = running || saving
-    stop()
     confirmation = ""
     wavFolder = nil
     snapshot = StudioSnapshot()
@@ -870,8 +903,22 @@ struct StudioLane: Identifiable, Equatable {
   func update(_ field: WritableKeyPath<StudioCorrection, String>, value: String) {
     guard !saving, translationProgress == nil, var edit = draft else { return }
     edit[keyPath: field] = value
-    let old = history[edit.index]
-    corrections[edit.index] = old.original == edit.original && old.translated == edit.translated ? nil : edit
+    apply(edit)
+  }
+
+  func correctLanguage(_ language: Language, at index: Int) {
+    guard !saving, translationProgress == nil, language != .automatic,
+          var edit = draft, edit.index == index else { return }
+    let cue = history[index]
+    guard let original = cue.language, tracks.indices.contains(cue.track),
+          tracks[cue.track].language == Language.automatic.rawValue else { return }
+    // A language correction must never discard a manually written translation.
+    edit.language = language.rawValue == original ? nil : language.rawValue
+    apply(edit)
+  }
+
+  private func apply(_ edit: StudioCorrection) {
+    corrections[edit.index] = edit.changed(from: history[edit.index]) ? edit : nil
     error = ""
   }
 
@@ -930,10 +977,10 @@ struct StudioLane: Identifiable, Equatable {
     var next = corrections
     for item in status.suggestions where history.indices.contains(item.index) {
       let cue = history[item.index]
-      let edit = StudioCorrection(index: item.index,
-                                  original: corrections[item.index]?.original ?? cue.original,
-                                  translated: item.translated)
-      next[item.index] = edit.original == cue.original && edit.translated == cue.translated ? nil : edit
+      var edit = corrections[item.index] ?? StudioCorrection(
+        index: item.index, original: cue.original, translated: cue.translated)
+      edit.translated = item.translated
+      next[item.index] = edit.changed(from: cue) ? edit : nil
     }
     corrections = next
     confirmation = tr("Заполнено переводов · \(status.suggestions.count) из \(status.total)",

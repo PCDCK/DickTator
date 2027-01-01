@@ -1,12 +1,15 @@
+mod captions;
+pub use captions::Captions;
+
 use super::{
     audio::Source, editor::Editor, layout::*, paint::Signal, playback::Player, session::Session,
     settings, transcript::Transcript,
 };
 use crate::interface::tr;
-use crate::recognition::{AUTO_INDEX, SPEECH_LANGUAGES, speech_index, suffix};
+use crate::recognition::{AUTO_INDEX, SPEECH_LANGUAGES, speech_index};
 use dicktator_core::studio::{
-    AudioExport, Config, MediaTrack, Mode, Snapshot, SpokenLanguage, Studio, Track, Waveform,
-    audio_tracks, is_project, is_subtitle,
+    AudioExport, Config, MediaTrack, Mode, Snapshot, SpokenLanguage, Studio, Track, TrackIssue,
+    Waveform, audio_tracks, is_project, is_subtitle,
 };
 use std::{
     path::PathBuf,
@@ -175,31 +178,44 @@ pub fn timestamp(ms: u64) -> String {
 
 impl Project {
     pub fn new(mode: Mode) -> Self {
+        Self::load(mode, settings::read)
+    }
+
+    // Record and Live are both constructed when Studio opens. Neither may
+    // overwrite the other's settings with its initial, possibly stale values.
+    const INPUTS: [&str; 2] = ["Mic", "App"];
+
+    fn load(mode: Mode, read: impl Fn(&str) -> Option<String>) -> Self {
         let mut languages = [AUTO_INDEX; 3];
+        let mut subtitle_language = 0;
         let mut folder = None;
         if mode.streams() {
-            languages = ["StudioMic", "StudioApp", "StudioApp2"]
-                .map(|key| speech_index(settings::read(key).as_deref()));
+            for (slot, input) in Self::INPUTS.into_iter().enumerate() {
+                let saved = read(&format!("Studio{mode:?}{input}"))
+                    .or_else(|| read(&format!("Studio{input}")));
+                languages[slot] = speech_index(saved.as_deref());
+            }
             if mode == Mode::Record {
-                folder = settings::read("StudioDirectory")
+                folder = read("StudioDirectory")
                     .map(PathBuf::from)
                     .filter(|p| p.is_absolute());
             }
         } else if mode == Mode::Text {
-            languages[0] = usize::from(settings::read("StudioText").as_deref() == Some("en"));
+            languages[0] = usize::from(read("StudioText").as_deref() == Some("en"));
         } else {
-            languages[0] = speech_index(settings::read("StudioFile").as_deref());
+            let speech = read("StudioFile");
+            let subtitle = read("StudioSubtitle").or_else(|| speech.clone());
+            languages[0] = speech_index(speech.as_deref());
+            subtitle_language = usize::from(subtitle.as_deref() == Some("en"));
         }
         let translate = mode == Mode::Text
-            || settings::read(&format!("StudioTranslate{mode:?}")).as_deref() != Some("off");
+            || read(&format!("StudioTranslate{mode:?}")).as_deref() != Some("off");
         Self {
             mode,
             source: [Some(Source::Mic(String::new())), None, None],
             disabled_mic: String::new(),
             languages,
-            subtitle_language: usize::from(
-                mode == Mode::File && settings::read("StudioSubtitle").as_deref() == Some("en"),
-            ),
+            subtitle_language,
             automatic_language: true,
             gain: [100; 3],
             muted: [false; 3],
@@ -421,7 +437,7 @@ impl Project {
         if !play {
             return;
         }
-        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.clone()) else {
+        let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref()) else {
             return;
         };
         if self.position == self.state.duration_ms {
@@ -453,6 +469,11 @@ impl Project {
     pub fn can_stop(&self) -> bool {
         self.running && !self.stopping && !self.state.finishing
     }
+    pub fn connecting(&self) -> bool {
+        self.can_stop()
+            && self.mode.streams()
+            && self.session.as_ref().is_some_and(|s| s.studio.is_none())
+    }
     pub fn capturing(&self) -> bool {
         self.can_stop()
             && self.mode.streams()
@@ -478,6 +499,15 @@ impl Project {
             Some(Source::Speakers) => false,
             Some(Source::Application(selected)) => selected != app,
             _ => true,
+        }
+    }
+
+    pub fn add_application(&mut self) {
+        if !self.busy() && !self.three && matches!(self.source[1], Some(Source::Application(_))) {
+            // An extra track has no identity after deletion. A new one
+            // must never inherit a forced language from another program.
+            self.languages[2] = AUTO_INDEX;
+            self.three = true;
         }
     }
 
@@ -571,6 +601,16 @@ impl Project {
             self.filter();
         }
     }
+    // Take the native field as the source of truth for an immediate command.
+    // Typing still uses the debounce; repeated commands reuse the same hits.
+    pub fn apply_query(&mut self, query: String) -> bool {
+        if self.search.pending.is_none() && self.search.query == query {
+            return false;
+        }
+        self.search.query = query;
+        self.filter();
+        true
+    }
     pub fn filter(&mut self) {
         self.search.pending = None;
         self.search.page = 0;
@@ -610,6 +650,13 @@ impl Project {
                 .transcript(studio, self.mode, &self.tracks, self.state.count);
         }
     }
+    pub fn has_unmuted_source(&self) -> bool {
+        self.source
+            .iter()
+            .enumerate()
+            .any(|(i, source)| source.is_some() && !self.muted[i])
+    }
+
     pub fn status(&self) -> &'static str {
         if self.stopping || self.state.finishing {
             return tr("Завершаю…", "Finishing…");
@@ -621,12 +668,7 @@ impl Project {
             if self.source.iter().all(Option::is_none) {
                 return tr("Нет источников", "No sources");
             }
-            if self
-                .source
-                .iter()
-                .enumerate()
-                .all(|(i, source)| source.is_none() || self.muted[i])
-            {
+            if !self.has_unmuted_source() {
                 return if self.running && self.mode == Mode::Record {
                     tr("Запись без звука", "Recording silence")
                 } else {
@@ -690,6 +732,7 @@ impl Project {
             wave_rows: self.waveform.as_ref().map_or(0, |rows| rows.len() as i32),
             expanded: self.search.expanded,
             editing: self.editor.is_some(),
+            detected_cue: self.editor.as_ref().is_some_and(|editor| editor.detected()),
             paged: self.paged(),
             archive: self.archive(),
             subtitle: self.subtitles(),
@@ -712,6 +755,28 @@ impl Project {
         let changed = self.languages[0] != selected;
         self.languages[0] = selected;
         changed
+    }
+
+    fn remember_languages(&self, mut write: impl FnMut(&str, &str)) {
+        if self.mode.streams() {
+            for (slot, input) in Self::INPUTS.into_iter().enumerate() {
+                if self.source[slot].is_some() {
+                    write(
+                        &format!("Studio{:?}{input}", self.mode),
+                        SPEECH_LANGUAGES[self.languages[slot]],
+                    );
+                }
+            }
+        } else if self.mode == Mode::Text {
+            write("StudioText", SPEECH_LANGUAGES[self.languages[0]]);
+        } else {
+            // Old profiles used StudioFile for both media and subtitles.
+            // Keep their text direction before saving an Auto speech choice.
+            write("StudioSubtitle", SPEECH_LANGUAGES[self.subtitle_language]);
+            if !self.subtitles() {
+                write("StudioFile", SPEECH_LANGUAGES[self.languages[0]]);
+            }
+        }
     }
 
     pub fn start(
@@ -752,12 +817,6 @@ impl Project {
             if self.mode == Mode::Record && self.folder.is_none() {
                 return Err(tr("Выбери папку записи.", "Choose the recording folder."));
             }
-            for (key, language) in ["StudioMic", "StudioApp", "StudioApp2"]
-                .into_iter()
-                .zip(self.languages)
-            {
-                settings::write(key, SPEECH_LANGUAGES[language]);
-            }
         } else {
             if self.mode == Mode::Text && text.trim().is_empty() {
                 return Err(tr("Введи текст для перевода.", "Enter text to translate."));
@@ -769,16 +828,6 @@ impl Project {
                 ));
             }
             let lang = SPEECH_LANGUAGES[self.import_language()];
-            settings::write(
-                if self.mode == Mode::Text {
-                    "StudioText"
-                } else if self.subtitles() {
-                    "StudioSubtitle"
-                } else {
-                    "StudioFile"
-                },
-                lang,
-            );
             tracks.push(Track {
                 name: if self.media.tracks.len() > 1
                     && let Some(stream) = self.media.chosen()
@@ -795,6 +844,7 @@ impl Project {
                 language: lang.into(),
             });
         }
+        self.remember_languages(settings::write);
         settings::write(
             &format!("StudioTranslate{:?}", self.mode),
             if self.translate { "on" } else { "off" },
@@ -826,7 +876,9 @@ impl Project {
             && let Some(studio) = self.session.as_ref().and_then(|s| s.studio.as_ref())
         {
             studio.pause(!self.state.paused);
-            self.state = studio.snapshot();
+            // A draft, translation or final cue may have arrived since the
+            // last timer tick. Compare against the previous snapshot first.
+            self.tick();
         }
     }
     pub fn stop(&mut self) {
@@ -1033,33 +1085,8 @@ impl Project {
                     "Recording recovered. The last few phrases may be missing.",
                 )
                 .into();
-            } else if state.count == 0 {
-                self.notice = if self.mode.streams() && state.meters.iter().all(|m| !m.active) {
-                    tr(
-                        "Нет звука. Проверь источник и разрешения.",
-                        "No sound. Check the source and permissions.",
-                    )
-                    .into()
-                } else {
-                    tr(
-                        "Речь не распознана. Проверь язык и уровень звука.",
-                        "No speech detected. Check the language and input level.",
-                    )
-                    .into()
-                };
-            } else if self.mode.streams() {
-                let quiet = self
-                    .tracks
-                    .iter()
-                    .zip(&state.meters)
-                    .filter(|(_, m)| !m.active)
-                    .map(|(track, _)| track.name.clone())
-                    .collect::<Vec<_>>();
-                if !quiet.is_empty() {
-                    self.notice = ui_format!("Без звука · {}", "Silent · {}", quiet.join(", "))
-                        .as_str()
-                        .into();
-                }
+            } else if let Some(notice) = self.completion_notice() {
+                self.notice = notice.as_str().into();
             }
         } else if !self.discard && draft_changed {
             self.result =
@@ -1067,51 +1094,123 @@ impl Project {
         }
     }
 
-    pub fn captions(&self) -> (String, String, bool) {
-        let state = &self.state;
-        if state.paused {
-            return (tr("Пауза", "Pause").into(), String::new(), false);
-        }
-        let open = state
-            .meters
-            .iter()
-            .filter(|m| !m.draft.is_empty())
-            .collect::<Vec<_>>();
-        let (a, b) = if !open.is_empty() {
-            (
-                open.iter()
-                    .map(|m| m.draft.as_str())
-                    .collect::<Vec<_>>()
-                    .join("  ·  "),
-                open.iter()
-                    .map(|m| m.translated.as_str())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("  ·  "),
-            )
-        } else if let Some(cue) = state.recent.last()
-            && state.duration_ms < cue.end + 6500
-        {
-            (cue.original.clone(), cue.translated.clone())
-        } else {
-            return (
-                if state.loading {
-                    tr("Подготовка…", "Preparing…")
-                } else {
-                    tr("Ожидаю речь…", "Waiting for speech…")
-                }
+    fn completion_notice(&self) -> Option<String> {
+        let streams = self.mode.streams();
+        let meters = &self.state.meters;
+        if self.state.count == 0 {
+            if streams
+                && !meters.is_empty()
+                && meters.iter().all(|m| m.issue == Some(TrackIssue::Muted))
+            {
+                return Some(tr("Все дорожки заглушены.", "All tracks were muted.").into());
+            }
+            if streams && meters.iter().all(|m| !m.active) {
+                return Some(
+                    tr(
+                        "Нет звука. Проверь источник и разрешения.",
+                        "No audio. Check the source and permissions.",
+                    )
+                    .into(),
+                );
+            }
+            return Some(
+                tr(
+                    "Речь не распознана. Проверь язык и уровень звука.",
+                    "No speech recognized. Check the language and input level.",
+                )
                 .into(),
-                String::new(),
-                true,
             );
-        };
-        (suffix(&a, 250).into(), suffix(&b, 250).into(), false)
+        }
+        if !streams {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (issue, label) in [
+            (
+                TrackIssue::Unrecognized,
+                tr("Речь не распознана", "No speech recognized"),
+            ),
+            (TrackIssue::Silent, tr("Без звука", "No audio")),
+        ] {
+            let names = self
+                .tracks
+                .iter()
+                .zip(meters)
+                .filter(|(_, m)| m.issue == Some(issue))
+                .map(|(track, _)| track.name.as_str())
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                parts.push(format!("{label} · {}", names.join(", ")));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("  /  "))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_file_direction_survives_an_auto_import_and_separate_subtitle_changes() {
+        let mut saved =
+            std::collections::HashMap::from([("StudioFile".to_owned(), "en".to_owned())]);
+        let mut audio = Project::load(Mode::File, |key| saved.get(key).cloned());
+        audio.file = Some("sample.wav".into());
+        assert_eq!(audio.import_language(), 1);
+        audio.choose_import_language(AUTO_INDEX);
+        audio.remember_languages(|key, value| {
+            saved.insert(key.to_owned(), value.to_owned());
+        });
+
+        for path in ["sample.srt", "sample.vtt"] {
+            let mut subtitle = Project::load(Mode::File, |key| saved.get(key).cloned());
+            subtitle.file = Some(path.into());
+            assert_eq!(subtitle.import_language(), 1);
+            subtitle.choose_import_language(AUTO_INDEX);
+            assert_eq!(subtitle.import_language(), 1);
+            subtitle.choose_import_language(0);
+            let mut current = saved.clone();
+            subtitle.remember_languages(|key, value| {
+                current.insert(key.to_owned(), value.to_owned());
+            });
+            let mut reopened = Project::load(Mode::File, |key| current.get(key).cloned());
+            assert_eq!(reopened.import_language(), AUTO_INDEX);
+            reopened.file = Some(path.into());
+            assert_eq!(reopened.import_language(), 0);
+        }
+    }
+
+    #[test]
+    fn recording_and_captions_keep_independent_languages_for_connected_sources() {
+        let mut saved = std::collections::HashMap::from([
+            ("StudioMic".to_owned(), "ru".to_owned()),
+            ("StudioApp".to_owned(), "en".to_owned()),
+        ]);
+        let open = |mode, prefs: &std::collections::HashMap<String, String>| {
+            Project::load(mode, |key| prefs.get(key).cloned())
+        };
+        let mut record = open(Mode::Record, &saved);
+        let mut live = open(Mode::Live, &saved);
+        assert_eq!(record.languages, [0, 1, AUTO_INDEX]);
+        assert_eq!(record.languages, live.languages);
+        record.choose_source(1, Some(Source::Speakers));
+        record.languages[1] = AUTO_INDEX;
+        live.languages[0] = 1;
+        for project in [&record, &live] {
+            project.remember_languages(|key, value| {
+                saved.insert(key.to_owned(), value.to_owned());
+            });
+        }
+        assert_eq!(
+            open(Mode::Record, &saved).languages,
+            [0, AUTO_INDEX, AUTO_INDEX]
+        );
+        assert_eq!(open(Mode::Live, &saved).languages, [1, 1, AUTO_INDEX]);
+        assert!(!saved.contains_key("StudioLiveApp"));
+        assert_eq!(saved["StudioMic"], "ru");
+        assert_eq!(saved["StudioApp"], "en");
+    }
+
     #[test]
     fn ranges_and_filtered_rows_keep_absolute_positions() {
         let mut search = Search::default();
@@ -1139,9 +1238,11 @@ mod tests {
     fn initial_mix_follows_active_sources_and_resets_only_changed_lanes() {
         let mut job = Project::new(Mode::Record);
         job.mix(0, 50, true);
+        assert!(!job.has_unmuted_source());
         assert_eq!(job.status(), tr("Всё заглушено", "All muted"));
         job.choose_source(1, Some(Source::Speakers));
         job.mix(1, 125, false);
+        assert!(job.has_unmuted_source());
         assert_eq!(job.initial_gain(), [0, 125]);
         job.clear();
         assert_eq!(job.initial_gain(), [0, 125]);
@@ -1276,6 +1377,94 @@ mod tests {
         job.suspend();
         assert_eq!(job.import_language(), AUTO_INDEX);
     }
+    #[test]
+    fn pausing_applies_a_pending_draft_change_and_clears_levels_immediately() {
+        // Drive the real pause path without opening a device or writing audio.
+        let mut job = Project::new(Mode::Live);
+        job.tracks.push(Track {
+            name: "Input".into(),
+            language: "ru".into(),
+        });
+        let config = Config {
+            mode: job.mode,
+            tracks: job.tracks.clone(),
+            translate: false,
+            input: None,
+            audio_track: None,
+            fallback_language: None,
+            initial_gain: vec![],
+            output: None,
+            text: String::new(),
+        };
+        let studio = Studio::start(config, crate::recognition::assets().unwrap()).unwrap();
+        let (session, ready) = Session::pending();
+        assert!(ready.send(Ok(Arc::new(studio))).is_ok());
+        job.session = Some(session);
+        job.running = true;
+        job.tick();
+
+        // The UI still has a draft that the core has already withdrawn.
+        job.state.meters[0].draft = "old".into();
+        job.state.meters[0].translated = "старый".into();
+        job.result = Transcript::from_cues(job.mode, &job.tracks, &[], &job.state.meters);
+        job.signal.levels[0] = 70;
+        assert!(!job.result.plain.is_empty());
+        job.pause();
+        assert!(job.state.paused && job.signal.paused);
+        assert_eq!(job.signal.levels, [0; 3]);
+        assert!(job.result.plain.is_empty());
+        job.pause();
+        assert!(!job.state.paused && !job.signal.paused);
+    }
+
+    #[test]
+    fn capture_notices_name_missing_tracks_and_respect_intentional_mute() {
+        use dicktator_core::studio::Meter;
+        let mut job = Project::new(Mode::Live);
+        job.tracks = ["Mic", "Call", "Player"]
+            .map(|name| Track {
+                name: name.into(),
+                language: "auto".into(),
+            })
+            .into();
+        job.state.count = 1;
+        job.state.meters = vec![Meter::default(); 3];
+        job.state.meters[0].active = true;
+        job.state.meters[1].active = true;
+        job.state.meters[1].issue = Some(TrackIssue::Unrecognized);
+        job.state.meters[2].issue = Some(TrackIssue::Silent);
+        assert_eq!(
+            job.completion_notice().as_deref(),
+            Some(tr(
+                "Речь не распознана · Call  /  Без звука · Player",
+                "No speech recognized · Call  /  No audio · Player"
+            ))
+        );
+        job.mode = Mode::File;
+        assert_eq!(job.completion_notice(), None);
+        job.mode = Mode::Record;
+        job.state.meters[1].issue = None;
+        job.state.meters[2].issue = Some(TrackIssue::Muted);
+        assert_eq!(job.completion_notice(), None);
+        job.state.count = 0;
+        for meter in &mut job.state.meters {
+            meter.active = false;
+            meter.issue = Some(TrackIssue::Muted);
+        }
+        assert_eq!(
+            job.completion_notice().as_deref(),
+            Some(tr("Все дорожки заглушены.", "All tracks were muted."))
+        );
+        job.state.meters[0].issue = Some(TrackIssue::Silent);
+        assert_eq!(
+            job.completion_notice().as_deref(),
+            Some(tr(
+                "Нет звука. Проверь источник и разрешения.",
+                "No audio. Check the source and permissions."
+            ))
+        );
+    }
+
     #[test]
     fn detected_languages_follow_enabled_lanes_only() {
         let mut job = Project::new(Mode::Live);

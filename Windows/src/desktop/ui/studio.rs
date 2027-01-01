@@ -21,7 +21,7 @@ use Kind::*;
 
 // Declaration order is also the keyboard traversal order. The native text
 // remains available to Narrator when an action uses a symbol on screen.
-static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 92]> = std::sync::LazyLock::new(|| {
+static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 94]> = std::sync::LazyLock::new(|| {
     [
         (SUBTITLE, Label, ""),
         (FOLDER, Button, tr("Папка записи", "Recording folder")),
@@ -130,6 +130,8 @@ static ITEMS: std::sync::LazyLock<[(i32, Kind, &str); 92]> = std::sync::LazyLock
             tr("Вернуть исходный текст", "Restore original text"),
         ),
         (ORIGINAL_LABEL, Label, ""),
+        (CUE_RU, Language, "RU"),
+        (CUE_EN, Language, "EN"),
         (ORIGINAL, Edit, ""),
         (TRANS_LABEL, Label, ""),
         (SUGGEST, Button, ""),
@@ -156,7 +158,7 @@ impl Kind {
             Button => (WC_BUTTONW, WS_TABSTOP),
             Check => (WC_BUTTONW, WS_TABSTOP | BS_AUTOCHECKBOX as u32),
             Language => {
-                let first = matches!(id, AUTO_LANE..=SOURCE_AUTO);
+                let first = matches!(id, AUTO_LANE..=SOURCE_AUTO | CUE_RU);
                 (
                     WC_BUTTONW,
                     (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32 | if first { group } else { 0 },
@@ -207,9 +209,14 @@ impl Group {
             CHOOSE..=PROGRESS | AUDIO_LABEL | AUDIO_STREAM | AUTO_LANGUAGE | SOURCE_AUTO => {
                 Self::Import
             }
-            PLAY..=SOLO | QUERY..=RESET_QUERY | FIND | SAVE_WAV | EDIT..=LAST_WAVE | LOCATE => {
-                Self::Review
-            }
+            PLAY..=SOLO
+            | QUERY..=RESET_QUERY
+            | FIND
+            | SAVE_WAV
+            | EDIT..=LAST_WAVE
+            | LOCATE
+            | CUE_RU
+            | CUE_EN => Self::Review,
             _ => Self::Common,
         }
     }
@@ -272,8 +279,11 @@ mod tests {
             let (_, flags) = kind.control(*id);
             assert_eq!(flags & WS_VISIBLE, 0);
             if matches!(kind, Language) {
-                assert_eq!(flags & WS_GROUP != 0, *text == tr("Авто", "Auto"));
-                assert_eq!(flags & WS_TABSTOP != 0, *text == tr("Авто", "Auto"));
+                // The editor chooses the language of one phrase. Unlike
+                // source pickers, it has no Auto entry to start the group.
+                let first = *id == CUE_RU || *text == tr("Авто", "Auto");
+                assert_eq!(flags & WS_GROUP != 0, first);
+                assert_eq!(flags & WS_TABSTOP != 0, first);
             }
         }
     }

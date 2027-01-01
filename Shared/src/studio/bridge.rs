@@ -97,6 +97,7 @@ unsafe extern "C" fn studio_feed(
     pcm: *const f32,
     count: usize,
     first_age_ns: u64,
+    estimated: bool,
 ) -> bool {
     // SAFETY: Swift's buffer is valid for count floats. feed copies it before returning.
     let Some(studio) = (unsafe { handle.as_ref() }) else {
@@ -109,13 +110,28 @@ unsafe extern "C" fn studio_feed(
         return false;
     }
     let age = (first_age_ns != 0).then(|| std::time::Duration::from_nanos(first_age_ns));
-    studio.feed_timed(
+    studio.feed_input(
         track,
         rate,
         channels,
         unsafe { slice::from_raw_parts(pcm, count) },
-        age,
+        super::PacketTime {
+            age,
+            estimated,
+            max_delay: std::time::Duration::ZERO,
+        },
     )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_confirm_idle(handle: *const Studio, track: usize, age_ns: u64) {
+    // SAFETY: as in studio_feed, Swift retains the session during this call.
+    if let Some(studio) = unsafe { handle.as_ref() }
+        && let Some(through) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_nanos(age_ns))
+    {
+        studio.confirm_idle(track, through);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -367,6 +383,23 @@ unsafe extern "C" fn studio_pause(handle: *const Studio, paused: bool) {
         s.pause(paused);
     }
 }
+
+// Swift seals all producers before this call. Keep accepting their queued
+// packets until studio_stop, with a single cutoff shared by every input.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn studio_freeze_input_clock(handle: *const Studio) {
+    // SAFETY: Swift holds the session until all its capture queues finish.
+    if let Some(s) = unsafe { handle.as_ref() }
+        && s.mode.streams()
+    {
+        let mut clock = s.control.time();
+        if !s.stopping() {
+            let stop = std::time::Instant::now();
+            let _ = clock.end.get_or_insert_default().set(stop);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn studio_stop(handle: *const Studio, error: *const c_char) {
     if let Some(s) = unsafe { handle.as_ref() } {
