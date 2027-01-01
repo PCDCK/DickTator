@@ -71,7 +71,7 @@ def choose(i,index):
 
 en=os.getenv("DICKTATOR_UI_LANGUAGE")=="en"
 prefix="en-" if en else ""
-test=Path(os.environ['RUNNER_TEMP'])/(prefix+'Подготовка подкаста')
+test=Path(os.environ['RUNNER_TEMP'])/('Podcast planning' if en else 'Подготовка подкаста')
 test.mkdir(exist_ok=False)
 project=test/'session.dicktator'
 tracks=[dict(name="Microphone" if en else "Микрофон",language="auto"),dict(name="Player",language="auto")]
@@ -247,6 +247,25 @@ try:
                 assert "00:00:23" in read(443)
                 print(color, "located timestamp", clicked&65535, clicked>>16)
                 snapshot("located-"+color)
+                click(510)
+                wait(lambda:ready(537) and ready(536) and read(519) and read(521),"editor and language pair")
+                original=read(519)
+                translation=read(521)
+                source_language=536 if message(536,0xf0)==1 else 537
+                target_language=1073-source_language
+                assert message(source_language,0xf0)==1 and message(target_language,0xf0)==0
+                time.sleep(.32)
+                snapshot("editor-"+color)
+                click(target_language)
+                wait(lambda:ready(517) and message(target_language,0xf0)==1 and read(520).endswith("RU" if target_language==537 else "EN"),"change only this cue's language")
+                assert original==read(519) and translation==read(521)
+                click(517)
+                wait(lambda:message(source_language,0xf0)==1 and not ready(517),"undo language correction")
+                assert original==read(519) and translation==read(521)
+                click(523)
+                wait(lambda:ready(510) and read(455)==source,"close editor without modifying the project")
+                scrub(64)
+                print(color, "editor language and undo", original, translation)
                 message(455,0xb1,0,0)
                 for page in [400,401,403,404,402]:
                     click(page)
@@ -275,6 +294,28 @@ try:
                     assert read(308)==("Speech" if en else "Речь")
                 time.sleep(.25)
                 snapshot("compact-"+color)
+                reserve=func('RegisterHotKey', W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
+                release_key=func('UnregisterHotKey', W.BOOL, W.HWND, C.c_int)
+                # Reserve a spare function key only inside this disposable runner.
+                # No synthetic keyboard input or application focus is required.
+                old=message(108,0x147)
+                assert old in (0,1,2)
+                spare=next((n for n in (1,2,0) if n!=old and reserve(None,762,0x4000,0x77+n)),None)
+                assert spare is not None, "Need a free function key for the collision test"
+                try:
+                    choose(108,spare)
+                    wait(lambda: ("Key in use" if en else "Клавиша занята") in read(104), "key conflict")
+                    assert read(114)==("Choose an available key" if en else "Выбери свободную клавишу")
+                    print("Detected reserved key", read(104), read(114))
+                    time.sleep(.18)
+                    snapshot("key-conflict-"+color)
+                finally:
+                    release_key(None,762)
+                    choose(108,old)
+                wait(lambda: ("Hold " if en else "Удерживай ") in read(114) and
+                     ("F"+str(8+old)) in read(114),"restored shortcut")
+                assert read(308)==("Speech" if en else "Речь")
+                print("Restored available shortcut", read(114))
                 click(304)
                 wait(lambda:ready(442) and read(455)==source,"project after navigation")
                 scrub(64)
