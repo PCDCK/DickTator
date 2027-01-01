@@ -415,25 +415,30 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn delayed_inputs(inputs: Vec<Input>, expected: [&[f32]; 2]) {
-        use super::super::{Clock, Meter};
-        let frames = expected[0].len();
-        assert_eq!(expected[1].len(), frames);
+    fn two_tracks(clock: super::super::Clock) -> Control {
+        use super::super::Meter;
         let control = Control {
             restore_waveform: std::sync::Once::new(),
             state: Default::default(),
             waveform: Default::default(),
             media: Default::default(),
             stop: Default::default(),
-            clock: std::sync::Mutex::new(Clock {
-                start: None,
-                end: None,
-                before: Duration::from_secs_f64(frames as f64 / 16000.),
-                history: Default::default(),
-                gains: Vec::new(),
-            }),
+            clock: std::sync::Mutex::new(clock),
         };
         control.lock().view.meters = vec![Meter::default(); 2];
+        control
+    }
+
+    fn delayed_inputs(inputs: Vec<Input>, expected: [&[f32]; 2]) {
+        let frames = expected[0].len();
+        assert_eq!(expected[1].len(), frames);
+        let control = two_tracks(super::super::Clock {
+            start: None,
+            end: None,
+            before: Duration::from_secs_f64(frames as f64 / 16000.),
+            history: Default::default(),
+            gains: Vec::new(),
+        });
         let (tx, rx) = std::sync::mpsc::sync_channel(inputs.len());
         for message in inputs {
             tx.send(message).unwrap();
@@ -463,6 +468,84 @@ mod tests {
             assert_eq!(wav[i], reference);
             assert_eq!(pcm[i], reference);
         }
+    }
+
+    #[test]
+    fn untimed_devices_keep_private_packets_out_of_both_wav_and_speech() {
+        use super::super::{Clock, Gain, Mode, Studio, Track};
+        use std::{sync::Arc, time::Instant};
+
+        let ms = Duration::from_millis;
+        let start = Instant::now() - ms(2000);
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let studio = Studio {
+            control: Arc::new(two_tracks(Clock {
+                start: Some(start),
+                end: None,
+                before: Duration::ZERO,
+                history: Default::default(),
+                gains: vec![Gain::new(100), Gain::new(100)],
+            })),
+            revision_gate: Default::default(),
+            tx,
+            mode: Mode::Record,
+            tracks: ["ru", "en"]
+                .map(|s| Track {
+                    name: s.into(),
+                    language: s.into(),
+                })
+                .to_vec(),
+            input: None,
+        };
+        // Replay 100 ms packets without sleeping. Freeze placement at each
+        // arrival and include replay delay in the 400 ms device queue bound.
+        let at = |time| {
+            let end = start + ms(time);
+            studio.control.time().end = Some(Arc::new(end.into()));
+            end
+        };
+        let send = |time, levels: [i8; 2]| {
+            let end = at(time);
+            for (track, level) in levels.into_iter().enumerate() {
+                let block = [f32::from(level) / 8.; 1600];
+                assert!(studio.feed_device(track, 16000, 1, &block, None, end.elapsed() + ms(400)));
+            }
+        };
+        // ±7 are private markers. Only the muted track has to wait for
+        // its queue to clear, while a pause closes both inputs.
+        send(100, [1, -1]);
+        studio.control.time().gains[0].set(0, ms(100));
+        send(200, [7, -2]);
+        studio.control.time().gains[0].set(100, ms(200));
+        send(300, [7, -3]);
+        send(600, [2, -4]);
+        studio.control.time().set_paused(true);
+        send(700, [7, -7]);
+        at(900);
+        studio.control.time().set_paused(false);
+        send(1000, [7, -7]);
+        send(1300, [3, -5]);
+        studio.control.time().gains[1].set(0, ms(1000));
+        send(1400, [4, -7]);
+        studio.control.time().gains[1].set(100, ms(1100));
+        send(1500, [5, -7]);
+        send(1800, [6, -6]);
+        studio.stop();
+        assert_eq!(studio.control.time().duration(), ms(1500));
+
+        let pcm = |levels: [i8; 15]| {
+            levels
+                .into_iter()
+                .flat_map(|v| [f32::from(v) / 8.; 1600])
+                .collect::<Vec<_>>()
+        };
+        delayed_inputs(
+            rx.try_iter().collect(),
+            [
+                &pcm([1, 0, 0, 0, 0, 2, 0, 0, 0, 3, 4, 5, 0, 0, 6]),
+                &pcm([-1, -2, -3, 0, 0, -4, 0, 0, 0, -5, 0, 0, 0, 0, -6]),
+            ],
+        );
     }
 
     fn tone(track: usize, end_ms: u64, length_ms: usize, level: f32) -> Input {

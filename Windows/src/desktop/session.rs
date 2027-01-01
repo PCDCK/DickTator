@@ -327,18 +327,16 @@ impl Input {
                 }
                 Packet::Skipped => continue,
                 Packet::Untimed(_) => None,
-                Packet::Timed(stamp) => {
-                    let Some(age) = self.clock.age(stamp) else {
-                        self.stale += pcm.len() / self.channels;
-                        if self.stale >= 3 * self.rate as usize {
-                            return Err(tr(
-                                "Некорректные метки времени. Проверь аудиоустройство.",
-                                "Invalid timestamps. Check your audio device.",
-                            ));
-                        }
-                        continue;
-                    };
-                    Some(age)
+                Packet::Timed(stamp) if let Some(age) = self.clock.age(stamp) => Some(age),
+                Packet::Invalid | Packet::Timed(_) => {
+                    self.stale += pcm.len() / self.channels;
+                    if self.stale >= 3 * self.rate as usize {
+                        return Err(tr(
+                            "Некорректные метки времени. Проверь аудиоустройство.",
+                            "Invalid timestamps. Check your audio device.",
+                        ));
+                    }
+                    continue;
                 }
             };
             self.stale = 0;
@@ -427,12 +425,114 @@ mod tests {
         }
     }
 
+    fn packet_studio(output: Option<std::path::PathBuf>, stop: &Arc<OnceLock<Instant>>) -> Studio {
+        // Use the real recording worker and embedded models, with only
+        // the WASAPI calls replaced. Never open a device or a user project.
+        let config = Config {
+            mode: if output.is_some() {
+                Mode::Record
+            } else {
+                Mode::Live
+            },
+            tracks: ["Loopback", "Mic"]
+                .map(|name| Track {
+                    name: name.into(),
+                    language: "en".into(),
+                })
+                .into(),
+            initial_gain: vec![100, 100],
+            translate: false,
+            input: None,
+            audio_track: None,
+            fallback_language: None,
+            output,
+            text: String::new(),
+        };
+        let studio = Studio::start_with_input_clock(
+            config,
+            recognition::assets().unwrap(),
+            Instant::now() - Duration::from_millis(30),
+            Some(stop.clone()),
+        )
+        .unwrap();
+        for i in 0..2 {
+            assert!(studio.feed(i, 48_000, 2, &[]));
+        }
+        studio
+    }
+
+    // One 10 ms stereo packet, followed by a confirmed empty queue.
+    fn one_packet(
+        packet: Packet,
+        marker: f32,
+    ) -> impl FnMut(&mut Vec<f32>) -> windows::core::Result<Packet> {
+        let mut next = Some(packet);
+        move |pcm| {
+            let Some(packet) = next.take() else {
+                return Ok(Packet::Empty);
+            };
+            pcm.resize(960, marker);
+            Ok(packet)
+        }
+    }
+
+    #[test]
+    fn invalid_timestamps_count_three_seconds_per_input() {
+        let stop = Arc::new(OnceLock::new());
+        let studio = packet_studio(None, &stop);
+        let watch = Watch::new();
+        let clock = QueueClock::new(Some(9_600), 48_000);
+        let mut input = Input::new(1, 48_000, 2, clock);
+        let mut other = Input::new(0, 48_000, 2, clock);
+        let mut pcm = Vec::new();
+
+        // A partial drain is not an empty queue. It must not renew the mic
+        // deadline or move the oldest possible time of an untimed packet.
+        let bound = input.clock.drained(Instant::now());
+        let last = input.last;
+        assert!(
+            input
+                .drain(&studio, &watch, &mut pcm, false, &stop, |pcm| {
+                    pcm.resize(960, 0.);
+                    Ok(Packet::Invalid)
+                })
+                .unwrap()
+        );
+        assert_eq!(input.clock.drained(bound), bound);
+        let mut send = |source: &mut Input, packet| {
+            source.drain(
+                &studio,
+                &watch,
+                &mut pcm,
+                false,
+                &stop,
+                one_packet(packet, 0.),
+            )
+        };
+        assert!(send(&mut other, Packet::Untimed(Instant::now())).unwrap());
+        assert!(input.stale > 0);
+        assert_eq!(input.last, last);
+        assert!(send(&mut input, Packet::Untimed(Instant::now())).unwrap());
+        assert_eq!(input.stale, 0);
+
+        // Empty polls preserve the streak. A repeated system timestamp and
+        // rejected foreign-clock packets share the same three seconds.
+        let stamp = qpc_now().unwrap();
+        assert!(send(&mut input, Packet::Timed(stamp)).unwrap());
+        assert!(send(&mut input, Packet::Timed(stamp)).unwrap());
+        for _ in 0..298 {
+            assert!(send(&mut input, Packet::Invalid).unwrap());
+        }
+        assert_eq!(input.stale, 299 * 480);
+        assert!(send(&mut input, Packet::Invalid).is_err());
+        assert_eq!(input.stale, 3 * 48_000);
+        studio.stop();
+    }
+
     #[test]
     fn loopback_drains_separate_packets_across_pause_and_stop_into_the_saved_wave() {
         use std::fs;
 
-        // Use the real recording worker and embedded models, with only
-        // the WASAPI calls replaced. Never open a device or a user project.
         let now = || qpc_now().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "dicktator-packets-{}-{}",
@@ -440,50 +540,39 @@ mod tests {
             now()
         ));
         fs::create_dir(&dir).unwrap();
-        let config = Config {
-            mode: Mode::Record,
-            tracks: vec![Track {
-                name: "Loopback".into(),
-                language: "en".into(),
-            }],
-            initial_gain: vec![100],
-            translate: false,
-            input: None,
-            audio_track: None,
-            fallback_language: None,
-            output: Some(dir.clone()),
-            text: String::new(),
-        };
         let stop = Arc::new(OnceLock::new());
         let ms = Duration::from_millis;
         let mut input = Input::new(0, 48_000, 2, QueueClock::new(Some(9_600), 48_000));
-        let studio = Studio::start_with_input_clock(
-            config,
-            recognition::assets().unwrap(),
-            Instant::now() - ms(30),
-            Some(stop.clone()),
-        )
-        .unwrap();
-        assert!(studio.feed(0, 48_000, 2, &[]));
+        let mut mic = Input::new(1, 48_000, 2, QueueClock::new(Some(9_600), 48_000));
+        let studio = packet_studio(Some(dir.clone()), &stop);
         let watch = Watch::new();
         let mut pcm = Vec::new();
-        let mut first = true;
         let initial_idle = input.last_idle;
-        assert!(
-            input
-                .drain(&studio, &watch, &mut pcm, false, &stop, |pcm| {
-                    if std::mem::take(&mut first) {
-                        pcm.resize(960, 0.125);
-                        Ok(Packet::Untimed(Instant::now()))
-                    } else {
-                        Ok(Packet::Empty)
-                    }
-                })
-                .unwrap()
-        );
+        let mut send = |source: &mut Input, packet, marker| {
+            assert!(
+                source
+                    .drain(
+                        &studio,
+                        &watch,
+                        &mut pcm,
+                        false,
+                        &stop,
+                        one_packet(packet, marker)
+                    )
+                    .unwrap()
+            );
+        };
+        let untimed = || Packet::Untimed(Instant::now());
+        send(&mut mic, Packet::Invalid, 0.875);
+        send(&mut mic, untimed(), 0.0625);
+        assert!(studio.set_gain(1, 0));
+        send(&mut mic, untimed(), 0.625);
+        assert!(studio.set_gain(1, 100));
+        send(&mut input, untimed(), 0.125); // Mic unmute must not gate loopback.
 
         let before = now();
         thread::sleep(ms(50));
+        send(&mut mic, untimed(), 0.75); // A queued packet can still predate unmute.
         studio.pause(true);
         let private = now();
         thread::sleep(ms(30));
@@ -532,22 +621,32 @@ mod tests {
         }
         let snapshot = studio.snapshot();
         assert_eq!(snapshot.error, "");
-        let wav = fs::read(snapshot.folder.unwrap().join("track-01.wav")).unwrap();
+        let folder = snapshot.folder.unwrap();
+        let wav = fs::read(folder.join("track-01.wav")).unwrap();
+        let mic = fs::read(folder.join("track-02.wav")).unwrap();
         fs::remove_dir_all(dir).unwrap();
-        let data = wav.windows(4).position(|id| id == b"data").unwrap() + 8;
-        let samples = wav[data..].as_chunks::<2>().0;
-        let count = |v: i16| {
-            samples
+        let count = |wav: &[u8], v: i16| {
+            let data = wav.windows(4).position(|id| id == b"data").unwrap() + 8;
+            wav[data..]
+                .as_chunks::<2>()
+                .0
                 .iter()
                 .filter(|&&b| i16::from_le_bytes(b) == v)
                 .count()
         };
-        for kept in [4_096, 8_192, 12_288] {
-            assert!((958..=962).contains(&count(kept)), "missing marker {kept}");
+        assert_eq!(count(&mic, 2_048), 960);
+        for rejected in [4_096, 20_480, 24_576, 28_672] {
+            assert_eq!(count(&mic, rejected), 0, "leaked mic marker {rejected}");
         }
-        assert!((400..=482).contains(&count(16_384)));
-        for rejected in [20_480, 24_576, 28_672] {
-            assert_eq!(count(rejected), 0, "leaked marker {rejected}");
+        for kept in [4_096, 8_192, 12_288] {
+            assert!(
+                (958..=962).contains(&count(&wav, kept)),
+                "missing marker {kept}"
+            );
+        }
+        assert!((400..=482).contains(&count(&wav, 16_384)));
+        for rejected in [2_048, 20_480, 24_576, 28_672] {
+            assert_eq!(count(&wav, rejected), 0, "leaked marker {rejected}");
         }
     }
 

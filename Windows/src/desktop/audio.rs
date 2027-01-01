@@ -1,4 +1,6 @@
 //! WASAPI shared capture. Studio and hold-to-dictate own independent, short-lived clients.
+mod timebase;
+
 use super::{Com, driver::Access};
 use std::{
     ptr, slice,
@@ -51,7 +53,7 @@ fn packet_age(first: u64) -> Option<Duration> {
     let delay = qpc_now()?.checked_sub(first)?;
     // Match the Studio clock's upper bound on a trustworthy timestamp.
     let age = Duration::from_nanos(delay.checked_mul(100)?);
-    (age <= Duration::from_secs(30)).then_some(age)
+    (age <= timebase::MAX_AGE).then_some(age)
 }
 
 fn packet_stamp(timestamp: u64, flags: u32) -> Option<u64> {
@@ -67,6 +69,7 @@ fn packet_stamp(timestamp: u64, flags: u32) -> Option<u64> {
 pub(super) enum Packet {
     Empty,
     Skipped,
+    Invalid,
     Timed(u64),
     Untimed(Instant),
 }
@@ -111,8 +114,8 @@ impl QueueClock {
     }
 
     // Never turn an expired, future or repeated positive QPC into a
-    // newly arrived untimed packet. Only missing/error stamps may fall
-    // back to the conservative queue bound.
+    // newly arrived untimed packet. A separately confirmed device clock
+    // is checked in timebase before it reaches the queue bound.
     pub(super) fn age(&mut self, stamp: u64) -> Option<Duration> {
         if stamp <= self.latest {
             return None;
@@ -292,6 +295,7 @@ pub(super) fn while_requested<T, E>(
 
 pub struct Capture {
     reader: IAudioCaptureClient,
+    timebase: timebase::Timebase,
     client: IAudioClient,
     process: Option<super::process::Process>,
     pub rate: u32,
@@ -448,6 +452,7 @@ impl Capture {
             let reader = client.GetService()?;
             Ok(Self {
                 reader,
+                timebase: timebase::Timebase::default(),
                 client,
                 process,
                 rate,
@@ -530,12 +535,12 @@ impl Capture {
         unsafe {
             while self.reader.GetNextPacketSize()? != 0 {
                 let mut data = ptr::null_mut();
-                let (mut frames, mut flags, mut timestamp) = (0, 0, 0);
+                let (mut frames, mut flags, mut timestamp, mut position) = (0, 0, 0, 0);
                 self.reader.GetBuffer(
                     &mut data,
                     &mut frames,
                     &mut flags,
-                    None,
+                    if single { Some(&mut position) } else { None },
                     Some(&mut timestamp),
                 )?;
                 if frames == 0 {
@@ -551,7 +556,10 @@ impl Capture {
                 // Stop or key-up can occur *inside* any of these WASAPI calls.
                 let stamp = packet_stamp(timestamp, flags);
                 let stop = cutoff();
-                let kept = frames_until(frames, self.rate, stamp, stop, self.stopped_at);
+                // Use the untimed stop bound for a separate clock. The
+                // first out-of-range stamp also fails packet_age below.
+                let reliable = stamp.filter(|_| !self.timebase.separate());
+                let kept = frames_until(frames, self.rate, reliable, stop, self.stopped_at);
                 if kept == 0 {
                     self.reader.ReleaseBuffer(frames)?;
                     if single {
@@ -600,6 +608,17 @@ impl Capture {
                 }
                 self.reader.ReleaseBuffer(frames)?;
                 self.received = true;
+                if single && let Some(ticks) = stamp {
+                    return Ok(self.timebase.packet(
+                        timebase::Stamp {
+                            ticks,
+                            frame: position,
+                            frames,
+                        },
+                        self.queue.guard,
+                        &self.client,
+                    ));
+                }
                 if single || kept < frames as usize || buffer.len() >= 32_768 {
                     break;
                 }
@@ -684,6 +703,16 @@ mod tests {
         assert_eq!(frames(Duration::from_millis(5)), 80);
         assert_eq!(frames(Duration::from_nanos(5_000_001)), 79);
         assert_eq!(frames(Duration::from_secs(1)), 0);
+        // Stop is quantized to whole source frames, including a
+        // 48 kHz endpoint whose clock is independent of the system.
+        for (ns, expected) in [(5_000_000, 240), (5_000_001, 239), (10_000_000, 0)] {
+            let delay = Duration::from_nanos(ns);
+            assert_eq!(retained_frames(480, 48_000, None, delay, None), expected);
+            assert_eq!(
+                retained_frames(480, 48_000, None, Duration::from_secs(4), Some(delay)),
+                expected
+            );
+        }
         // An untimestamped microphone stopped 1 ms after the request.
         // A 4 s stall on a second endpoint cannot cost another 9 ms.
         assert_eq!(
