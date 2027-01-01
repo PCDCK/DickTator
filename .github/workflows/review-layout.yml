@@ -1,78 +1,73 @@
-name: Check short speech fragments at different input frame alignments
+name: Confirm native single-button notices
 on:
   push:
     branches: ['qa/studio-ui-0.5']
-    paths: ['.github/workflows/review-layout.yml', '.github/review-check/**']
+    paths: ['.github/workflows/review-layout.yml']
 permissions:
   contents: read
 jobs:
-  speech:
+  notice:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
-    runs-on: windows-2025
-    timeout-minutes: 40
-    env:
-      RUSTUP_TOOLCHAIN: '1.101.0'
+    strategy:
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64
-          path: p2
-          persist-credentials: false
-      - name: Prepare identical speech models for both recognizers
-        shell: pwsh
+      - name: Show a disposable Win32 message and check its controls
+        shell: python
         run: |
-          $ErrorActionPreference = "Stop"
-          if ((git -C p2 rev-parse HEAD) -ne 'ea38ac7a16d25457decd5f3fe7a3bd97c7da5a64') {throw 'Current preview mismatch'}
-          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
-          rustup toolchain install 1.101.0 --profile minimal
-          if ($LASTEXITCODE) {throw 'Missing Rust'}
-          rustc --version
-          ./p2/Windows/Build.ps1 -PrepareOnly
-      - name: Generate a synthetic microphone track without rendering audio
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $out = Join-Path $env:RUNNER_TEMP 'sapi'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          Add-Type -AssemblyName System.Speech
-          $speech = @(
-            'Hello, how are you? The weather is nice today. This is a test of local voice recognition.',
-            'Please send me a message. I will travel to London by train tomorrow. Thank you for your help.'
-          )
-          for ($i=0; $i -lt 2; $i++) {
-            $tts=New-Object System.Speech.Synthesis.SpeechSynthesizer
-            try {
-              $voices = @($tts.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'en' })
-              $tts.SelectVoice($voices[$i % $voices.Count].VoiceInfo.Name)
-              $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
-              $tts.SetOutputToWaveFile((Join-Path $out "speech-$i.wav"), $format)
-              $tts.Speak($speech[$i])
-              $tts.SetOutputToNull()
-            } finally { $tts.Dispose() }
-          }
-          python .github/review-check/make_sapi.py
-          if ($LASTEXITCODE) {throw "Cannot prepare the synthetic track"}
-      - name: Compare captions, script and text across frame offsets
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $target = "x86_64-pc-windows-msvc"
-          python -c "from pathlib import Path; p=Path('.github/review-check/short.patch');p.write_bytes(p.read_bytes().replace(b'\r\n',b'\n'))"
-          if ($LASTEXITCODE) { throw "Cannot check patch" }
-          git -C p2 apply --check --ignore-space-change ../.github/review-check/short.patch
-          if ($LASTEXITCODE) { throw "Unexpected baseline" }
-          git -C p2 apply --ignore-space-change ../.github/review-check/short.patch
-          if ($LASTEXITCODE) { throw "Unexpected candidate" }
-          python .github/review-check/verify_sapi.py
-          if ($LASTEXITCODE) { throw "Candidate sources changed" }
-          $env:CARGO_TARGET_DIR = "$PWD/qa-target"
-          foreach ($dir in @("p2")) {
-            Copy-Item .github/review-check/check_sapi.rs "$dir/Shared/examples/"
-            cargo build --manifest-path "$dir/Shared/Cargo.toml" --example check_sapi --release --locked --target $target
-            if ($LASTEXITCODE) {throw "Check failed to compile"}
-            & "$env:CARGO_TARGET_DIR/$target/release/examples/check_sapi.exe" "p2/.build/Models" sapi.pcm $dir
-            if ($LASTEXITCODE) {throw "Check failed for $dir"}
-          }
+          import ctypes as c, ctypes.wintypes as w, os, threading, time
+          assert os.environ['GITHUB_REPOSITORY']=='PCDCK/DickTator'
+          u=c.WinDLL('user32')
+          enum=c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+          def bind(n,rt,*a):
+              f=getattr(u,n)
+              f.argtypes=a
+              f.restype=rt
+              return f
+          msg=bind('MessageBoxW',c.c_int,w.HWND,w.LPCWSTR,w.LPCWSTR,w.UINT)
+          pid=bind('GetWindowThreadProcessId',w.DWORD,w.HWND,c.POINTER(w.DWORD))
+          text=bind('GetWindowTextW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
+          cls=bind('GetClassNameW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
+          getid=bind('GetDlgCtrlID',c.c_int,w.HWND)
+          visible=bind('IsWindowVisible',w.BOOL,w.HWND)
+          children=bind('EnumChildWindows',w.BOOL,w.HWND,enum,w.LPARAM)
+          top=bind('EnumWindows',w.BOOL,enum,w.LPARAM)
+          child=bind('GetDlgItem',w.HWND,w.HWND,c.c_int)
+          close=bind('PostMessageW',w.BOOL,w.HWND,w.UINT,w.WPARAM,w.LPARAM)
+          tag='DickTator notice sample'
+          test='The test file could not be opened.'
+          def own(h):
+              p=w.DWORD()
+              pid(h,c.byref(p))
+              return p.value==os.getpid()
+          def string(f,h):
+              buf=c.create_unicode_buffer(100)
+              f(h,buf,100)
+              return buf.value
+          hits=[]
+          @enum
+          def sub(h,p):
+              if own(h):print('Control',string(cls,h),getid(h),bool(visible(h)),string(text,h)==test)
+              return True
+          @enum
+          def find(h,p):
+              if own(h) and visible(h) and string(text,h)==tag:
+                  print('Sample',string(cls,h),'IDOK',bool(child(h,1)),'IDCANCEL',bool(child(h,2)),'TITLE',bool(child(h,410)))
+                  children(h,sub,0)
+                  hits.append(h)
+                  return False
+              return True
+          result=[]
+          job=threading.Thread(target=lambda:result.append(msg(None,test,tag,0x40)),daemon=True)
+          job.start()
+          for _ in range(70):
+              time.sleep(.05)
+              top(find,0)
+              if hits:break
+          assert len(hits)==1 and own(hits[0])
+          assert close(hits[0],0x10,0,0)
+          job.join(3)
+          print('Result',result)
+          assert not job.is_alive() and result
