@@ -293,6 +293,14 @@ pub(super) fn while_requested<T, E>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Stopped {
+    returned: Instant,
+    // A confirmed alternate clock must stop aging at this client's
+    // successful Stop, even if another client's Stop takes much longer.
+    observed_at: Option<u64>,
+}
+
 pub struct Capture {
     reader: IAudioCaptureClient,
     timebase: timebase::Timebase,
@@ -304,7 +312,7 @@ pub struct Capture {
     received: bool,
     loopback: bool,
     started: bool,
-    stopped_at: Option<Instant>,
+    stopped_at: Option<Stopped>,
     _com: Com,
 }
 
@@ -477,7 +485,10 @@ impl Capture {
     pub fn stop(&mut self) -> Result<()> {
         if self.started {
             unsafe { self.client.Stop()? }
-            self.stopped_at = Some(Instant::now());
+            self.stopped_at = Some(Stopped {
+                returned: Instant::now(),
+                observed_at: self.timebase.observe(None, qpc_now),
+            });
             self.started = false;
         }
         Ok(())
@@ -559,7 +570,13 @@ impl Capture {
                 // Use the untimed stop bound for a separate clock. The
                 // first out-of-range stamp also fails packet_age below.
                 let reliable = stamp.filter(|_| !self.timebase.separate());
-                let kept = frames_until(frames, self.rate, reliable, stop, self.stopped_at);
+                let kept = frames_until(
+                    frames,
+                    self.rate,
+                    reliable,
+                    stop,
+                    self.stopped_at.map(|s| s.returned),
+                );
                 if kept == 0 {
                     self.reader.ReleaseBuffer(frames)?;
                     if single {
@@ -567,6 +584,14 @@ impl Capture {
                     }
                     break;
                 }
+                // Sample before copying PCM or waiting on ReleaseBuffer.
+                // The first clock probe itself runs only after release.
+                let packet = stamp.filter(|_| single).map(|ticks| timebase::Stamp {
+                    ticks,
+                    frame: position,
+                    frames,
+                    observed_at: self.timebase.observe(self.stopped_at, qpc_now),
+                });
                 let samples = kept * self.channels;
                 if buffer.len() == offset {
                     first = stamp;
@@ -608,16 +633,8 @@ impl Capture {
                 }
                 self.reader.ReleaseBuffer(frames)?;
                 self.received = true;
-                if single && let Some(ticks) = stamp {
-                    return Ok(self.timebase.packet(
-                        timebase::Stamp {
-                            ticks,
-                            frame: position,
-                            frames,
-                        },
-                        self.queue.guard,
-                        &self.client,
-                    ));
+                if let Some(packet) = packet {
+                    return Ok(self.timebase.packet(packet, self.queue.guard, &self.client));
                 }
                 if single || kept < frames as usize || buffer.len() >= 32_768 {
                     break;

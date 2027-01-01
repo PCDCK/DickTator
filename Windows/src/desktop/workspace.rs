@@ -364,7 +364,7 @@ impl Workspace {
         }
         if !self.rendered.text.is_empty() {
             ui.title(RESULT, "");
-            self.rendered.text.clear();
+            self.rendered.text = String::new();
         }
         self.render(ui, true);
         self.discover(ui, false);
@@ -1116,10 +1116,12 @@ impl Workspace {
             cache.interactive = job.reviewable();
             if !job.result.plain.is_empty() {
                 ui.result(&job.result, job.running, cache.interactive);
+                cache.text.clone_from(&job.result.plain);
             } else if !cache.text.is_empty() {
                 ui.title(RESULT, "");
+                // Release the comparison copy of a potentially long translation.
+                cache.text = String::new();
             }
-            cache.text.clone_from(&job.result.plain);
         }
         cache.playhead(ui, job);
         let screen = job.screen(self.page);
@@ -1447,6 +1449,40 @@ fn controls(ui: &Ui, job: &Project) {
 mod tests {
     use super::*;
     use dicktator_core::studio::MediaTrack;
+
+    #[test]
+    fn clearing_a_translation_releases_both_buffers_and_respects_the_input() {
+        use crate::desktop::transcript::Transcript;
+        use dicktator_core::studio::Cue;
+
+        let ui = Ui::create().unwrap();
+        let mut studio = Workspace::new(&ui);
+        studio.select(TEXT, &ui);
+        assert_eq!(studio.page, TEXT);
+        let i = studio.index();
+        ui.title(TYPED, "Keep this input.");
+        let cues = [Cue {
+            translated: "Перевод".into(),
+            ..Cue::default()
+        }];
+        for (button, input) in [(CLEAR_RESULT, "Keep this input."), (CLEAR_TYPED, "")] {
+            let job = &mut studio.jobs[i];
+            job.result = Transcript::from_cues(Mode::Text, &[], &cues, &[]);
+            job.state.done = true;
+            job.state.count = 1;
+            studio.render(&ui, true);
+            assert!(!ui.read(RESULT).is_empty());
+            // Simulate the capacity of a long document without making the
+            // native Rich Edit control lay out a megabyte of text.
+            studio.jobs[i].result.plain.reserve(1024 * 1024);
+            studio.rendered.text.reserve(1024 * 1024);
+            studio.action(&ui, button, BN_CLICKED, false);
+            assert_eq!(ui.read(TYPED), input);
+            assert!(ui.read(RESULT).is_empty());
+            assert_eq!(studio.jobs[i].result.plain.capacity(), 0);
+            assert_eq!(studio.rendered.text.capacity(), 0);
+        }
+    }
 
     #[test]
     fn escape_while_connecting_cancels_only_the_visible_stream() {

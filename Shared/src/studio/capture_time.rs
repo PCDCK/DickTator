@@ -223,6 +223,30 @@ mod tests {
     }
 
     #[test]
+    fn delayed_untimed_tail_is_placed_at_the_stop_request() {
+        let start = Instant::now();
+        let mut c = clock(start);
+        let end = start + D::from_secs(2);
+        c.end = Some(std::sync::Arc::new(std::sync::OnceLock::from(end)));
+        // A 10 ms untimed packet trimmed by 1 ms at 48 kHz. A second
+        // device holds up the final drain after this device stopped.
+        for delay in [1, 601, 4001] {
+            let mut frames = Vec::new();
+            assert!(c.deliver(
+                end + D::from_millis(delay),
+                None,
+                48_000,
+                432,
+                |range, at, stamp| {
+                    frames.push((range, at, stamp));
+                    true
+                }
+            ));
+            assert_eq!(frames, [(0..432, D::from_secs(2), None)]);
+        }
+    }
+
+    #[test]
     fn early_device_packet_preserves_mute_at_stop_cutoff() {
         check_early_packet(false, true);
         check_early_packet(true, true);

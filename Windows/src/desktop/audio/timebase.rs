@@ -36,11 +36,26 @@ pub(super) struct Stamp {
     pub(super) ticks: u64,
     pub(super) frame: u64,
     pub(super) frames: u32,
+    pub(super) observed_at: Option<u64>,
 }
 
 impl Timebase {
     pub(super) fn separate(&self) -> bool {
         matches!(self, Self::Separate { .. })
+    }
+
+    // Only an established alternate timebase needs a local reading
+    // per packet. A stopped client cannot produce any newer samples.
+    pub(super) fn observe(
+        &self,
+        stopped: Option<super::Stopped>,
+        now: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if self.separate() {
+            stopped.map_or_else(now, |s| s.observed_at)
+        } else {
+            None
+        }
     }
 
     // Called only after releasing the buffer. Healthy devices never
@@ -91,7 +106,9 @@ impl Timebase {
                 last,
                 next_frame,
             } => {
-                let Some(current) = now() else {
+                // Never substitute a reading from after ReleaseBuffer or
+                // another device's Stop if the original read failed.
+                let Some(current) = stamp.observed_at else {
                     return Packet::Invalid;
                 };
                 (current, offset, last, next_frame)
@@ -149,6 +166,7 @@ mod tests {
             ticks,
             frame,
             frames: 480,
+            observed_at: Some(NOW),
         }
     }
     fn no_probe() -> Option<u64> {
@@ -228,6 +246,68 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_peer_or_release_cannot_expire_a_valid_tail() {
+        // The first endpoint stops 1 ms after the request. A second
+        // one then takes 600 ms to stop. Compare against the first
+        // endpoint's own Stop without admitting future or stale frames.
+        let stopped = NOW + 10_000;
+        for (delta, accepted) in [
+            (-100_000, true),
+            (-3_990_000, true),
+            (-4_000_000, false),
+            (20_000, false),
+        ] {
+            let mut clock = Timebase::default();
+            assert_eq!(clock.observe(None, no_probe), None);
+            let first = sample(CLOCK - 5_000_000, 0);
+            assert!(matches!(
+                clock.check(
+                    first,
+                    GUARD,
+                    || Some(NOW - 5_000_000),
+                    || Some(CLOCK - 5_000_000)
+                ),
+                Packet::Untimed(_)
+            ));
+            let stop = Some(super::super::Stopped {
+                returned: Instant::now(),
+                observed_at: clock.observe(None, || Some(stopped)),
+            });
+            let mut last = sample(CLOCK.checked_add_signed(delta).unwrap(), 480);
+            last.observed_at = clock.observe(stop, no_probe);
+            let released = || Some(stopped + 6_000_000);
+            assert_eq!(
+                matches!(
+                    clock.check(last, GUARD, released, no_probe),
+                    Packet::Untimed(_)
+                ),
+                accepted
+            );
+        }
+        let mut clock = Timebase::default();
+        assert!(matches!(
+            clock.check(sample(CLOCK, 0), GUARD, || Some(NOW), || Some(CLOCK)),
+            Packet::Untimed(_)
+        ));
+        let mut next = sample(CLOCK + 100_000, 480);
+        let failed = Some(super::super::Stopped {
+            returned: Instant::now(),
+            observed_at: None,
+        });
+        next.observed_at = clock.observe(failed, no_probe);
+        assert!(matches!(
+            clock.check(next, GUARD, no_probe, no_probe),
+            Packet::Invalid
+        ));
+        let mut next = sample(CLOCK + 100_000, 480);
+        next.observed_at = clock.observe(None, || Some(NOW + 200_000));
+        assert!(matches!(
+            clock.check(next, GUARD, || Some(NOW + 6_200_000), no_probe),
+            Packet::Untimed(_)
+        ));
+    }
+
+    #[test]
     fn a_separate_epoch_uses_queue_bounds_and_rejects_replays() {
         let mut clock = Timebase::default();
         // A burst can have multiple distinct frame positions at one tick.
@@ -263,15 +343,26 @@ mod tests {
             (NOW, 1920, NOW), // changed clock origin
         ] {
             assert!(matches!(
-                clock.check(sample(ticks, frame), GUARD, || Some(now), no_probe),
+                clock.check(
+                    Stamp {
+                        observed_at: Some(now),
+                        ..sample(ticks, frame)
+                    },
+                    GUARD,
+                    no_probe,
+                    no_probe,
+                ),
                 Packet::Invalid
             ));
         }
         assert!(matches!(
             clock.check(
-                sample(CLOCK, 1920),
+                Stamp {
+                    observed_at: Some(NOW + 4_000_000),
+                    ..sample(CLOCK, 1920)
+                },
                 GUARD,
-                || Some(NOW + 4_000_000),
+                no_probe,
                 no_probe
             ),
             Packet::Untimed(_)

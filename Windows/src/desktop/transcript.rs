@@ -76,11 +76,9 @@ impl Transcript {
     }
 
     pub fn clear(&mut self) {
-        self.plain.clear();
-        self.parts.clear();
-        self.markers.clear();
-        self.units = 0;
-        self.plain_units = 0;
+        // Each new result is built by from_cues. None of these buffers
+        // will be reused, even for a whole translated document.
+        *self = Self::default();
     }
     pub fn timestamp_at(&self, offset: u32) -> Option<u64> {
         let end = self.markers.partition_point(|mark| mark.offset <= offset);
@@ -445,6 +443,8 @@ mod tests {
         assert_eq!(t.timestamp_at(offset + 7), Some(8900));
         t.clear();
         assert_eq!(t.timestamp_at(offset), None);
+        assert_eq!(t.parts.capacity(), 0);
+        assert_eq!(t.markers.capacity(), 0);
     }
 
     #[test]
