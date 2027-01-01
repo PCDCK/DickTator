@@ -222,7 +222,7 @@ def same_display(text, original, translation, automatic):
     )
 
 
-def process(exe, wav, lang, automatic):
+def process(exe, wav, lang, automatic, comparison=None):
     global app, main
     if app is None:
         app = subprocess.Popen([str(exe), str(wav)])
@@ -248,9 +248,21 @@ def process(exe, wav, lang, automatic):
     )
     elapsed = time.perf_counter() - start
     view = read(455)
+    if comparison is not None:
+        assert ready(456) and read(456)=="Часть фраз без перевода. Проверь модели."
     original = copy_result(451) if ready(451) else ""
     translated = copy_result(452) if ready(452) else ""
     labels = re.findall(r"(?m)(?:^|[\n\r])\d\d:\d\d:\d\d[ \t]+(RU|EN) +", view) if automatic else []
+    if comparison is not None:
+        source, tags, translations = comparison
+        assert original == source and labels == tags
+        assert translated.strip().splitlines() == [s for s in translations if s]
+        visible = re.sub(r"(?m)(?:^|[\n\r])\d\d:\d\d:\d\d[ \t]+(RU|EN) +", "", view)
+        expected = "".join(a+b for a,b in zip(source.strip().splitlines(),translations))
+        assert "".join(visible.split())=="".join(expected.split())
+        click(454)
+        wait(lambda: not ready(456) and not read(455), "clear translation warning")
+        return
     if not same_display(view, original, translated, automatic):
         stats["display_differences"] += 1
         if stats["display_differences"] < 4:
@@ -346,6 +358,53 @@ def longer_turns(exe,base,table):
         raise RuntimeError("Multi-turn failure")
 
 
+def check_incomplete_installations(exe,base,table):
+    """Change only isolated disposable copies. Never log the content of a phrase."""
+    global app, main
+    import shutil
+
+    def close_app():
+        global app, main
+        message(0,0x111,117,0)
+        if app.wait(timeout=25)!=0:
+            raise RuntimeError("App failed to exit after gap test")
+        app,main=None,None
+
+    app,main=None,None
+    cases=[]
+    for i in (408,409):
+        order = ("ru","en")*3 if i==408 else ("en","ru")*3
+        wav,_ = paired_file(base,table,i,400,order)
+        original, translated, _, labels = process(exe,wav,order[0],True)
+        parts=translated.strip().splitlines()
+        assert len(labels)==len(original.strip().splitlines())==len(parts)
+        assert tuple(l.lower() for j,l in enumerate(labels) if not j or labels[j-1]!=l)==order
+        cases.append((wav,original,parts,labels))
+    close_app()
+    for missing in ("RU","EN","both"):
+        qa_dir=base/("incomplete-"+missing)
+        models=qa_dir/"Translations"
+        models.mkdir(parents=True)
+        copy=qa_dir/"DickTator.exe"
+        shutil.copyfile(exe,copy)
+        for f in (exe.parent/"Translations").glob("*.zst"):
+            dst=models/f.name
+            if missing=="both" or missing=="RU" and f.name.startswith("model.ruen."):
+                continue
+            if missing=="EN" and f.name.startswith("model.enru."):
+                dst.write_bytes(b"incomplete QA model")
+                continue
+            shutil.copyfile(f,dst)
+        for wav,original,parts,labels in cases:
+            expected=[part if missing!="both" and lang!=missing else "" for lang,part in zip(labels,parts)]
+            comparison=(original,labels,expected)
+            process(copy,wav,"ru",True,comparison)
+            print("Gap recovery check",missing,wav.name,"matching original cues",len(labels),
+                "translated",sum(bool(s) for s in expected),"missing",expected.count(""),"warning OK")
+        close_app()
+    print("Partial model checks complete: 6 conversations, all originals and working translations retained")
+
+
 def evaluate(base):
     exe = Path("dist", "preview", "DickTator.exe").resolve(strict=True)
     print(
@@ -399,6 +458,8 @@ def evaluate(base):
     if stats["display_differences"] or app.wait(timeout=25) != 0 or empty:
         raise RuntimeError("Nonzero exit or missing speech")
     print("Both languages finished, no empty transcripts or translations")
+    if automatic:
+        check_incomplete_installations(exe,base,table)
 
 
 with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
