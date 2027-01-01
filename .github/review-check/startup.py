@@ -130,7 +130,8 @@ def run(key,extended=False):
         if key=='B':
             t=clock()
             message(304,245)
-            wait(lambda:ready(423),"enter studio")
+        wait(lambda:ready(423),"record ready")
+        if key=='B':
             flush()
             result.update(studio_ms=ms(t),studio_children=count())
         time.sleep(.35)
@@ -138,12 +139,12 @@ def run(key,extended=False):
         message(0,0x10)
         wait(lambda:not visible(main) or iconic(main),"close to tray")
         time.sleep(.25)
-        if extended:
-            t=clock()
-            begin=cpu()
-            time.sleep(12)
-            result['tray_cpu_ms_per_s']=round((cpu()-begin)/(clock()-t),3)
         result.update({'tray_'+k:v for k,v in usage().items()})
+        t=clock()
+        begin=cpu()
+        time.sleep(12)
+        result['tray_cpu_ms_per_s']=round((cpu()-begin)/(clock()-t),3)
+        result.update({'idle_'+k:v for k,v in usage().items()})
         t=clock()
         message(0,0x111,301)
         wait(lambda:visible(main) and not iconic(main),"restore")
