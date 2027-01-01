@@ -49,6 +49,12 @@ def check():
     require(("FILEFLAGS VS_FF_PRERELEASE" in lines) == bool(preview), rc)
     for file in ["Resources/Licenses/NOTICE.txt", "Windows/README.txt"]:
         require(read(file).splitlines()[0].endswith(" " + version), file)
+    if preview:
+        # Keep stable Mac links intact while checking the Studio downloads.
+        for file in ["README.md", "README.en.md"]:
+            guide = read(file)
+            tags = re.findall(r"/DickTator/releases/tag/v([^)\s/#?]+)", guide)
+            require({tag for tag in tags if "-preview." in tag} == {version}, file)
     print(f"DickTator {version} · macOS build {info['CFBundleVersion']} · Windows {numeric}")
 
 

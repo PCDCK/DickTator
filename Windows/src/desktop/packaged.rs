@@ -17,6 +17,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+use windows_sys::core::w;
 
 struct Instance(Child);
 
@@ -44,39 +45,57 @@ fn owner(window: HWND) -> u32 {
     pid
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Dialog {
+    Main,
+    Notice,
+}
+
 struct Window {
+    dialog: Dialog,
     pid: u32,
     handle: HWND,
 }
 impl Window {
-    unsafe extern "system" fn find<const CONTROL: i32>(window: HWND, data: isize) -> i32 {
+    unsafe extern "system" fn find(window: HWND, data: isize) -> i32 {
         // EnumWindows is synchronous and borrows this single local Window.
         let instance = unsafe { &mut *(data as *mut Self) };
-        if owner(window) == instance.pid
-            && unsafe { IsWindowVisible(window) != 0 && !GetDlgItem(window, CONTROL).is_null() }
-        {
+        if owner(window) != instance.pid || unsafe { IsWindowVisible(window) == 0 } {
+            return 1;
+        }
+        let main = unsafe { !GetDlgItem(window, TITLE).is_null() };
+        let matches = match instance.dialog {
+            Dialog::Main => main,
+            // A one-button MessageBoxW returns IDOK, but the native
+            // button can have IDCANCEL as its control ID. Match the
+            // visible system button without guessing its numeric ID.
+            Dialog::Notice => {
+                let button =
+                    unsafe { FindWindowExW(window, ptr::null_mut(), w!("Button"), ptr::null()) };
+                !main && !button.is_null() && unsafe { IsWindowVisible(button) != 0 }
+            }
+        };
+        if matches {
             instance.handle = window;
             return 0;
         }
         1
     }
 
-    fn open<const CONTROL: i32>(app: &mut Child) -> Self {
+    fn open(app: &mut Child, dialog: Dialog) -> Self {
         let mut window = Self {
+            dialog,
             pid: app.id(),
             handle: ptr::null_mut(),
         };
-        wait(
-            &format!("the extracted app dialog with control {CONTROL}"),
-            || {
-                assert!(
-                    app.try_wait().unwrap().is_none(),
-                    "Application exited during startup"
-                );
-                unsafe { EnumWindows(Some(Self::find::<CONTROL>), (&raw mut window) as isize) };
-                !window.handle.is_null()
-            },
-        );
+        wait(&format!("the extracted app's {dialog:?} dialog"), || {
+            assert!(
+                app.try_wait().unwrap().is_none(),
+                "Application exited during startup"
+            );
+            unsafe { EnumWindows(Some(Self::find), (&raw mut window) as isize) };
+            !window.handle.is_null()
+        });
         let mut caption = [0u16; 32];
         let n =
             unsafe { GetWindowTextW(window.handle, caption.as_mut_ptr(), caption.len() as i32) };
@@ -170,7 +189,7 @@ fn packaged_ui() {
     let app = PathBuf::from(std::env::var_os("DICKTATOR_TEST_APP").expect("Extract the ZIP first"));
     assert!(app.is_absolute() && app.file_name().unwrap() == "DickTator.exe");
     let mut child = Instance(Command::new(&app).spawn().unwrap());
-    let ui = Window::open::<TITLE>(&mut child.0);
+    let ui = Window::open(&mut child.0, Dialog::Main);
     // Exercise the same commands that a close button, the native minimize
     // button and the notification icon send. No interaction with Explorer.
     let shown = |id| unsafe { IsWindowVisible(GetDlgItem(ui.handle, id)) != 0 };
@@ -264,12 +283,9 @@ fn packaged_ui() {
 // receive Open With requests even when the notice is first in Z order.
 fn open_through_notice(app: &std::path::Path, file: &std::path::Path) -> (Instance, Window) {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::{
-        Win32::{
-            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
-            System::Threading::CreateMutexW,
-        },
-        core::w,
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
     };
     let primary = unsafe {
         let handle = CreateMutexW(ptr::null(), 0, w!("Local\\DickTator.offline"));
@@ -280,12 +296,12 @@ fn open_through_notice(app: &std::path::Path, file: &std::path::Path) -> (Instan
         held
     };
     let mut stale = Instance(Command::new(app).arg(file).spawn().unwrap());
-    let notice = Window::open::<IDOK>(&mut stale.0);
+    let notice = Window::open(&mut stale.0, Dialog::Notice);
     assert!(unsafe { GetDlgItem(notice.handle, TITLE).is_null() });
     drop(primary);
 
     let mut child = Instance(Command::new(app).spawn().unwrap());
-    let ui = Window::open::<TITLE>(&mut child.0);
+    let ui = Window::open(&mut child.0, Dialog::Main);
     assert_eq!(owner(notice.handle), notice.pid);
     assert_ne!(
         unsafe {
@@ -331,7 +347,7 @@ fn files(app: &std::path::Path) {
     fs::write(&subtitles, source).unwrap();
     let launch = |file: &std::path::Path| {
         let mut child = Instance(Command::new(app).arg(file).spawn().unwrap());
-        let ui = Window::open::<TITLE>(&mut child.0);
+        let ui = Window::open(&mut child.0, Dialog::Main);
         wait("a file selected at launch", || {
             ui.text(TITLE) == tr("Файлы", "Files")
         });
