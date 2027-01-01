@@ -37,6 +37,66 @@ final class StudioLifecycleTests: XCTestCase {
                       "No speech recognized. Check the language and input level."))
   }
 
+  func testPartialTranslationIsDismissibleAndNeverInterruptsRecognition() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let raw = """
+      {"loading":false,"paused":false,"finishing":false,"done":false,"duration_ms":1500,
+       "meters":[],"recent":[{"track":0,"start":0,"end":1400,"original":"Hello",
+       "translated":"","language":"en"}],"count":1,"has_translation":false,"error":""
+      """
+    let missing = "Не найдены модели перевода. Распакуй приложение целиком."
+    let json = raw + #","translation_issue":"\#(missing)"}"#
+    let state = try decoder.decode(StudioSnapshot.self, from: Data(json.utf8))
+    let normal = try decoder.decode(StudioSnapshot.self, from: Data((raw + "}").utf8))
+    XCTAssertEqual(state.translationIssue, missing)
+    XCTAssertNil(normal.translationIssue)
+    let warning = tr("Часть фраз без перевода. Проверь модели.",
+                     "Some phrases lack a translation. Check the models.")
+    try withPreferences { prefs in
+      let job = StudioJob(.record, preferences: prefs)
+      job.running = true
+      job.snapshot = normal
+      XCTAssertNil(job.feedback)
+      job.snapshot = state
+      XCTAssertEqual(job.feedback, warning)
+      XCTAssertFalse(job.confirmed)
+      XCTAssertEqual(job.activity, tr("Идёт запись", "Recording"))
+      XCTAssertEqual(job.snapshot.recent.first?.original, "Hello")
+      job.dismissFeedback()
+      job.snapshot.durationMs += 100
+      XCTAssertNil(job.feedback)
+      job.snapshot.done = true
+      job.running = false
+      XCTAssertEqual(job.feedback, warning)
+      XCTAssertEqual(job.activity, tr("Запись завершена", "Recording complete"))
+      XCTAssertTrue(job.hasResult)
+      job.error = StudioCaptureIssue.timeout.rawValue
+      XCTAssertEqual(job.feedback, StudioCaptureIssue.timeout.message)
+      job.dismissFeedback()
+      XCTAssertEqual(job.feedback, warning)
+      job.snapshot.translationIssue = nil
+      XCTAssertNil(job.feedback)
+      job.snapshot = state
+      job.clear()
+      XCTAssertNil(job.feedback)
+
+      for page in [StudioPage.live, .file] {
+        let other = StudioJob(page, preferences: prefs)
+        other.running = true
+        other.snapshot = state
+        XCTAssertEqual(other.feedback, warning)
+        other.snapshot.done = true
+        other.running = false
+        XCTAssertEqual(other.activity, tr("Готово", "Done"))
+        XCTAssertEqual(other.feedback, warning)
+        other.snapshot.error = "Обработка отменена"
+        XCTAssertEqual(other.activity, tr("Отменено", "Canceled"))
+        XCTAssertNil(other.feedback)
+      }
+    }
+  }
+
   func testLaunchFilesPreservePathsAndIgnoreProcessFlags() {
     let file = URL(filePath: "/tmp/Файл 1.srt", directoryHint: .notDirectory)
     XCTAssertEqual(LaunchFiles.parse([file.path]), [file])

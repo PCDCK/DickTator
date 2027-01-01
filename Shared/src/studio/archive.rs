@@ -68,6 +68,15 @@ pub(super) fn encode(
     cues: &[Cue],
     recovery: bool,
 ) -> Result<String> {
+    // A recovered recording may have lost its final WAV part. Keep every
+    // cue in both copies. Playback still gets its length from the WAVs.
+    // Ordinary recordings use the manifest itself as their playback limit.
+    let duration_ms = if recovery || mode != Mode::Record {
+        let last = cues.iter().map(|cue| cue.end).max().unwrap_or(0);
+        duration_ms.max(last.min(i64::MAX as u64))
+    } else {
+        duration_ms
+    };
     let data = Document {
         version: version(tracks),
         audio: mode == Mode::Record,
@@ -272,6 +281,64 @@ mod tests {
         assert!(project.playback(0, None).is_err());
         assert!(!project.snapshot().error.is_empty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovered_copies_keep_the_transcript_beyond_the_available_audio() {
+        use crate::studio::SpokenLanguage::{English, Russian};
+        for auto in [false, true] {
+            let dir = create_folder(&std::env::temp_dir()).unwrap();
+            let mut wav = Wave::new(&dir, 0, 8000, 1).unwrap();
+            wav.write(&[0.25; 8000]).unwrap();
+            wav.finish().unwrap();
+            let (mut tracks, mut cues) = example();
+            if auto {
+                tracks[0].language = "auto".into();
+                cues[0].language = Some(English);
+            }
+            cues.push(Cue {
+                track: 0,
+                start: 70_000,
+                end: 71_000,
+                language: auto.then_some(English),
+                original: "Bye".into(),
+                translated: "Пока".into(),
+            });
+            let checkpoint = "recovery-000000072000.dicktator";
+            save(&dir, checkpoint, Mode::Record, 72_000, &tracks, &cues, true).unwrap();
+            let original = dir.join(checkpoint);
+            let project = Studio::open_project(&original).unwrap();
+            assert_eq!(project.snapshot().duration_ms, 1000);
+            let edit = Correction {
+                index: 1,
+                language: auto.then_some(Russian),
+                original: if auto { "Пока!" } else { "Bye!" }.into(),
+                translated: if auto { "Bye!" } else { "Пока!" }.into(),
+            };
+            project.revise(&[edit], None).unwrap();
+            assert_eq!(Studio::open_project(&original).unwrap().cues(), cues);
+            let version = dir.join(project.snapshot().revision.unwrap());
+            let revised = Studio::open_project(&version).unwrap();
+            assert_eq!(revised.cues(), project.cues());
+            assert_eq!(revised.cues()[1].language, auto.then_some(Russian));
+            assert_eq!(revised.snapshot().duration_ms, 1000);
+            assert!(revised.snapshot().restored.unwrap().recovery);
+            let mut audio = [0.; 1024];
+            let mut playback = revised.playback(990, None).unwrap();
+            assert_eq!(playback.read(&mut audio).unwrap(), 480);
+            assert_eq!(playback.read(&mut audio).unwrap(), 0);
+            drop(playback);
+            assert!(revised.playback(70_000, None).is_err());
+
+            // Both the shareable revision and a standalone export lack WAVs.
+            for folder in [version.with_extension(""), project.export(&dir).unwrap()] {
+                let shared = Studio::open_project(&folder.join(NAME)).unwrap();
+                assert_eq!(shared.cues(), project.cues());
+                assert_eq!(shared.snapshot().duration_ms, 71_000);
+                assert!(!shared.snapshot().restored.unwrap().audio);
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -483,6 +550,7 @@ mod tests {
             json.replace("\"track\":0", "\"track\":4"),
             json.replace("\"version\":1", "\"version\":2"),
             json.replace("\"start\":5", "\"start\":77"),
+            json.replace("\"end\":35", "\"end\":60101"),
             json.replace("\"language\":\"en\"", "\"language\":\"zz\""),
             json.replace("\"audio\":false", "\"path\":\"dir\""),
             "{".to_string(),

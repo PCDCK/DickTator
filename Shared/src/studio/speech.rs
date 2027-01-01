@@ -127,8 +127,8 @@ impl<'a> Phrases<'a> {
             self.correction = source
                 .filter(|_| source != self.language)
                 .map(|lang| (lang, self.last_end));
-            if let Some(direction) = self.direction(source) {
-                let engine = direction.model()?;
+            let translation = self.direction(source).map(Direction::model).transpose();
+            if let Ok(Some(engine)) = translation {
                 let parts: Vec<_> = cues.iter().map(|c| c.original.as_str()).collect();
                 if let Some(translations) = engine.sentence(&parts) {
                     for (cue, translated) in cues.iter_mut().zip(translations) {
@@ -141,6 +141,15 @@ impl<'a> Phrases<'a> {
                 }
             }
             let mut state = control.lock();
+            if let Err(error) = translation {
+                // Auto may first need this direction minutes into a call.
+                // Publish the original and warning together. A failure is
+                // cached only for this direction by Direction::model.
+                if self.language.is_none() {
+                    return Err(error);
+                }
+                state.view.translation_issue.get_or_insert(error);
+            }
             if let Some(language) = source {
                 state.view.meters[self.index].language = Some(language);
             }
@@ -347,8 +356,15 @@ impl<'a> Recognize<'a> for Lane<'a> {
         {
             self.preview = None;
             self.last_draft = Some(Instant::now());
+            let model = match engine.model() {
+                Ok(model) => model,
+                // A draft can change languages before commit. Report a
+                // missing model only if a final phrase needs that direction.
+                Err(_) if self.cues.language.is_some() => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let draft = control.lock().view.meters[self.cues.index].draft.clone();
-            let preview = engine.model()?.translate(&draft);
+            let preview = model.translate(&draft);
             control.lock().view.meters[self.cues.index].translated = preview;
         }
         Ok(())
@@ -725,12 +741,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_split_commit_updates_only_its_own_track_and_keeps_real_replies() {
-        use super::super::{
-            Clock, Meter,
-            SpokenLanguage::{English, Russian},
-        };
+    fn control() -> Control {
+        use super::super::{Clock, Meter};
         let control = Control {
             restore_waveform: std::sync::Once::new(),
             state: Default::default(),
@@ -746,17 +758,127 @@ mod tests {
             }),
         };
         control.lock().view.meters = vec![Meter::default(); 2];
+        control
+    }
+
+    fn word(text: &str, start: f32, end: f32) -> Word {
+        Word {
+            text: text.to_owned(),
+            start,
+            end,
+            join: false,
+        }
+    }
+
+    #[test]
+    fn lazy_translator_failure_keeps_auto_text_and_the_first_error() {
+        use super::super::SpokenLanguage::{English, Russian};
+        let control = control();
+        let missing = Direction::new(std::path::Path::new("missing-translations"), "en");
+        let mut phrases = Phrases::new(0, Some(&missing));
+        phrases.language = Some(English);
+        phrases.offset_ms = 3000;
+        assert!(
+            serde_json::to_value(&control.lock().view)
+                .unwrap()
+                .get("translation_issue")
+                .is_none()
+        );
+        phrases
+            .commit(&control, &[word("Hello!", 0.2, 0.8)], 1500)
+            .unwrap();
+        let error = missing.model().err().unwrap();
+        {
+            let mut state = control.lock();
+            assert_eq!(state.view.translation_issue, Some(error));
+            assert_eq!(
+                serde_json::to_value(&state.view).unwrap()["translation_issue"],
+                error
+            );
+            assert!(state.view.error.is_empty());
+            assert!(!state.view.has_translation);
+            assert_eq!(state.cues[0].original, "Hello!");
+            assert_eq!(state.cues[0].language, Some(English));
+            assert_eq!((state.cues[0].start, state.cues[0].end), (3000, 3600));
+            state.view.error = "Recording failed".into();
+        }
+        // A different error on another worker must not obscure the first
+        // warning or a fatal error reported by the recording thread.
+        let other = Direction::new(std::path::Path::new("unused"), "invalid");
+        let mut second = Phrases::new(1, Some(&other));
+        second.language = Some(Russian);
+        second
+            .commit(&control, &[word("Привет!", 0.2, 0.9)], 1500)
+            .unwrap();
+        let mut state = control.lock();
+        state.refresh_translation_status();
+        assert_eq!(state.view.count, 2);
+        assert_eq!(state.cues[1].original, "Привет!");
+        assert!(state.cues.iter().all(|cue| cue.translated.is_empty()));
+        assert_eq!(state.view.translation_issue, Some(error));
+        assert_eq!(state.view.error, "Recording failed");
+    }
+
+    #[test]
+    #[ignore = "requires the pinned speech and translation models"]
+    fn a_failed_lazy_translator_preview_keeps_the_other_direction_available() {
+        use super::super::SpokenLanguage::{English, Russian};
+        let control = control();
+        let models = super::super::SpeechModel::Files("../.build/Models".into())
+            .load()
+            .unwrap();
+        let root = std::env::var_os("DICKTATOR_TEST_TRANSLATIONS")
+            .unwrap_or_else(|| "../Vendor/Models".into());
+        let ru = Direction::new(std::path::Path::new(&root), "ru");
+        let en = Direction::new(std::path::Path::new("missing-translations"), "en");
+        let mut phrases = Phrases::new(0, Some(&ru));
+        phrases.language = Some(Russian);
+        phrases.alternate = Some(&en);
+        let mut lane = Lane::begin(&models, "ru", phrases).unwrap();
+        lane.samples = 4 * SAMPLE_RATE as u64;
+        let english = vec![word("Hello, how are you?", 0.2, 1.4)];
+        lane.update(
+            &control,
+            vec![Event::Partial {
+                open: english.clone(),
+                tail: vec![],
+            }],
+        )
+        .unwrap();
+        lane.preview(&control, lane.samples).unwrap();
+        {
+            let state = control.lock();
+            assert_eq!(state.view.translation_issue, None);
+            assert_eq!(state.view.meters[0].draft, "Hello, how are you?");
+            assert!(state.view.meters[0].translated.is_empty());
+        }
+        lane.update(
+            &control,
+            vec![
+                Event::Commit(english),
+                Event::Commit(vec![word("Сегодня хорошая погода.", 1.7, 3.2)]),
+            ],
+        )
+        .unwrap();
+        let state = control.lock();
+        assert_eq!(state.cues.len(), 2);
+        assert_eq!(state.cues[0].language, Some(English));
+        assert!(state.cues[0].translated.is_empty());
+        assert_eq!(state.cues[1].language, Some(Russian));
+        assert!(state.cues[1].translated.to_lowercase().contains("weather"));
+        assert!(state.view.has_translation && state.view.error.is_empty());
+        assert_eq!(state.view.translation_issue, en.model().err());
+    }
+
+    #[test]
+    fn a_split_commit_updates_only_its_own_track_and_keeps_real_replies() {
+        use super::super::SpokenLanguage::{English, Russian};
+        let control = control();
         let mut a = Phrases::new(0, None);
         let mut b = Phrases::new(1, None);
         a.language = Some(Russian);
         b.language = Some(Russian);
         a.offset_ms = 5000;
-        let word = |text: &str, start: f32, end: f32| Word {
-            text: text.to_owned(),
-            start,
-            end,
-            join: false,
-        };
         a.commit(
             &control,
             &[

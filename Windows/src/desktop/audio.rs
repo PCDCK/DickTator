@@ -296,8 +296,8 @@ pub(super) fn while_requested<T, E>(
 #[derive(Clone, Copy)]
 struct Stopped {
     returned: Instant,
-    // A confirmed alternate clock must stop aging at this client's
-    // successful Stop, even if another client's Stop takes much longer.
+    // The first usable time stamp can arrive after Stop. Freeze the
+    // upper bound now, before another client can hold up the drain.
     observed_at: Option<u64>,
 }
 

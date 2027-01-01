@@ -186,6 +186,34 @@ mod tests {
             }
         }
         assert!(!dir.join(export::wave_name(1, 2)).exists());
+
+        // Move only the first hour with a later checkpoint. The revised
+        // manifest must still find part 1 when part 2 is missing.
+        fs::remove_file(dir.join(export::wave_name(0, 2))).unwrap();
+        let cue = Cue {
+            start: HOUR + 65_000,
+            end: HOUR + 66_000,
+            original: "Спасибо".into(),
+            translated: "Thanks".into(),
+            ..Cue::default()
+        };
+        recovery
+            .save(&dir, HOUR + 70_000, &tracks[..1], &[cue])
+            .unwrap();
+        let restored = Studio::open_project(recovery.last.as_ref().unwrap()).unwrap();
+        let edit = Correction {
+            index: 0,
+            language: None,
+            original: "Спасибо!".into(),
+            translated: "Thanks!".into(),
+        };
+        restored.revise(&[edit], None).unwrap();
+        let revised =
+            Studio::open_project(&dir.join(restored.snapshot().revision.unwrap())).unwrap();
+        assert_eq!(revised.cues(), restored.cues());
+        assert_eq!(revised.snapshot().duration_ms, HOUR);
+        assert!(revised.playback(HOUR - 20, None).is_ok());
+        assert!(revised.playback(HOUR, None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -44,17 +44,18 @@ impl Timebase {
         matches!(self, Self::Separate { .. })
     }
 
-    // Only an established alternate timebase needs a local reading
-    // per packet. A stopped client cannot produce any newer samples.
+    // A silent endpoint may supply its very first timestamp only during
+    // the final drain. Keep the stop reading for that first packet too.
+    // System-clock streams need no extra readings after identification.
     pub(super) fn observe(
         &self,
         stopped: Option<super::Stopped>,
         now: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
-        if self.separate() {
-            stopped.map_or_else(now, |s| s.observed_at)
-        } else {
+        if matches!(self, Self::System) {
             None
+        } else {
+            stopped.map_or_else(now, |s| s.observed_at)
         }
     }
 
@@ -72,7 +73,7 @@ impl Timebase {
     fn check(
         &mut self,
         stamp: Stamp,
-        guard: Duration,
+        mut guard: Duration,
         now: impl Fn() -> Option<u64>,
         reference: impl FnOnce() -> Option<u64>,
     ) -> Packet {
@@ -81,12 +82,15 @@ impl Timebase {
             Self::First => {
                 // Do not retry on a later packet, even if this probe fails.
                 *self = Self::System;
-                let Some(before) = now() else {
+                let Some(observed) = stamp.observed_at else {
                     return Packet::Invalid;
                 };
-                if before.saturating_sub(stamp.ticks) <= MAX_TICKS {
+                if observed.saturating_sub(stamp.ticks) <= MAX_TICKS {
                     return Packet::Timed(stamp.ticks);
                 }
+                let Some(before) = now().filter(|&t| t >= observed) else {
+                    return Packet::Invalid;
+                };
                 let (Some(device), Some(after)) = (reference(), now()) else {
                     return Packet::Invalid;
                 };
@@ -99,7 +103,11 @@ impl Timebase {
                 {
                     return Packet::Invalid;
                 }
-                (after, before - device, 0, 0)
+                // Only the probe duration is uncertain. A blocked buffer
+                // release or another device stopping before the probe
+                // must not increase the age of the first packet.
+                guard = guard.saturating_sub(Duration::from_nanos((after - before) * 100));
+                (observed, before - device, 0, 0)
             }
             Self::Separate {
                 offset,
@@ -185,6 +193,7 @@ mod tests {
             assert!(matches!(p, Packet::Timed(value) if value==t));
         }
         assert!(!clock.separate());
+        assert_eq!(clock.observe(None, no_probe), None);
         let mut future = Timebase::default();
         assert!(matches!(
             future.check(sample(NOW + 1, 0), GUARD, || Some(NOW), no_probe),
@@ -246,6 +255,40 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_source_can_calibrate_during_the_final_drain() {
+        // The first three 10 ms packets became available just before
+        // Stop. Drain after a delayed peer, then reject a future packet.
+        for delay in [0, 6_000_000, 8_500_000] {
+            let mut clock = Timebase::default();
+            let stop = Some(super::super::Stopped {
+                returned: Instant::now(),
+                observed_at: clock.observe(None, || Some(NOW)),
+            });
+            for (i, delta) in [-300_000, -200_000, -100_000, 1].into_iter().enumerate() {
+                let mut pkt = sample(CLOCK.checked_add_signed(delta).unwrap(), i as u64 * 480);
+                pkt.observed_at = clock.observe(stop, no_probe);
+                let result = clock.check(
+                    pkt,
+                    GUARD,
+                    || Some(NOW + delay),
+                    || {
+                        assert_eq!(i, 0);
+                        Some(CLOCK + delay)
+                    },
+                );
+                assert_eq!(matches!(result, Packet::Untimed(_)), i < 3);
+            }
+        }
+        let mut failed = Timebase::default();
+        let mut pkt = sample(CLOCK, 0);
+        pkt.observed_at = failed.observe(None, || None);
+        assert!(matches!(
+            failed.check(pkt, GUARD, no_probe, no_probe),
+            Packet::Invalid
+        ));
+    }
+
+    #[test]
     fn a_blocked_peer_or_release_cannot_expire_a_valid_tail() {
         // The first endpoint stops 1 ms after the request. A second
         // one then takes 600 ms to stop. Compare against the first
@@ -258,8 +301,8 @@ mod tests {
             (20_000, false),
         ] {
             let mut clock = Timebase::default();
-            assert_eq!(clock.observe(None, no_probe), None);
-            let first = sample(CLOCK - 5_000_000, 0);
+            let mut first = sample(CLOCK - 5_000_000, 0);
+            first.observed_at = clock.observe(None, || Some(NOW - 5_000_000));
             assert!(matches!(
                 clock.check(
                     first,

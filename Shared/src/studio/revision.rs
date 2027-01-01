@@ -120,8 +120,8 @@ impl Studio {
         };
         let mut state = self.control.lock();
         state.view.recent = cues[cues.len().saturating_sub(12)..].to_vec();
-        state.view.has_translation = cues.iter().any(|c| !c.translated.is_empty());
         state.cues = cues;
+        state.refresh_translation_status();
         state.view.folder = Some(location.clone());
         state.view.revision = Some(name);
         Ok(location)
@@ -238,6 +238,29 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn a_translation_warning_survives_until_the_last_gap_is_filled() {
+        let (root, project) = project(false);
+        project.control.lock().view.translation_issue = Some("Missing translation model");
+        let edits = project
+            .cues()
+            .into_iter()
+            .enumerate()
+            .map(|(index, cue)| Correction {
+                index,
+                language: None,
+                original: cue.original,
+                translated: format!("слово {index}"),
+            })
+            .collect::<Vec<_>>();
+        // Leave a gap outside the twelve most recent phrases.
+        project.revise(&edits[1..], Some(&root)).unwrap();
+        assert!(project.snapshot().translation_issue.is_some());
+        project.revise(&edits[..1], Some(&root)).unwrap();
+        assert!(project.snapshot().translation_issue.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn invalid_edits_and_failed_save_do_not_modify_any_phrase() {
         let (root, project) = project(false);

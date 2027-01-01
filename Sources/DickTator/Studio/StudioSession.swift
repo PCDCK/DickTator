@@ -103,6 +103,7 @@ struct StudioSnapshot: Decodable, Equatable {
   var folder: String?
   var revision: String?
   var hasTranslation = false
+  var translationIssue: String?
   var restored: Restored?
   var error = ""
 

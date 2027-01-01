@@ -717,6 +717,23 @@ impl Project {
         }
     }
 
+    pub fn message(&self) -> &str {
+        if !self.playback_error.is_empty() {
+            &self.playback_error
+        } else if !self.notice.text.is_empty() {
+            &self.notice.text
+        } else if self.state.translation_issue.is_some() && self.state.error.is_empty() {
+            // One missing model must not hide the transcript, interrupt
+            // capture or replace a more important device or disk error.
+            tr(
+                "Часть фраз без перевода. Проверь модели.",
+                "Some phrases lack a translation. Check the models.",
+            )
+        } else {
+            ""
+        }
+    }
+
     pub fn screen(&self, page: i32) -> Screen {
         Screen {
             page,
@@ -739,7 +756,7 @@ impl Project {
             file_streams: self.mode == Mode::File && self.media.tracks.len() > 1,
             multi: self.tracks.len() > 1,
             clear: self.state.done && !self.busy(),
-            message: !self.notice.text.is_empty() || !self.playback_error.is_empty(),
+            message: !self.message().is_empty(),
             wav_folder: self.notice.folder.is_some() && self.playback_error.is_empty(),
         }
     }
@@ -1415,6 +1432,40 @@ mod tests {
         assert!(job.result.plain.is_empty());
         job.pause();
         assert!(!job.state.paused && !job.signal.paused);
+    }
+
+    #[test]
+    fn a_missing_translation_does_not_hide_audio_errors_or_interrupt_the_session() {
+        for (page, mode) in [
+            (LIVE, Mode::Live),
+            (RECORD, Mode::Record),
+            (FILE, Mode::File),
+        ] {
+            let mut job = Project::new(mode);
+            job.running = true;
+            job.state.count = 2;
+            assert!(!job.screen(page).message);
+            let status = job.status();
+            job.state.translation_issue = Some("Проверь модели перевода.");
+            let warning = tr(
+                "Часть фраз без перевода. Проверь модели.",
+                "Some phrases lack a translation. Check the models.",
+            );
+            assert!(job.screen(page).message);
+            assert_eq!(job.message(), warning);
+            assert_eq!(job.status(), status);
+            job.running = false;
+            job.state.done = true;
+            assert!(job.screen(page).export);
+            assert_eq!(job.status(), tr("Готово", "Done"));
+            assert_eq!(job.message(), warning);
+            job.notice = "Audio disconnected".into();
+            assert_eq!(job.message(), "Audio disconnected");
+            job.playback_error = "Playback stopped".into();
+            assert_eq!(job.message(), "Playback stopped");
+            job.clear();
+            assert!(!job.screen(page).message);
+        }
     }
 
     #[test]

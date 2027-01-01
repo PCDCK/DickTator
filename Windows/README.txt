@@ -68,6 +68,8 @@ Translations и Licenses. Интернет, установщик и права �
   Открой копию и проверь каждую дорожку до удаления исходных файлов.
   Звук может быть длиннее расшифровки. При прослушивании и экспорте
   короткая дорожка дополняется тишиной до конца восстановленной записи.
+  Если последняя часть WAV утеряна, более поздние реплики из аварийной
+  копии можно прочитать, исправить и экспортировать без звука.
 • Нажми Ctrl+F и найди слово в оригинале или переводе. Нажми на время
   реплики, чтобы прослушать её. Время активных реплик подсвечивается цветом
   дорожки. Перематывай по звуковой волне, кнопками −5 с и +5 с или стрелками.
@@ -89,6 +91,10 @@ Translations и Licenses. Интернет, установщик и права �
   те же WAV. В одноимённой папке находится текстовая копия с субтитрами.
 
 Файлы и перевод
+• Если в «Авто» появилось «Часть фраз без перевода», распознавание
+  продолжится. Сохрани результат и выйди из приложения. Распакуй весь
+  ZIP заново и открой проект через «Файлы». Нажми «Правка», затем
+  «Перевести пустые поля» и «Сохранить копию».
 • Перетащи аудио или видео в окно или выбери его через «Файлы». В файле
   с несколькими дорожками укажи нужную. Проверь язык речи и нажми
   «Распознать». Поддерживаются WAV, MP3, FLAC и Opus. В M4A, MP4, MKV,
@@ -194,6 +200,8 @@ Choose Compact view to return to dictation.
   space. Check all tracks there before deleting any originals. Recovered
   audio may extend beyond the transcript. During playback and export
   shorter tracks are padded with silence to match the longest one.
+  If the final WAV part is missing, later phrases in the recovery file
+  can still be read, edited and exported without audio.
   Explorer's Open with command restores the running copy from the tray.
   Finish any work or edits in Files before opening another project.
 • Ctrl+F searches both languages. Click a timecode to listen. Active
@@ -213,6 +221,10 @@ Choose Compact view to return to dictation.
   translation to generate it again. Ctrl+S saves a copy with the same timing.
   A new project next to the recording reuses its WAV files. The folder with
   the same stem holds a text-only copy and subtitles.
+• If Auto reports that some phrases lack a translation, transcription
+  continues. Save the result before quitting. Extract the entire ZIP again,
+  reopen the project in Files and choose Edit, Fill missing translations,
+  then Save a copy.
 • Translation. Enter text and click Translate. Auto selects a direction
   from Cyrillic or Latin letters. Check short or mixed text. Swapping before
   translation overrides Auto. Swapping after translation uses the result as

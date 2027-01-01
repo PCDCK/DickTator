@@ -59,7 +59,17 @@ struct StudioLane: Identifiable, Equatable {
   @Published private(set) var probing = false
   @Published var input = "" { didSet { detectLanguage() } }
   @Published var automaticLanguage = true { didSet { detectLanguage() } }
-  @Published var snapshot = StudioSnapshot()
+  @Published var snapshot = StudioSnapshot() {
+    didSet {
+      // A dismissed warning stays closed through meter updates. Recheck at
+      // completion, since the final pass may have filled the missing phrases.
+      guard snapshot.translationIssue != oldValue.translationIssue ||
+        (snapshot.translationIssue != nil && snapshot.done && !oldValue.done) else { return }
+      translationWarning = snapshot.translationIssue?.isEmpty == false
+        ? tr("Часть фраз без перевода. Проверь модели.",
+             "Some phrases lack a translation. Check the models.") : nil
+    }
+  }
   @Published var history = [StudioSnapshot.Cue]()
   @Published private(set) var expanded = false
   @Published var query = "" { didSet { if oldValue != query { search() } } }
@@ -83,6 +93,7 @@ struct StudioLane: Identifiable, Equatable {
   @Published var saving = false
   @Published private(set) var wavProgress: Int?
   @Published var message = ""
+  @Published private var translationWarning: String?
   @Published private(set) var confirmation = ""
   @Published private(set) var wavFolder: URL?
   @Published var error = ""
@@ -157,11 +168,14 @@ struct StudioLane: Identifiable, Equatable {
     default: return false
     }
   }
-  var feedback: String? {
+  private var primaryFeedback: String? {
     if !playbackError.isEmpty { return playbackError }
     if !error.isEmpty { return StudioCaptureIssue(rawValue: error)?.message ?? error }
     if !message.isEmpty { return message }
     return confirmation.isEmpty ? nil : confirmation
+  }
+  var feedback: String? {
+    primaryFeedback ?? (snapshot.error.isEmpty ? translationWarning : nil)
   }
   var confirmed: Bool {
     playbackError.isEmpty && error.isEmpty && message.isEmpty && !confirmation.isEmpty
@@ -1139,6 +1153,7 @@ struct StudioLane: Identifiable, Equatable {
     seek(positionMs)
   }
   func dismissFeedback() {
+    if translationWarning != nil && primaryFeedback == nil { translationWarning = nil }
     error = ""; playbackError = ""; message = ""; confirmation = ""; wavFolder = nil
   }
 

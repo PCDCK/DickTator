@@ -302,6 +302,10 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub has_translation: bool,
+    /// First failed translation model for a committed Auto phrase. Recognition
+    /// and the other direction continue independently of this warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_issue: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored: Option<Restored>,
     pub error: String,
@@ -322,6 +326,16 @@ impl State {
         }
         self.view.recent.push(cue.clone());
         self.cues.push(cue);
+    }
+
+    // A final ASR replacement or a successful revision can fill all gaps.
+    fn refresh_translation_status(&mut self) {
+        self.view.has_translation = self.cues.iter().any(|c| !c.translated.is_empty());
+        if self.view.translation_issue.is_some()
+            && self.cues.iter().all(|c| !c.translated.is_empty())
+        {
+            self.view.translation_issue = None;
+        }
     }
 
     // "recent" only holds the last 12 cues. Check the final transcript once,
@@ -522,7 +536,7 @@ impl Studio {
                 }
                 state.cues.sort_by_key(|cue| (cue.start, cue.track));
                 state.view.recent = state.cues[state.cues.len().saturating_sub(12)..].to_vec();
-                state.view.has_translation = state.cues.iter().any(|c| !c.translated.is_empty());
+                state.refresh_translation_status();
                 if mode == Mode::Record
                     && let Some(dir) = state.view.folder.clone()
                 {

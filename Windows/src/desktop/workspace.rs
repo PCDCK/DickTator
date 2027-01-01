@@ -1370,14 +1370,7 @@ fn controls(ui: &Ui, job: &Project) {
             ui.select(SOLO, job.solo.map_or(0, |i| i + 1));
         }
     }
-    ui.title(
-        MESSAGE,
-        crate::interface::diagnostic(if job.playback_error.is_empty() {
-            &job.notice.text
-        } else {
-            &job.playback_error
-        }),
-    );
+    ui.title(MESSAGE, crate::interface::diagnostic(job.message()));
     ui.title(
         HEADER,
         if mode == Mode::Text {
