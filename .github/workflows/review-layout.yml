@@ -1,4 +1,4 @@
-name: Verify native windows, startup, memory and idle CPU
+name: Check fixed and automatic languages on the Windows release
 on:
   push:
     branches: ['qa/studio-ui-0.5']
@@ -7,17 +7,22 @@ permissions:
   contents: read
   actions: read
 jobs:
-  review:
+  measure:
     if: github.repository == 'PCDCK/DickTator' && github.actor == 'PCDCK'
+    strategy:
+      fail-fast: false
+      matrix:
+        speech: [auto, fixed]
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 125
     env:
       DICKTATOR_UI_LANGUAGE: 'ru'
+      SPEECH_MODE: ${{ matrix.speech }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check both exact portable archives
+      - name: Verify the exact portable executable
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -27,31 +32,8 @@ jobs:
           $zip = 'dist/DickTator-windows-x64.zip'
           if ((Get-FileHash $zip).Hash -ne 'bbbdd1a878a126b40a8097f2a37621c073003ee40890c8941fea3bf9767c86e4') { throw 'Archive hash failed' }
           Expand-Archive $zip -DestinationPath dist/preview
-          New-Item -ItemType Directory old | Out-Null
-          $zip = 'old/DickTator-windows-x64.zip'
-          curl.exe --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --retry 3 --retry-all-errors --max-time 180 --output $zip "https://github.com/PCDCK/DickTator/releases/download/v0.5.0-preview.1/DickTator-windows-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw 'Published archive download failed' }
-          if ((Get-FileHash $zip).Hash -ne '8f5b5471fe0497fdaf0df9b0125f16b52b4dd248eb833bcadf7ebd4e056c51a5') { throw 'Published hash failed' }
-          Expand-Archive $zip -DestinationPath old/preview
-      - name: Draw both themes on native Win32 controls with synthetic project data
+      - name: Compare the visible result, transcript and translation on both FLEURS test sets
         shell: pwsh
         run: |
-          python -u .github/review-check/layout.py
-          if ($LASTEXITCODE -ne 0) { throw 'UI review failed' }
-          $env:DICKTATOR_UI_LANGUAGE = 'en'
-          python -u .github/review-check/layout.py
-          if ($LASTEXITCODE -ne 0) { throw 'English review failed' }
-      - name: Save synthetic client-area snapshots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: Studio-screens
-          path: shots/*.png
-          if-no-files-found: error
-          retention-days: 12
-      - name: Compare startup, resource use and tray behavior
-        if: always()
-        shell: pwsh
-        run: |
-          python -u .github/review-check/startup.py
-          if ($LASTEXITCODE -ne 0) { throw 'Launch review failed' }
+          python -u .github/review-check/fleurs_ui.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows speech check failed' }
