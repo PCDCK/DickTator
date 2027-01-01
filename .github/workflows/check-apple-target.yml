@@ -13,19 +13,19 @@ jobs:
     timeout-minutes: 65
     env:
       RUSTUP_TOOLCHAIN: '1.101.0'
-      SOURCE_SHA: 'c31d834f73f3e6adbf8f7dc8373b7b3f75c99fff'
+      SOURCE_SHA: 'dd59f24f62f65b8a5daa81f40ac5871c0adc66ac'
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_PROFILE_RELEASE_TRIM_PATHS: object
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 'c31d834f73f3e6adbf8f7dc8373b7b3f75c99fff'
+          ref: 'dd59f24f62f65b8a5daa81f40ac5871c0adc66ac'
           persist-credentials: false
       - name: Check exact source and toolchains
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(git rev-parse 'HEAD^{tree}')" = '82712710b72229e9294119e52f800b73f2ad734f'
+          test "$(git rev-parse 'HEAD^{tree}')" = '620cdf496cb8250f2212233ca31303aca331897a'
           test "$(uname -m)" = x86_64
           python3 Scripts/check-version.py
           sw_vers
@@ -35,12 +35,16 @@ jobs:
           echo "$sdk"
           test "$(echo "$sdk" | cut -d. -f1)" -ge 26
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy --target aarch64-apple-darwin
-      - name: Check the shared core and prepare ARM64 packaging
+      - name: Build the ARM64 core and check both languages on the host
         run: |
           set -euo pipefail
           ./Scripts/prepare.sh
           test "$(lipo -archs Vendor/lib/libdicktator_core.a)" = arm64
           cargo fmt --manifest-path Shared/Cargo.toml --check
+          cargo test --manifest-path Vendor/tinyasr/Cargo.toml --release --locked --offline
+          cargo test --manifest-path Shared/Cargo.toml --all-features --release --locked -- --include-ignored
+          cargo test --manifest-path Shared/Cargo.toml --example measure_files --all-features --release --locked --offline
+          cargo test --manifest-path Shared/Cargo.toml --example measure_language --all-features --release --locked --offline
           cargo clippy --manifest-path Shared/Cargo.toml --all-features --all-targets --locked --offline --no-deps -- -D warnings
           cargo build --manifest-path Shared/Cargo.toml --release --locked --offline --features c-api
           cp Shared/target/release/libdicktator_core.a Vendor/lib/
