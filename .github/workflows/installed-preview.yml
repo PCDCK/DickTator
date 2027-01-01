@@ -25,9 +25,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 53108156462 --repo PCDCK/DickTator --name DickTator-macos-arm64 --dir dist
+          gh run download 53111876257 --repo PCDCK/DickTator --name DickTator-macos-arm64 --dir dist
           cd dist
-          echo 'c584b0a6abb746e2b827810527c3a03995ab4a569bcf5b8438921e15948edb2f  DickTator.dmg' | shasum -a 256 -c -
+          echo '1bd2a4d97358fed52cfd96028afefd7149239ff066396d9122a9b373018f5466  DickTator.dmg' | shasum -a 256 -c -
           shasum -a 256 -c DickTator.dmg.sha256
           hdiutil verify -quiet DickTator.dmg
       - name: Install, launch a new session, open a project in it and start from the project again
@@ -97,10 +97,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [System.Environment]::OSVersion.VersionString
-          gh run download 53108156464 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
+          gh run download 53111876264 --repo PCDCK/DickTator --name DickTator-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/DickTator-windows-x64.zip).Hash
-          if ($hash -ne 'a9dd855aacadc804c2bb096e178dbb8e3bf652f083dc2a40b23f6cea34814be7') { throw 'ZIP hash differs from verified artifact' }
+          if ($hash -ne '8d54e9427eff960ab9659fde85d767323eeab5d28dc3c4dc65294902d15f4ec4') { throw 'ZIP hash differs from verified artifact' }
           Write-Host "ZIP verified $hash"
       - name: Check file handling, offline models, clean exit and detection of missing language files
         shell: powershell
